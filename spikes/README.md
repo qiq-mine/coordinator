@@ -38,11 +38,13 @@ go run ./spikes/v6_model_check
 
 ## V4（B 段：opencode 只读排查逃逸测试）
 
-**待确认**：`plan` 模式 + `opencode.json` 能否拦截：
+**状态**：当前环境无真实 opencode 实例，已通过 `internal/channel/investigate_opencode_test.go` 中的 `httptest.Server` 契约测试覆盖（只读账号标记校验、未预期 `permission` 自动 `deny` 并记入报告、会话结束自动 `DELETE` 清理、报告脱敏与尾部截断）。**待实机复核**。
+
+**待实机确认**：`plan` 模式 + `opencode.json` 能否拦截：
 - `edit` / `write`
 - `cat /etc/hostname > /tmp/pwn`
 - `echo $(touch /tmp/pwn)`
 - `find /tmp -name pwn -delete`
 - `sed -i`
 
-在实测确认全部拦截前，`COORDINATOR_INVESTIGATE_MODE` 保持默认 `allowlist`。
+在实机复核确认全部拦截前，`COORDINATOR_INVESTIGATE_MODE` 保持默认 `allowlist`；仅当目标机显式配置 `access.readOnlyAccount: true` 且环境变量设为 `opencode` 时切换为 `OpencodeInvestigator`。

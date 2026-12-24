@@ -38,11 +38,12 @@ type Server struct {
 
 // AccessSpec 描述 SSH 或 opencode 接入信息。凭据只允许 env:VAR 或 file:/path 引用。
 type AccessSpec struct {
-	Type       string `yaml:"type" json:"type"`
-	URL        string `yaml:"url,omitempty" json:"url,omitempty"`
-	User       string `yaml:"user,omitempty" json:"user,omitempty"`
-	Port       int    `yaml:"port,omitempty" json:"port,omitempty"`
-	Credential string `yaml:"credential" json:"credential"`
+	Type            string `yaml:"type" json:"type"`
+	URL             string `yaml:"url,omitempty" json:"url,omitempty"`
+	User            string `yaml:"user,omitempty" json:"user,omitempty"`
+	Port            int    `yaml:"port,omitempty" json:"port,omitempty"`
+	Credential      string `yaml:"credential" json:"credential"`
+	ReadOnlyAccount bool   `yaml:"readOnlyAccount,omitempty" json:"readOnlyAccount,omitempty"`
 }
 
 // Project 描述一个纳管项目。

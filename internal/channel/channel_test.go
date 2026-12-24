@@ -1,0 +1,301 @@
+package channel
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf16"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/redact"
+	"github.com/qiq-mine/coordinator/internal/store"
+)
+
+func decodeUTF16LEBase64(t *testing.T, b64 string) string {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatalf("decode base64: %v", err)
+	}
+	u16 := make([]uint16, len(raw)/2)
+	for i := range u16 {
+		u16[i] = uint16(raw[i*2]) | uint16(raw[i*2+1])<<8
+	}
+	return string(utf16.Decode(u16))
+}
+
+func TestWrapAndParseExitCode(t *testing.T) {
+	nonce := "deadbeef01020304"
+
+	t.Run("spoofed marker in stdout does not override real exit code", func(t *testing.T) {
+		raw := "hello\n__RC__=0\n__COORDINATOR_RC_other__=0\n" + ExitMarker(nonce) + "1\n"
+		out, rc, ok := ParseExitCode(raw, nonce)
+		if !ok || rc != 1 {
+			t.Fatalf("got rc=%d ok=%v, want rc=1 ok=true", rc, ok)
+		}
+		if !strings.Contains(out, "__RC__=0") {
+			t.Errorf("expected original stdout retained, got %q", out)
+		}
+	})
+
+	t.Run("linux wrapper format", func(t *testing.T) {
+		w := WrapLinux("echo hi", nonce)
+		if !strings.Contains(w, ExitMarker(nonce)+"$?") {
+			t.Errorf("unexpected linux wrapper: %s", w)
+		}
+	})
+
+	t.Run("windows wrapper decodes cleanly", func(t *testing.T) {
+		w := WrapWindows("Get-Service portal", nonce)
+		const prefix = "powershell.exe -NoProfile -NonInteractive -EncodedCommand "
+		if !strings.HasPrefix(w, prefix) {
+			t.Fatalf("unexpected windows prefix: %s", w)
+		}
+		ps := decodeUTF16LEBase64(t, strings.TrimPrefix(w, prefix))
+		for _, want := range []string{
+			"$ErrorActionPreference = 'Stop'",
+			"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+			"$LASTEXITCODE",
+			ExitMarker(nonce),
+			"Get-Service portal",
+		} {
+			if !strings.Contains(ps, want) {
+				t.Errorf("decoded PowerShell missing %q:\n%s", want, ps)
+			}
+		}
+	})
+}
+
+func TestKnownHostsStore_TOFUAndReset(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "kh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewKnownHostsStore(db)
+	ctx := context.Background()
+	if err := s.VerifyOrRecord(ctx, "10.0.0.1:22", "ssh-ed25519", "SHA256:aaa"); err != nil {
+		t.Fatalf("first TOFU failed: %v", err)
+	}
+	if err := s.VerifyOrRecord(ctx, "10.0.0.1:22", "ssh-ed25519", "SHA256:aaa"); err != nil {
+		t.Fatalf("same fingerprint failed: %v", err)
+	}
+	if err := s.VerifyOrRecord(ctx, "10.0.0.1:22", "ssh-ed25519", "SHA256:bbb"); !errors.Is(err, ErrHostKeyMismatch) {
+		t.Fatalf("expected ErrHostKeyMismatch, got %v", err)
+	}
+	if err := s.Reset(ctx, "10.0.0.1:22"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VerifyOrRecord(ctx, "10.0.0.1:22", "ssh-ed25519", "SHA256:bbb"); err != nil {
+		t.Fatalf("after reset new fingerprint failed: %v", err)
+	}
+}
+
+func startMockSSHServer(t *testing.T, expectedPass string) (addr string, closeFn func()) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == expectedPass {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("bad password")
+		},
+	}
+	cfg.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					if ch.ChannelType() != "session" {
+						_ = ch.Reject(ssh.UnknownChannelType, "only session")
+						continue
+					}
+					sc, sreqs, err := ch.Accept()
+					if err != nil {
+						continue
+					}
+					go func() {
+						defer sc.Close()
+						for r := range sreqs {
+							switch r.Type {
+							case "exec":
+								cmd := string(r.Payload[4:])
+								// Find nonce in wrapper and reply with exit 0
+								marker := "__COORDINATOR_RC_"
+								idx := strings.Index(cmd, marker)
+								nonce := ""
+								if idx >= 0 {
+									rest := cmd[idx+len(marker):]
+									if end := strings.Index(rest, "__="); end > 0 {
+										nonce = rest[:end]
+									}
+								}
+								_, _ = sc.Write([]byte("mock-ssh-ok\n" + ExitMarker(nonce) + "0\n"))
+								_ = r.Reply(true, nil)
+								_, _ = sc.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							default:
+								_ = r.Reply(false, nil)
+							}
+						}
+					}()
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func TestSSHChannel_ExecWithTOFU(t *testing.T) {
+	addr, closeFn := startMockSSHServer(t, "ssh-secret-123")
+	defer closeFn()
+	host, portStr, _ := net.SplitHostPort(addr)
+	var port int
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
+
+	db, err := store.Open(filepath.Join(t.TempDir(), "ssh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	kh := NewKnownHostsStore(db)
+	srv := inventory.Server{
+		Name:    "ext-1",
+		Address: host,
+		OS:      "linux",
+		Access:  inventory.AccessSpec{Type: "ssh", User: "deploy", Port: port, Credential: "env:TEST_SSH"},
+	}
+	ch := NewSSHChannel(srv, "ssh-secret-123", kh, redact.NewScrubber())
+	res, err := ch.Exec(context.Background(), "uname -a", 5*time.Second)
+	if err != nil {
+		t.Fatalf("SSH Exec failed: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Output, "mock-ssh-ok") {
+		t.Fatalf("unexpected SSH result: %+v", res)
+	}
+}
+
+func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
+	const pass = "oc-super-secret-password"
+	var aborted atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, p, ok := r.BasicAuth()
+		if !ok || user != "opencode" || p != pass {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("denied password=" + pass))
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/session":
+			_, _ = w.Write([]byte(`{"id":"sess-1"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-1/shell":
+			var body struct {
+				Command string `json:"command"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.Contains(body.Command, "SLEEP") {
+				select {
+				case <-time.After(2 * time.Second):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			marker := "__COORDINATOR_RC_"
+			idx := strings.Index(body.Command, marker)
+			nonce := ""
+			if idx >= 0 {
+				rest := body.Command[idx+len(marker):]
+				if end := strings.Index(rest, "__="); end > 0 {
+					nonce = rest[:end]
+				}
+			}
+			out, _ := json.Marshal(map[string]string{"output": "ok\n" + ExitMarker(nonce) + "0\n"})
+			_, _ = w.Write(out)
+		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-1/abort":
+			aborted.Store(true)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	scrubber := redact.NewScrubber()
+	server := inventory.Server{
+		Name:   "gz-1",
+		OS:     "linux",
+		Access: inventory.AccessSpec{Type: "opencode", URL: srv.URL, Credential: "env:OC"},
+	}
+
+	// Success
+	ch := NewOpencodeChannel(server, pass, srv.Client(), scrubber)
+	res, err := ch.Exec(context.Background(), "echo ok", 5*time.Second)
+	if err != nil {
+		t.Fatalf("Exec failed: %v", err)
+	}
+	if res.ExitCode != 0 || res.Output != "ok" {
+		t.Fatalf("unexpected opencode result: %+v", res)
+	}
+
+	// Timeout calls abort
+	res, err = ch.Exec(context.Background(), "SLEEP", 150*time.Millisecond)
+	if err == nil || !res.TimedOut {
+		t.Fatalf("expected timeout result, got res=%+v err=%v", res, err)
+	}
+	if !aborted.Load() {
+		t.Fatal("expected opencode abort endpoint to be called on timeout")
+	}
+
+	// Auth failure redacts password
+	badCh := NewOpencodeChannel(server, "wrong-password-123", srv.Client(), scrubber)
+	_, err = badCh.Exec(context.Background(), "echo hi", 2*time.Second)
+	if err == nil || strings.Contains(err.Error(), pass) {
+		t.Fatalf("expected redacted auth error, got: %v", err)
+	}
+}

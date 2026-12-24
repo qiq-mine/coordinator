@@ -52,13 +52,14 @@ func (r *Registry) InvestigatorForServer(srv inventory.Server) (Investigator, er
 	switch r.investigateMode {
 	case "disabled":
 		return DisabledInvestigator{}, nil
-	default:
+	case "allowlist", "opencode":
+		// A 段默认走协调端硬校验的只读命令白名单；opencode 智能体模式在 B 段按 V4 结论启用。
 		ch, err := r.ForServer(srv)
 		if err != nil {
 			return nil, err
 		}
-		_ = ch
-		// M3 会在此挂载 AllowlistInvestigator；M2 阶段先返回 DisabledInvestigator 占位。
+		return NewAllowlistInvestigator(ch, srv.OS, r.scrubber, nil), nil
+	default:
 		return DisabledInvestigator{}, nil
 	}
 }

@@ -1,0 +1,95 @@
+package probe
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/qiq-mine/coordinator/internal/channel"
+	"github.com/qiq-mine/coordinator/internal/inventory"
+)
+
+type fakeChannel struct {
+	out string
+	err error
+}
+
+func (f fakeChannel) Exec(context.Context, string, time.Duration) (channel.ExecResult, error) {
+	if f.err != nil {
+		return channel.ExecResult{ExitCode: -1}, f.err
+	}
+	return channel.ExecResult{Output: f.out, ExitCode: 0}, nil
+}
+
+type fakeProvider struct{ ch channel.Channel }
+
+func (f fakeProvider) ForServer(inventory.Server) (channel.Channel, error) { return f.ch, nil }
+
+func TestProbeCell_HealthAndWeakFallback(t *testing.T) {
+	t.Run("with healthUrl healthy", func(t *testing.T) {
+		p := NewProber(fakeProvider{ch: fakeChannel{out: `---VERSION---
+v1.2.3
+---DISK---
+92
+---SERVICE---
+active
+---HEALTH---
+200
+---RELEASES---
+v1.2.2
+v1.2.3
+v1.2.3.tar.gz.part
+`}}, 5*time.Second)
+
+		cell := inventory.CellView{
+			Key:        inventory.CellKey{Project: "portal", Server: "gz-1"},
+			Project:    inventory.Project{Name: "portal", HealthURL: "http://127.0.0.1:8080/healthz"},
+			Server:     inventory.Server{Name: "gz-1", OS: "linux"},
+			Deployment: inventory.Deployment{Project: "portal", Server: "gz-1", Dir: "/srv/portal", Port: 8080, Service: "portal"},
+		}
+		r := p.ProbeCell(context.Background(), cell)
+		if r.Status != StatusHealthy || r.WeakVerify || r.Version != "v1.2.3" || r.DiskUsedPct != 92 {
+			t.Fatalf("unexpected report: %+v", r)
+		}
+		if len(r.Releases) != 2 {
+			t.Fatalf("expected 2 clean releases (excluding .part), got %v", r.Releases)
+		}
+	})
+
+	t.Run("without healthUrl sets WeakVerify", func(t *testing.T) {
+		p := NewProber(fakeProvider{ch: fakeChannel{out: `---VERSION---
+unknown
+---DISK---
+40
+---SERVICE---
+active
+---HEALTH---
+PORT_UP
+---RELEASES---
+`}}, 5*time.Second)
+
+		cell := inventory.CellView{
+			Key:        inventory.CellKey{Project: "worker", Server: "gz-2"},
+			Project:    inventory.Project{Name: "worker"},
+			Server:     inventory.Server{Name: "gz-2", OS: "linux"},
+			Deployment: inventory.Deployment{Project: "worker", Server: "gz-2", Dir: "/srv/worker", Port: 9000, Service: "worker"},
+		}
+		r := p.ProbeCell(context.Background(), cell)
+		if !r.WeakVerify || r.Status != StatusHealthy || r.Version != StatusUnknown {
+			t.Fatalf("unexpected weak report: %+v", r)
+		}
+	})
+
+	t.Run("channel error marks unreachable", func(t *testing.T) {
+		p := NewProber(fakeProvider{ch: fakeChannel{err: errors.New("dial timeout")}}, 5*time.Second)
+		cell := inventory.CellView{
+			Key:    inventory.CellKey{Project: "portal", Server: "gz-1"},
+			Server: inventory.Server{Name: "gz-1", OS: "linux"},
+		}
+		r := p.ProbeCell(context.Background(), cell)
+		if r.Status != StatusUnreachable {
+			t.Fatalf("expected unreachable, got %s", r.Status)
+		}
+	})
+}

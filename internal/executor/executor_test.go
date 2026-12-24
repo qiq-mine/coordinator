@@ -491,6 +491,49 @@ func TestEngine_PreflightMismatchTriggersOnHalted(t *testing.T) {
 	}
 }
 
+func TestEngine_RecoverOnStartup_BatchesRestartRecoveryHook(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, nil, PassThroughVerifier{})
+	wave := []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+		Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+		Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+	}}}}
+	p1 := makeApprovedPlan(t, ps, "plan-r1", wave, nil)
+	p2 := makeApprovedPlan(t, ps, "plan-r2", wave, nil)
+	for _, p := range []*plan.Plan{p1, p2} {
+		if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var haltedCalls, batchCalls int
+	var batchLen int
+	eng.SetHooks(Hooks{
+		OnHalted: func(context.Context, *plan.Plan, string, string) {
+			haltedCalls++
+		},
+		OnRestartRecovered: func(_ context.Context, plans []*plan.Plan) {
+			batchCalls++
+			batchLen = len(plans)
+		},
+	})
+
+	ids, err := eng.RecoverOnStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("expected 2 recovered ids, got %v", ids)
+	}
+	if batchCalls != 1 || batchLen != 2 {
+		t.Fatalf("expected OnRestartRecovered called once with 2 plans, got calls=%d len=%d", batchCalls, batchLen)
+	}
+	if haltedCalls != 0 {
+		t.Fatalf("expected 0 per-plan OnHalted calls when OnRestartRecovered is set, got %d", haltedCalls)
+	}
+}
+
 func TestEngine_HaltsWhenConnectionSnapshotChangedAfterApproval(t *testing.T) {
 	cases := []struct {
 		name   string

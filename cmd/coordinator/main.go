@@ -149,6 +149,7 @@ func main() {
 			}
 			runDiagnosis(ctx, p, phase, reason)
 		},
+		OnRestartRecovered: knowHooks.OnRestartRecovered,
 	})
 
 	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑

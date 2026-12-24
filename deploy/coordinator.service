@@ -1,0 +1,22 @@
+[Unit]
+Description=coordinator release & maintenance control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=coordinator
+Group=coordinator
+WorkingDirectory=/opt/coordinator
+EnvironmentFile=/etc/coordinator/coordinator.env
+ExecStart=/opt/coordinator/coordinator
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -37,17 +37,24 @@ type BasisItem struct {
 }
 
 // TargetSnapshot 是锁定的目标格子元数据及渲染后的执行步骤。
+// Address / Access* / Credential 用于锁定批准时刻的连接信息，防止批准后改清单把命令打到另一台机器。
 type TargetSnapshot struct {
-	Server   string       `json:"server"`
-	OS       string       `json:"os"`
-	Dir      string       `json:"dir"`
-	Port     int          `json:"port,omitempty"`
-	Service  string       `json:"service,omitempty"`
-	Tags     []string     `json:"tags,omitempty"`
-	Precheck []runbook.Step `json:"precheck,omitempty"`
-	Deploy   []runbook.Step `json:"deploy"`
-	Verify   []runbook.Step `json:"verify"`
-	Rollback []runbook.Step `json:"rollback"`
+	Server     string         `json:"server"`
+	Address    string         `json:"address,omitempty"`
+	OS         string         `json:"os"`
+	AccessType string         `json:"accessType,omitempty"`
+	AccessURL  string         `json:"accessUrl,omitempty"`
+	AccessUser string         `json:"accessUser,omitempty"`
+	AccessPort int            `json:"accessPort,omitempty"`
+	Credential string         `json:"credential,omitempty"`
+	Dir        string         `json:"dir"`
+	Port       int            `json:"port,omitempty"`
+	Service    string         `json:"service,omitempty"`
+	Tags       []string       `json:"tags,omitempty"`
+	Precheck   []runbook.Step `json:"precheck,omitempty"`
+	Deploy     []runbook.Step `json:"deploy"`
+	Verify     []runbook.Step `json:"verify"`
+	Rollback   []runbook.Step `json:"rollback"`
 }
 
 // Wave 描述一个发布波次。

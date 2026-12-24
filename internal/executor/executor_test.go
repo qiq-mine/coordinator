@@ -445,3 +445,85 @@ func TestEngine_RecoverOnStartup(t *testing.T) {
 		t.Fatalf("status = %s, want halted", got.Status)
 	}
 }
+
+func TestEngine_HaltsWhenConnectionSnapshotChangedAfterApproval(t *testing.T) {
+	cases := []struct {
+		name   string
+		target plan.TargetSnapshot
+		want   string
+	}{
+		{
+			name: "address changed",
+			target: plan.TargetSnapshot{
+				Server:     "gz-1",
+				Address:    "10.0.0.99",
+				OS:         "linux",
+				AccessType: "opencode",
+				AccessURL:  "http://10.0.0.99:4096",
+				Credential: "env:OC1",
+				Dir:        "/srv/portal",
+				Deploy:     []runbook.Step{{Name: "d", Run: "echo deploy"}},
+				Verify:     []runbook.Step{{Name: "v", Run: "echo verify"}},
+				Rollback:   []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			},
+			want: "address",
+		},
+		{
+			name: "access type changed",
+			target: plan.TargetSnapshot{
+				Server:     "gz-1",
+				Address:    "10.0.0.1",
+				OS:         "linux",
+				AccessType: "ssh",
+				AccessUser: "deploy",
+				Credential: "env:OC1",
+				Dir:        "/srv/portal",
+				Deploy:     []runbook.Step{{Name: "d", Run: "echo deploy"}},
+				Verify:     []runbook.Step{{Name: "v", Run: "echo verify"}},
+				Rollback:   []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			},
+			want: "access.type",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			deployRan := false
+			eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+				if strings.Contains(cmd, "---VERSION---") {
+					return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+				}
+				if strings.Contains(cmd, "deploy") {
+					deployRan = true
+				}
+				return channel.ExecResult{ExitCode: 0}, nil
+			}, PassThroughVerifier{})
+
+			p := makeApprovedPlan(t, ps, "plan-conn-"+strings.ReplaceAll(tc.name, " ", "-"), []plan.Wave{
+				{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{tc.target}},
+			}, nil)
+
+			err := eng.Execute(context.Background(), p.ID)
+			if err == nil {
+				t.Fatalf("expected connection snapshot mismatch error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q should mention %q", err.Error(), tc.want)
+			}
+			if deployRan {
+				t.Fatalf("deploy must NOT run when connection snapshot disagrees with inventory")
+			}
+			got, _ := ps.Get(context.Background(), p.ID)
+			if got.Status != plan.StatusHalted {
+				t.Fatalf("status = %s, want halted", got.Status)
+			}
+			runs, err := eng.ListRuns(context.Background(), p.ID)
+			if err != nil || len(runs) == 0 {
+				t.Fatalf("expected run record with diagnostic reason, got runs=%v err=%v", runs, err)
+			}
+			if !strings.Contains(runs[0].Error, "快照不一致") {
+				t.Errorf("expected diagnostic reason in run error, got %q", runs[0].Error)
+			}
+		})
+	}
+}

@@ -164,16 +164,22 @@ func BuildFromIntent(
 			}
 
 			wave.Targets = append(wave.Targets, TargetSnapshot{
-				Server:   cell.Server.Name,
-				OS:       cell.Server.OS,
-				Dir:      cell.Deployment.Dir,
-				Port:     cell.Deployment.Port,
-				Service:  cell.Deployment.Service,
-				Tags:     cell.EffectiveTags,
-				Precheck: rendered.Precheck,
-				Deploy:   rendered.Deploy,
-				Verify:   rendered.Verify,
-				Rollback: rendered.Rollback,
+				Server:     cell.Server.Name,
+				Address:    cell.Server.Address,
+				OS:         cell.Server.OS,
+				AccessType: cell.Server.Access.Type,
+				AccessURL:  cell.Server.Access.URL,
+				AccessUser: cell.Server.Access.User,
+				AccessPort: cell.Server.Access.Port,
+				Credential: cell.Server.Access.Credential,
+				Dir:        cell.Deployment.Dir,
+				Port:       cell.Deployment.Port,
+				Service:    cell.Deployment.Service,
+				Tags:       cell.EffectiveTags,
+				Precheck:   rendered.Precheck,
+				Deploy:     rendered.Deploy,
+				Verify:     rendered.Verify,
+				Rollback:   rendered.Rollback,
 			})
 		}
 		p.Waves = append(p.Waves, wave)

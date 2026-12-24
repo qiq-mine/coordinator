@@ -218,6 +218,11 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 				e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "connect", reason, start)
 				return fmt.Errorf("%s", reason)
 			}
+			if mismatch := checkTargetConnectionSnapshot(target, srv); mismatch != "" {
+				reason := fmt.Sprintf("服务器 %s 连接信息与批准快照不一致，已中止且未开始 deploy: %s", target.Server, mismatch)
+				e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "connect", reason, start)
+				return fmt.Errorf("%s", reason)
+			}
 			ch, err := e.channels.ForServer(srv)
 			if err != nil {
 				reason := fmt.Sprintf("连接 %s 失败: %s", target.Server, e.scrubber.Scrub(err.Error()))
@@ -459,6 +464,11 @@ func (e *Engine) haltAndRollback(
 			rbErrors = append(rbErrors, target.Server+": server missing")
 			continue
 		}
+		if mismatch := checkTargetConnectionSnapshot(target, srv); mismatch != "" {
+			rollbackFailed = true
+			rbErrors = append(rbErrors, target.Server+": connection snapshot mismatch: "+mismatch)
+			continue
+		}
 		ch, err := e.channels.ForServer(srv)
 		if err != nil {
 			rollbackFailed = true
@@ -546,6 +556,32 @@ func (e *Engine) publishStep(p *plan.Plan, runID string, waveIdx int, server, ph
 		Output:    redact.TailLines(output, 40, 4096),
 		Message:   msg,
 	})
+}
+
+func checkTargetConnectionSnapshot(target plan.TargetSnapshot, srv inventory.Server) string {
+	var diffs []string
+	if target.Address != "" && target.Address != srv.Address {
+		diffs = append(diffs, fmt.Sprintf("address %q -> %q", target.Address, srv.Address))
+	}
+	if target.OS != "" && target.OS != srv.OS {
+		diffs = append(diffs, fmt.Sprintf("os %q -> %q", target.OS, srv.OS))
+	}
+	if target.AccessType != "" && target.AccessType != srv.Access.Type {
+		diffs = append(diffs, fmt.Sprintf("access.type %q -> %q", target.AccessType, srv.Access.Type))
+	}
+	if target.AccessURL != "" && target.AccessURL != srv.Access.URL {
+		diffs = append(diffs, fmt.Sprintf("access.url %q -> %q", target.AccessURL, srv.Access.URL))
+	}
+	if target.AccessUser != "" && target.AccessUser != srv.Access.User {
+		diffs = append(diffs, fmt.Sprintf("access.user %q -> %q", target.AccessUser, srv.Access.User))
+	}
+	if target.AccessPort != 0 && target.AccessPort != srv.Access.Port {
+		diffs = append(diffs, fmt.Sprintf("access.port %d -> %d", target.AccessPort, srv.Access.Port))
+	}
+	if target.Credential != "" && target.Credential != srv.Access.Credential {
+		diffs = append(diffs, fmt.Sprintf("access.credential %q -> %q", target.Credential, srv.Access.Credential))
+	}
+	return strings.Join(diffs, ", ")
 }
 
 func (e *Engine) lookupServer(name string) (inventory.Server, bool) {

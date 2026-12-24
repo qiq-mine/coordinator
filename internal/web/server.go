@@ -450,11 +450,8 @@ func (s *Server) handlePlanSuggestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	var body struct {
-		PlanID string `json:"planId"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	if err := s.suggest.Transition(r.Context(), id, suggest.StatusPlanned, body.PlanID); err != nil {
+	item, err := s.suggest.Get(r.Context(), id)
+	if err != nil {
 		status := http.StatusInternalServerError
 		if err == suggest.ErrNotFound {
 			status = http.StatusNotFound
@@ -462,17 +459,77 @@ func (s *Server) handlePlanSuggestion(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	item, err := s.suggest.Get(r.Context(), id)
-	if err != nil {
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+
+	var body struct {
+		PlanID string `json:"planId"`
 	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
 	prompt := "请根据维护建议出计划：" + item.Title
 	if item.Detail != "" {
 		prompt += "（" + item.Detail + "）"
 	}
+
+	// 若调用方显式指定了已存在的 planId，先校验计划存在后再标记建议为 planned。
+	if strings.TrimSpace(body.PlanID) != "" {
+		planID := strings.TrimSpace(body.PlanID)
+		if s.plans != nil {
+			if _, err := s.plans.Get(r.Context(), planID); err != nil {
+				s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "referenced plan not found: " + err.Error()})
+				return
+			}
+		}
+		if err := s.suggest.Transition(r.Context(), id, suggest.StatusPlanned, planID); err != nil {
+			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		updated, err := s.suggest.Get(r.Context(), id)
+		if err != nil {
+			s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"suggestion": updated,
+			"prompt":     prompt,
+		})
+		return
+	}
+
+	// 默认路径：先真正走规划入口生成待批准计划，成功后再把建议标成 planned 并写入 planId。
+	if s.agents == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "planning runtime not configured; suggestion kept open"})
+		return
+	}
+	p, valErrs, err := s.agents.PlanFromPrompt(r.Context(), item.Project, prompt)
+	if err != nil {
+		s.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": s.scrubber.Scrub(err.Error())})
+		return
+	}
+	if p == nil || p.Status != plan.StatusPendingApproval {
+		var msgs []string
+		for _, ve := range valErrs {
+			msgs = append(msgs, ve.Error())
+		}
+		msg := "计划校验未通过，建议保持 open"
+		if len(msgs) > 0 {
+			msg += "：" + strings.Join(msgs, "；")
+		}
+		s.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": s.scrubber.Scrub(msg)})
+		return
+	}
+
+	if err := s.suggest.Transition(r.Context(), id, suggest.StatusPlanned, p.ID); err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	updated, err := s.suggest.Get(r.Context(), id)
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"suggestion": item,
+		"suggestion": updated,
+		"plan":       BuildPlanCardView(p, nil, s.scrubber),
 		"prompt":     prompt,
 	})
 }

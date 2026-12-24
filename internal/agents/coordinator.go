@@ -236,6 +236,53 @@ func (r *Runtime) Diagnose(ctx context.Context, planID string) (DiagnosisReport,
 	return rep, nil
 }
 
+const chatPlanSysPrompt = `你是 coordinator 总管智能体。你只能调用只读工具查看清单、探测、日志；改动机器只能由人批准锁定计划后由纯 Go 执行器完成。
+若用户在请求出发布计划、修改已有计划（例如"别动某台机器"）或首次接入起草部署手册，请仅输出 JSON：
+{"action":"plan","project":"项目名","version":"版本","parentId":"可选，修改旧计划时填写","intent":{"title":"...","request":"...","project":"...","ref":"...","version":"...","waves":[{"name":"...","servers":["..."],"criteria":"..."}],"untouched":[{"cell":{"project":"...","server":"..."},"reason":"..."}],"failurePlan":{"stopAt":"...","rollbackTo":"..."},"risks":["..."],"uncertainties":["..."],"impact":{"estimatedDuration":60000000000,"downtime":false,"downtimeNote":"无"},"runbookDraft":"可选"}}
+若是普通问答，请直接用简洁中文回复。`
+
+// PlanFromPrompt 根据自然语言提示（如维护建议「据此出计划」）直接调用规划模型并运行 PlanWithRetry，
+// 仅在校验通过并落库为 pending_approval 时返回该计划。
+func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*plan.Plan, []plan.ValidationError, error) {
+	if r.model == nil {
+		return nil, nil, ErrModelNotConfigured
+	}
+	userPrompt := "用户消息：" + r.scrubber.Scrub(prompt)
+	reply, err := r.model.Complete(ctx, chatPlanSysPrompt, userPrompt)
+	if err != nil {
+		return nil, nil, err
+	}
+	action, ok := parseChatPlanAction(reply)
+	if !ok {
+		return nil, nil, fmt.Errorf("model did not return a valid plan intent")
+	}
+	targetProject := action.Project
+	if targetProject == "" {
+		targetProject = project
+	}
+	p, valErrs, planErr := r.PlanWithRetry(ctx, targetProject, action.Version, action.ParentID, nil,
+		func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error) {
+			if attempt == 0 {
+				return action.Intent, nil
+			}
+			errRaw, _ := json.Marshal(prevErrs)
+			retryReply, err := r.model.Complete(ctx, chatPlanSysPrompt,
+				fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw)))
+			if err != nil {
+				return plan.Intent{}, err
+			}
+			if next, ok := parseChatPlanAction(retryReply); ok {
+				return next.Intent, nil
+			}
+			return action.Intent, fmt.Errorf("model did not return valid plan intent on retry")
+		},
+	)
+	if planErr != nil {
+		return p, valErrs, planErr
+	}
+	return p, valErrs, nil
+}
+
 // ChatStream 处理总管对话请求，流式输出只读工具调用轨迹、文字回复与确定性计划卡片。
 func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(StreamEvent)) error {
 	emit := func(ev StreamEvent) {
@@ -280,10 +327,7 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 
 	// 3. 若配置了真实模型，调用模型生成回复或结构化规划意图；否则输出清晰的离线降级说明
 	if r.model != nil {
-		sysPrompt := `你是 coordinator 总管智能体。你只能调用只读工具查看清单、探测、日志；改动机器只能由人批准锁定计划后由纯 Go 执行器完成。
-若用户在请求出发布计划、修改已有计划（例如"别动某台机器"）或首次接入起草部署手册，请仅输出 JSON：
-{"action":"plan","project":"项目名","version":"版本","parentId":"可选，修改旧计划时填写","intent":{"title":"...","request":"...","project":"...","ref":"...","version":"...","waves":[{"name":"...","servers":["..."],"criteria":"..."}],"untouched":[{"cell":{"project":"...","server":"..."},"reason":"..."}],"failurePlan":{"stopAt":"...","rollbackTo":"..."},"risks":["..."],"uncertainties":["..."],"impact":{"estimatedDuration":60000000000,"downtime":false,"downtimeNote":"无"},"runbookDraft":"可选"}}
-若是普通问答，请直接用简洁中文回复。`
+		sysPrompt := chatPlanSysPrompt
 
 		var promptBuf strings.Builder
 		promptBuf.WriteString("用户消息：")

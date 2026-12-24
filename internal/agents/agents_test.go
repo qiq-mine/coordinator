@@ -414,3 +414,94 @@ deployments: []
 		t.Fatalf("server knowledge content missing note: %s", string(srvData))
 	}
 }
+
+func TestDiagnose_WritesProjectAndServerKnowledge(t *testing.T) {
+	dir, repo := setupAgentsGitRepo(t)
+	db, err := store.Open(filepath.Join(dir, "diag.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-prod-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-prod-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	knowStore := knowledge.NewStore(repo, redact.NewScrubber())
+	ps := plan.NewStore(db)
+	p := &plan.Plan{
+		ID:      "plan-diag-1",
+		Project: "portal",
+		Ref:     "v1",
+		Version: "v1",
+		Impact:  plan.Impact{EstimatedDuration: time.Minute},
+	}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv1.0.0\n---DISK---\n95\n---SERVICE---\nactive\n---HEALTH---\n500\n---RELEASES---\nv1.0.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, prober, nil, nil, ps, nil, redact.NewScrubber())
+	ro.SetKnowledge(knowStore)
+	ac := tools.NewActionToolset(ps)
+	rt := NewRuntime(&fakeModel{reply: "磁盘使用率 95% 导致服务异常"}, ro, ac, invMgr, nil, ps, redact.NewScrubber())
+	rt.SetKnowledge(knowStore)
+
+	rep, err := rt.Diagnose(context.Background(), p.ID)
+	if err != nil {
+		t.Fatalf("Diagnose failed: %v", err)
+	}
+	if !strings.Contains(rep.Summary, "磁盘使用率 95%") {
+		t.Fatalf("unexpected diagnosis summary: %s", rep.Summary)
+	}
+
+	projData, err := os.ReadFile(filepath.Join(dir, "knowledge", "projects", "portal.md"))
+	if err != nil {
+		t.Fatalf("expected project knowledge file: %v", err)
+	}
+	if !strings.Contains(string(projData), "诊断结论：磁盘使用率 95%") {
+		t.Fatalf("project knowledge missing diagnosis: %s", string(projData))
+	}
+
+	srvData, err := os.ReadFile(filepath.Join(dir, "knowledge", "servers", "gz-prod-1.md"))
+	if err != nil {
+		t.Fatalf("expected server knowledge file: %v", err)
+	}
+	if !strings.Contains(string(srvData), "诊断结论：磁盘使用率 95%") {
+		t.Fatalf("server knowledge missing diagnosis: %s", string(srvData))
+	}
+}

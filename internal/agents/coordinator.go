@@ -228,7 +228,16 @@ func (r *Runtime) Diagnose(ctx context.Context, planID string) (DiagnosisReport,
 				if conclusion, err := r.model.Complete(ctx, sysPrompt, userPrompt); err == nil && strings.TrimSpace(conclusion) != "" {
 					rep.Summary = r.scrubber.Scrub(strings.TrimSpace(conclusion))
 					if r.know != nil {
-						_ = r.know.Append(ctx, knowledge.ScopeProjects, p.Project, "诊断结论："+rep.Summary, p.ID)
+						entryText := "诊断结论：" + rep.Summary
+						_ = r.know.Append(ctx, knowledge.ScopeProjects, p.Project, entryText, p.ID)
+						seenServers := map[string]bool{}
+						for _, srv := range servers {
+							if srv == "" || seenServers[srv] {
+								continue
+							}
+							seenServers[srv] = true
+							_ = r.know.Append(ctx, knowledge.ScopeServers, srv, entryText, p.ID)
+						}
 					}
 				}
 			}

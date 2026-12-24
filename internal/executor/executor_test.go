@@ -446,6 +446,51 @@ func TestEngine_RecoverOnStartup(t *testing.T) {
 	}
 }
 
+func TestEngine_PreflightMismatchTriggersOnHalted(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		// 模拟批准后人为改了线上版本：v1.2.2 -> v9.9.9
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v9.9.9"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-preflight-halt", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+		}}},
+	}, nil)
+
+	var haltedCalled bool
+	var haltedPhase, haltedReason string
+	eng.SetHooks(Hooks{
+		OnHalted: func(_ context.Context, gotPlan *plan.Plan, phase, reason string) {
+			haltedCalled = true
+			haltedPhase = phase
+			haltedReason = reason
+			if gotPlan.ID != p.ID {
+				t.Errorf("OnHalted plan id = %s, want %s", gotPlan.ID, p.ID)
+			}
+		},
+	})
+
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected preflight mismatch error")
+	}
+	if !haltedCalled {
+		t.Fatal("expected OnHalted hook to be called on preflight mismatch")
+	}
+	if haltedPhase != "preflight" {
+		t.Fatalf("haltedPhase = %q, want preflight", haltedPhase)
+	}
+	if !strings.Contains(haltedReason, "v9.9.9") {
+		t.Fatalf("expected version change in haltedReason, got %q", haltedReason)
+	}
+}
+
 func TestEngine_HaltsWhenConnectionSnapshotChangedAfterApproval(t *testing.T) {
 	cases := []struct {
 		name   string

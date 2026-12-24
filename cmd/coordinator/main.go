@@ -16,6 +16,7 @@ import (
 	"github.com/qiq-mine/coordinator/internal/config"
 	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/observe"
 	"github.com/qiq-mine/coordinator/internal/patrol"
 	"github.com/qiq-mine/coordinator/internal/plan"
@@ -77,6 +78,7 @@ func main() {
 	prober := probe.NewProber(chReg, 30*time.Second)
 	obsStore := observe.NewStore(mainDB)
 	suggestStore := suggest.NewStore(mainDB)
+	knowStore := knowledge.NewStore(gitRepo, scrubber)
 	rbStore := runbook.NewStore(gitRepo)
 	planStore := plan.NewStore(mainDB)
 
@@ -92,8 +94,11 @@ func main() {
 	}
 
 	readOnly := tools.NewReadOnlyToolset(invMgr, rbStore, prober, obsStore, chReg, planStore, nil, scrubber)
+	readOnly.SetKnowledge(knowStore)
 	actions := tools.NewActionToolset(planStore)
+	actions.SetKnowledge(knowStore)
 	agentRT := agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
+	agentRT.SetKnowledge(knowStore)
 
 	// 执行器：未配置模型时仍确保硬门控与回滚有效；若配置了模型则使用防注入 Verifier
 	var verifier executor.Verifier = agentRT.Verifier()
@@ -108,9 +113,12 @@ func main() {
 			RollbackTimeout:      cfg.RollbackTimeout,
 		},
 	)
+	execEngine.SetHooks(knowStore.ExecutorHooks())
 	// 回填 executor 引用给只读工具集 read_run_log
 	readOnly = tools.NewReadOnlyToolset(invMgr, rbStore, prober, obsStore, chReg, planStore, execEngine, scrubber)
+	readOnly.SetKnowledge(knowStore)
 	agentRT = agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
+	agentRT.SetKnowledge(knowStore)
 
 	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑
 	if recovered, err := execEngine.RecoverOnStartup(context.Background()); err != nil {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/qiq-mine/coordinator/internal/artifact"
 	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/redact"
 	"github.com/qiq-mine/coordinator/internal/runbook"
@@ -48,7 +49,21 @@ type Runtime struct {
 	inv      *inventory.Manager
 	rb       *runbook.Store
 	plans    *plan.Store
+	know     *knowledge.Store
 	scrubber *redact.Scrubber
+}
+
+// SetKnowledge 注入经验沉淀 Store（用于规划、诊断与验证判定注入最近经验及沉淀诊断结论）。
+func (r *Runtime) SetKnowledge(k *knowledge.Store) {
+	r.know = k
+}
+
+// KnowledgeContext 返回指定项目与相关机器的受限经验上下文（项目最近 15 条，机器各最近 10 条）。
+func (r *Runtime) KnowledgeContext(project string, servers []string) string {
+	if r.know == nil {
+		return ""
+	}
+	return r.know.FormatContext(project, servers)
 }
 
 // NewRuntime 创建智能体运行时。
@@ -77,7 +92,9 @@ func NewRuntime(
 
 // Verifier 返回接入了防注入围栏与兜底逻辑的判定智能体。
 func (r *Runtime) Verifier() *ModelVerifier {
-	return NewModelVerifier(r.model, r.scrubber)
+	v := NewModelVerifier(r.model, r.scrubber)
+	v.SetKnowledge(r.know)
+	return v
 }
 
 // PlanWithRetry 根据规划意图构建并校验计划；若校验失败，携带错误信息最多重试 2 次，仍不通过则置为 blocked。
@@ -172,9 +189,25 @@ func (r *Runtime) Diagnose(ctx context.Context, planID string) (DiagnosisReport,
 	}
 	if r.readOnly != nil {
 		if obs, err := r.readOnly.ProbeCells(ctx, p.Project, nil); err == nil {
+			var servers []string
 			for _, o := range obs {
+				servers = append(servers, o.Cell.Server)
 				rep.Evidence = append(rep.Evidence, fmt.Sprintf("%s: version=%s status=%s disk=%d%% %s",
 					o.Cell, o.Version, o.Status, o.DiskUsedPct, r.scrubber.Scrub(o.Error)))
+			}
+			// 若配置了模型，结合历史经验给出诊断新结论并沉淀
+			if r.model != nil {
+				sysPrompt := "你是发布诊断智能体。基于现场只读证据和历史经验，用一两句话给出原因和建议。"
+				userPrompt := fmt.Sprintf("计划：%s（项目 %s）\n现场证据：\n%s", p.ID, p.Project, strings.Join(rep.Evidence, "\n"))
+				if kctx := r.KnowledgeContext(p.Project, servers); kctx != "" {
+					userPrompt += "\n\n历史经验：\n" + kctx
+				}
+				if conclusion, err := r.model.Complete(ctx, sysPrompt, userPrompt); err == nil && strings.TrimSpace(conclusion) != "" {
+					rep.Summary = r.scrubber.Scrub(strings.TrimSpace(conclusion))
+					if r.know != nil {
+						_ = r.know.Append(ctx, knowledge.ScopeProjects, p.Project, "诊断结论："+rep.Summary, p.ID)
+					}
+				}
 			}
 		}
 	}

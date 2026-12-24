@@ -11,12 +11,15 @@ import (
 
 	"github.com/qiq-mine/coordinator/internal/artifact"
 	"github.com/qiq-mine/coordinator/internal/auth"
+	"github.com/qiq-mine/coordinator/internal/channel"
+	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/plan"
+	"github.com/qiq-mine/coordinator/internal/probe"
 	"github.com/qiq-mine/coordinator/internal/redact"
+	"github.com/qiq-mine/coordinator/internal/runbook"
 	"github.com/qiq-mine/coordinator/internal/store"
 	"github.com/qiq-mine/coordinator/internal/tools"
-	"github.com/qiq-mine/coordinator/internal/executor"
 )
 
 type fakeModel struct {
@@ -138,5 +141,170 @@ func TestChatStream_EmitsToolTraceAndTextAndChecksAuth(t *testing.T) {
 	}
 	if !foundCard {
 		t.Fatalf("expected plan_card event after approve, got %+v", approveEvents)
+	}
+}
+
+type fakeProbeChannel struct{ out string }
+
+func (f fakeProbeChannel) Exec(context.Context, string, time.Duration) (channel.ExecResult, error) {
+	return channel.ExecResult{Output: f.out, ExitCode: 0}, nil
+}
+
+type fakeProbeProvider struct{ ch channel.Channel }
+
+func (f fakeProbeProvider) ForServer(inventory.Server) (channel.Channel, error) { return f.ch, nil }
+
+func TestPlanWithRetry_ProbesDependsOn_AndChatStreamPlansAndRevises(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "plan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+    tags: [灰度]
+  - name: gz-2
+    address: 10.0.0.2
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.2:4096
+      credential: env:OC2
+    tags: [正式]
+projects:
+  - name: auth-svc
+    type: service
+    repo: be/auth
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:9000/healthz
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: canary-then-prod
+    healthUrl: http://127.0.0.1:8080/healthz
+    dependsOn: [auth-svc]
+deployments:
+  - project: auth-svc
+    server: gz-1
+    dir: /srv/auth
+    port: 9000
+    service: auth
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+  - project: portal
+    server: gz-2
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rbContent := `# portal
+
+` + "```yaml coordinator-runbook" + `
+os:
+  linux:
+    deploy:
+      - name: pull
+        run: "echo deploy {{version}}"
+    verify:
+      - name: health
+        run: "echo ok"
+    rollback:
+      - name: revert
+        run: "echo rollback"
+` + "```" + `
+`
+	if err := os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(rbContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rbStore := runbook.NewStore(repo)
+	ps := plan.NewStore(db)
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv1.0.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.0.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, prober, nil, nil, ps, nil, redact.NewScrubber())
+	ac := tools.NewActionToolset(ps)
+
+	// 1. PlanWithRetry 探测 dependsOn 项目 auth-svc 并成功进入 pending_approval
+	rt := NewRuntime(nil, ro, ac, invMgr, rbStore, ps, redact.NewScrubber())
+	p, errs, err := rt.PlanWithRetry(context.Background(), "portal", "v1.1.0", "", nil,
+		func(context.Context, int, []plan.ValidationError) (plan.Intent, error) {
+			return plan.Intent{
+				Title:         "发布 portal v1.1.0",
+				Project:       "portal",
+				Ref:           "v1.1.0",
+				Version:       "v1.1.0",
+				Waves:         []plan.IntentWave{{Name: "灰度", Servers: []string{"gz-1"}}, {Name: "正式", Servers: []string{"gz-2"}}},
+				FailurePlan:   plan.FailurePlan{StopAt: "当前波次", RollbackTo: "v1.0.0"},
+				Risks:         []string{"在正式机现场构建（build.where=target）"},
+				Uncertainties: []string{"无"},
+				Impact:        plan.Impact{EstimatedDuration: time.Minute},
+			}, nil
+		})
+	if err != nil {
+		t.Fatalf("PlanWithRetry failed: %v (errs=%v)", err, errs)
+	}
+	if len(errs) > 0 || p.Status != plan.StatusPendingApproval {
+		t.Fatalf("expected pending_approval with no errors, got status=%s errs=%v", p.Status, errs)
+	}
+
+	// 2. ChatStream 配置模型后可直接产出待批准计划卡片
+	planJSON := `{"action":"plan","project":"portal","version":"v1.2.0","intent":{"title":"发布 portal v1.2.0","project":"portal","ref":"v1.2.0","version":"v1.2.0","waves":[{"name":"灰度","servers":["gz-1"]},{"name":"正式","servers":["gz-2"]}],"failurePlan":{"stopAt":"当前波次","rollbackTo":"v1.0.0"},"risks":["在正式机现场构建（build.where=target）"],"uncertainties":["无"],"impact":{"estimatedDuration":60000000000}}}`
+	rtWithModel := NewRuntime(&fakeModel{reply: planJSON}, ro, ac, invMgr, rbStore, ps, redact.NewScrubber())
+	var card1 *plan.Plan
+	if err := rtWithModel.ChatStream(context.Background(), "发一下 portal v1.2.0", func(ev StreamEvent) {
+		if ev.Type == "plan_card" {
+			card1, _ = ev.PlanCard.(*plan.Plan)
+		}
+	}); err != nil {
+		t.Fatalf("ChatStream plan failed: %v", err)
+	}
+	if card1 == nil || card1.Status != plan.StatusPendingApproval || card1.Revision != 1 {
+		t.Fatalf("expected rev 1 pending_approval card, got %+v", card1)
+	}
+
+	// 3. ChatStream 说「别动 gz-2」产出新版本计划（rev=2, ParentID=card1.ID）
+	reviseJSON := `{"action":"revise","project":"portal","version":"v1.2.0","parentId":"` + card1.ID + `","intent":{"title":"发布 portal v1.2.0（不动 gz-2）","project":"portal","ref":"v1.2.0","version":"v1.2.0","waves":[{"name":"灰度","servers":["gz-1"]}],"untouched":[{"cell":{"project":"portal","server":"gz-2"},"reason":"按人工要求不动"}],"failurePlan":{"stopAt":"当前波次","rollbackTo":"v1.0.0"},"risks":["在正式机现场构建（build.where=target）"],"uncertainties":["无"],"impact":{"estimatedDuration":60000000000}}}`
+	rtRevise := NewRuntime(&fakeModel{reply: reviseJSON}, ro, ac, invMgr, rbStore, ps, redact.NewScrubber())
+	var card2 *plan.Plan
+	if err := rtRevise.ChatStream(context.Background(), "别动 gz-2", func(ev StreamEvent) {
+		if ev.Type == "plan_card" {
+			card2, _ = ev.PlanCard.(*plan.Plan)
+		}
+	}); err != nil {
+		t.Fatalf("ChatStream revise failed: %v", err)
+	}
+	if card2 == nil || card2.Status != plan.StatusPendingApproval || card2.Revision != 2 || card2.ParentID != card1.ID {
+		t.Fatalf("expected rev 2 child of %s, got %+v", card1.ID, card2)
 	}
 }

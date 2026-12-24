@@ -74,6 +74,42 @@ func (r *Runtime) KnowledgeContext(project string, servers []string) string {
 	return r.know.FormatContext(project, servers)
 }
 
+// KnowledgeContextForProject 从当前清单收集该项目部署的全部机器，返回受限经验上下文（项目 15 条，每台机器 10 条）。
+func (r *Runtime) KnowledgeContextForProject(project string) string {
+	if r.know == nil || project == "" {
+		return ""
+	}
+	var servers []string
+	if r.inv != nil {
+		if inv := r.inv.Current(); inv != nil {
+			for _, d := range inv.Deployments {
+				if d.Project == project {
+					servers = append(servers, d.Server)
+				}
+			}
+		}
+	}
+	return r.KnowledgeContext(project, servers)
+}
+
+func (r *Runtime) knowledgeContextForMessage(message string) string {
+	if r.know == nil || r.inv == nil || r.inv.Current() == nil {
+		return ""
+	}
+	inv := r.inv.Current()
+	var parts []string
+	seen := map[string]bool{}
+	for _, proj := range inv.Projects {
+		if proj.Name != "" && strings.Contains(message, proj.Name) && !seen[proj.Name] {
+			seen[proj.Name] = true
+			if kctx := r.KnowledgeContextForProject(proj.Name); kctx != "" {
+				parts = append(parts, kctx)
+			}
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
 // NewRuntime 创建智能体运行时。
 func NewRuntime(
 	model ChatModel,
@@ -258,6 +294,9 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 		return nil, nil, ErrModelNotConfigured
 	}
 	userPrompt := "用户消息：" + r.scrubber.Scrub(prompt)
+	if kctx := r.KnowledgeContextForProject(project); kctx != "" {
+		userPrompt += "\n\n历史经验：\n" + kctx
+	}
 	reply, err := r.model.Complete(ctx, chatPlanSysPrompt, userPrompt)
 	if err != nil {
 		return nil, nil, err
@@ -276,8 +315,11 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 				return action.Intent, nil
 			}
 			errRaw, _ := json.Marshal(prevErrs)
-			retryReply, err := r.model.Complete(ctx, chatPlanSysPrompt,
-				fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw)))
+			retryPrompt := fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw))
+			if kctx := r.KnowledgeContextForProject(targetProject); kctx != "" {
+				retryPrompt += "\n\n历史经验：\n" + kctx
+			}
+			retryReply, err := r.model.Complete(ctx, chatPlanSysPrompt, retryPrompt)
 			if err != nil {
 				return plan.Intent{}, err
 			}
@@ -377,6 +419,10 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 				}
 			}
 		}
+		if kctx := r.knowledgeContextForMessage(message); kctx != "" {
+			promptBuf.WriteString("\n\n历史经验：\n")
+			promptBuf.WriteString(kctx)
+		}
 
 		reply, err := r.model.Complete(ctx, sysPrompt, promptBuf.String())
 		if err != nil {
@@ -393,8 +439,11 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 						return action.Intent, nil
 					}
 					errRaw, _ := json.Marshal(prevErrs)
-					retryReply, err := r.model.Complete(ctx, sysPrompt,
-						fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw)))
+					retryPrompt := fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw))
+					if kctx := r.KnowledgeContextForProject(action.Project); kctx != "" {
+						retryPrompt += "\n\n历史经验：\n" + kctx
+					}
+					retryReply, err := r.model.Complete(ctx, sysPrompt, retryPrompt)
 					if err != nil {
 						return plan.Intent{}, err
 					}

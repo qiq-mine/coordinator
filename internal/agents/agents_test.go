@@ -3,6 +3,7 @@ package agents
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -503,5 +504,81 @@ deployments:
 	}
 	if !strings.Contains(string(srvData), "诊断结论：磁盘使用率 95%") {
 		t.Fatalf("server knowledge missing diagnosis: %s", string(srvData))
+	}
+}
+
+func TestPlanning_InjectsBoundedKnowledgeContext(t *testing.T) {
+	dir, repo := setupAgentsGitRepo(t)
+	db, err := store.Open(filepath.Join(dir, "kctx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-prod-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-prod-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	knowStore := knowledge.NewStore(repo, redact.NewScrubber())
+
+	// 写入超过上限的项目经验（20 条，上限 15）与机器经验（14 条，上限 10）
+	var projLines, srvLines strings.Builder
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&projLines, "2026-12-25 [manual] proj-note-%02d\n", i)
+	}
+	for i := 1; i <= 14; i++ {
+		fmt.Fprintf(&srvLines, "2026-12-25 [manual] srv-note-%02d\n", i)
+	}
+	if err := repo.WriteFile("knowledge/projects/portal.md", []byte(projLines.String())); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.WriteFile("knowledge/servers/gz-prod-1.md", []byte(srvLines.String())); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &fakeModel{reply: "好的，已了解历史经验"}
+	ps := plan.NewStore(db)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
+	ac := tools.NewActionToolset(ps)
+	rt := NewRuntime(m, ro, ac, invMgr, nil, ps, redact.NewScrubber())
+	rt.SetKnowledge(knowStore)
+
+	if err := rt.ChatStream(context.Background(), "发一下 portal 新版本", nil); err != nil {
+		t.Fatalf("ChatStream failed: %v", err)
+	}
+	if strings.Contains(m.got, "proj-note-05") || !strings.Contains(m.got, "proj-note-06") || !strings.Contains(m.got, "proj-note-20") {
+		t.Fatalf("expected project knowledge capped to last 15 entries (06..20), got:\n%s", m.got)
+	}
+	if strings.Contains(m.got, "srv-note-04") || !strings.Contains(m.got, "srv-note-05") || !strings.Contains(m.got, "srv-note-14") {
+		t.Fatalf("expected server knowledge capped to last 10 entries (05..14), got:\n%s", m.got)
 	}
 }

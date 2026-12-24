@@ -79,7 +79,7 @@ func NewEngine(
 		events = NewEventBus()
 	}
 	if verifier == nil {
-		verifier = PassThroughVerifier{}
+		verifier = DoubtVerifier{}
 	}
 	return &Engine{
 		db:             db,

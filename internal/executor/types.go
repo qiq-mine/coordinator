@@ -40,7 +40,14 @@ type Verifier interface {
 	Judge(ctx context.Context, req VerifyRequest) (Verdict, error)
 }
 
-// PassThroughVerifier 在无模型配置时对已通过硬门控的步骤返回 pass（仅用于离线测试/明确配置）。
+// DoubtVerifier 在未配置判定模型时一律返回 doubt，触发停下与回滚（生产默认安全兜底）。
+type DoubtVerifier struct{}
+
+func (DoubtVerifier) Judge(context.Context, VerifyRequest) (Verdict, error) {
+	return Verdict{Status: VerdictDoubt, Reason: "验证判定模型未配置，按安全策略兜底为 doubt"}, nil
+}
+
+// PassThroughVerifier 在无模型配置时对已通过硬门控的步骤返回 pass（仅用于显式测试替身，严禁作为生产默认）。
 type PassThroughVerifier struct{}
 
 func (PassThroughVerifier) Judge(context.Context, VerifyRequest) (Verdict, error) {

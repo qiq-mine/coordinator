@@ -343,6 +343,39 @@ func TestEngine_RollbackOnSHA256Fail_TimeoutIndependentCtx_AndVerifierFault(t *t
 		}
 	})
 
+	t.Run("nil verifier defaults to doubt and rolls back", func(t *testing.T) {
+		var rolledBack bool
+		eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+			if strings.Contains(cmd, "---VERSION---") {
+				return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+			}
+			if strings.Contains(cmd, "rollback") {
+				rolledBack = true
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		}, nil)
+
+		p := makeApprovedPlan(t, ps, "plan-nil-verifier", []plan.Wave{
+			{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+				Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+				Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			}}},
+		}, nil)
+
+		if err := eng.Execute(context.Background(), p.ID); err == nil {
+			t.Fatal("expected error when verifier is nil (doubt)")
+		}
+		if !rolledBack {
+			t.Fatal("expected rollback when verifier is nil")
+		}
+		got, _ := ps.Get(context.Background(), p.ID)
+		if got.Status != plan.StatusHalted {
+			t.Fatalf("status = %s, want halted", got.Status)
+		}
+	})
+
 	t.Run("first deploy rollback failure enters failed status", func(t *testing.T) {
 		eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
 			if strings.Contains(cmd, "---VERSION---") {

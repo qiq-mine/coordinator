@@ -100,11 +100,8 @@ func main() {
 	agentRT := agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
 	agentRT.SetKnowledge(knowStore)
 
-	// 执行器：未配置模型时仍确保硬门控与回滚有效；若配置了模型则使用防注入 Verifier
-	var verifier executor.Verifier = agentRT.Verifier()
-	if chatModel == nil {
-		verifier = executor.PassThroughVerifier{}
-	}
+	// 执行器：始终使用带围栏的 Verifier；未配置模型或调用异常时一律兜底为 doubt 并停下回滚
+	verifier := agentRT.Verifier()
 	execEngine := executor.NewEngine(
 		mainDB, planStore, invMgr, chReg, prober, obsStore, verifier, scrubber, executor.NewEventBus(),
 		executor.Config{

@@ -9,20 +9,21 @@
 flowchart LR
   subgraph Browser["浏览器"]
     Chat["对话"]
-    Board["看板（A2UI 渲染）"]
+    Board["看板（确定性 JSON / A2UI）"]
   end
 
   subgraph Coord["协调端（内网一台机，单个 Go 进程）"]
-    API["HTTP API + SSE"]
+    API["HTTP API + SSE\n（写接口口令鉴权）"]
     Root["总管智能体"]
     Planner["规划智能体"]
     Diag["诊断智能体"]
     Patrol["巡检智能体"]
     Judge["验证判定智能体"]
-    Exec["执行器（程序）"]
-    Policy["计划校验（程序）"]
-    Store[("SQLite：计划 / 执行日志 / 会话 / 建议")]
-    Repo[("清单仓库本地克隆")]
+    Exec["执行器（纯 Go 状态机）"]
+    Policy["渲染与校验（程序）"]
+    Store[("coordinator.db\n计划 / 执行日志 / 建议 / known_hosts")]
+    SessionDB[("adk_sessions.db\nADK 会话")]
+    Repo[("清单仓库本地克隆\n（进程内 Mutex 串行）")]
     Ch["通道层"]
   end
 
@@ -31,13 +32,14 @@ flowchart LR
     SSH["外部机：sshd"]
   end
 
-  GitLab[("GitLab：清单仓库 / 项目仓库")]
+  GitLab[("GitLab：清单仓库\n（第一阶段不克隆项目仓库）")]
 
   Chat --> API --> Root
   Board --> API
   Root --> Planner & Diag & Patrol
+  Root -.-> SessionDB
   Planner --> Policy --> Store
-  API -- "人批准" --> Exec
+  API -- "人批准（ctx 鉴权）" --> Exec
   Exec --> Judge
   Exec --> Diag
   Planner & Diag & Patrol & Exec --> Ch
@@ -48,38 +50,44 @@ flowchart LR
 
 核心思路：
 
-1. **推理交给 ADK，动手交给程序。** 智能体可以读、可以想、可以出计划，但没有任何能改动机器的工具。改动机器只有一条路：人批准计划之后，由执行器按锁定的命令执行。
-2. **计划是数据，不是对话。** 计划先按固定结构生成，再经过程序校验，然后存库、锁定哈希。看板上的计划卡片由程序根据计划数据生成，不让模型自由发挥，保证你看到的就是将要执行的。
-3. **知识在清单仓库里。** 清单、部署手册、经验都是 GitLab 仓库里的文件，人和智能体都通过提交来改。
+1. **推理交给 ADK，动手交给程序。** 智能体可以读、可以想、可以出规划意图，但没有任何能改动机器的工具。改动机器只有一条路：人批准计划之后，由纯 Go 执行器按锁定的命令执行。
+2. **计划是数据，意图与渲染分离。** 规划智能体只产出结构化意图（目标格子、版本、偏离项、风险与预估），标准步骤和回滚命令由程序从部署手册安全渲染，经校验后存库并锁定规范化 SHA-256 哈希。看板上的计划卡片由程序根据锁定数据生成，不让模型自由发挥，保证看到的就是将要执行的。
+3. **知识在清单仓库里。** 清单、部署手册、经验都是 GitLab 仓库里的文件，人和智能体都通过提交来改。第一阶段协调端不克隆各项目仓库，版本切换在目标机上执行 `git fetch` 完成。
 
 ## 2. 技术栈
 
 | 项 | 选型 | 说明 |
 | --- | --- | --- |
 | 语言 | Go（跟随 ADK 要求，当前为 1.26） | 单个二进制，部署简单 |
-| 智能体框架 | `google.golang.org/adk/v2`（当前 v2.11.0） | 用 `llmagent`、`workflow`、`tool/functiontool`、`session/database`、`runner` |
+| 智能体框架 | `google.golang.org/adk/v2`（当前 v2.11.0） | 用 `llmagent`、`tool/functiontool`、`session/database`、`runner`；执行器不依赖实验性 `workflow` 编排 |
 | 模型 | 待定；接入路径为 `model/openaimodel` 的 Chat Completions 模式 | 国内模型和 vLLM 都提供 OpenAI 兼容接口。该包是实验特性 |
-| 存储 | SQLite（`github.com/glebarez/sqlite`，纯 Go，ADK 自身也依赖它） | 计划、执行日志、建议、对话，以及 ADK 会话 |
-| SSH | `golang.org/x/crypto/ssh` | |
-| Git | 调用系统 `git` 命令操作清单仓库的本地克隆 | 比纯 Go 实现更省心，凭据用 GitLab 令牌 |
-| 前端 | A2UI 官方 Web 渲染器，加少量普通页面组件 | 见第 10 节 |
+| 存储 | SQLite（`github.com/glebarez/sqlite`，纯 Go，ADK 自身也依赖它） | 分库：`coordinator.db`（业务数据）与 `adk_sessions.db`（ADK 会话），避免框架升级影响核心表；开启 `WAL` 与 `_busy_timeout=5000` |
+| SSH | `golang.org/x/crypto/ssh` | TOFU 主机指纹存于 `coordinator.db` 的 `known_hosts` 表 |
+| Git | 调用系统 `git` 命令操作清单仓库的本地克隆 | 凭据通过 `GIT_ASKPASS` / `http.extraHeader` 注入，不进 URL 和 `.git/config` |
+| 前端 | 确定性 JSON API + 轻量 Web 组件，按 V5 结论接入 A2UI 官方渲染器 | 见第 10 节 |
 
 ## 3. 代码结构
 
 ```text
-cmd/coordinator/        入口：读配置、组装依赖、启动 HTTP 和定时任务
+cmd/coordinator/        入口：读配置、注册脱敏、启动恢复、组装依赖、优雅停机
 internal/config/        配置（环境变量）
-internal/inventory/     清单仓库：拉取、解析、校验、回写观测字段、提交推送
-internal/channel/       通道层：SSH、opencode 执行、opencode 现场排查
-internal/probe/         只读探测：版本、健康、磁盘、进程
-internal/plan/          计划结构、校验器、哈希锁定、状态机、存储
-internal/executor/      执行器：逐步执行、超时监控、回滚、执行日志
+internal/redact/        全局脱敏器（凭据原值 + 常见令牌/私钥正则 + 尾部截断）
+internal/auth/          写操作口令恒定时间比对与 context Principal
+internal/store/         SQLite 打开（WAL/busy_timeout）与版本化迁移
+internal/inventory/     清单仓库：串行 git、解析、校验、observed 差异回写、提交推送
+internal/knowledge/     经验沉淀读写（脱敏、条数上限）
+internal/channel/       通道层：SSH、opencode 执行、跨 OS 包装、可插拔现场排查
+internal/probe/         只读探测：版本、健康、端口/进程兜底、磁盘、服务、旧备份
+internal/suggest/       维护建议存储、去重键与生命周期状态机
+internal/patrol/        定时巡检调度（跳过 running 项目）
+internal/runbook/       部署手册解析（OS 分节）、安全模板渲染、回滚安全 lint
+internal/plan/          计划结构、规范化哈希、意图渲染构建、校验器、diff、状态机
+internal/executor/      纯 Go 执行器：互斥、复核、看门狗、独立 ctx 回滚、启动恢复
+internal/tools/         给智能体用的只读工具与受鉴权动作工具（含探测缓存）
 internal/agents/        ADK 智能体定义：总管、规划、诊断、巡检、验证判定
-internal/tools/         给智能体用的只读工具（全部 functiontool）
-internal/knowledge/     经验和部署手册的读写
-internal/suggest/       维护建议
-internal/web/           HTTP API、SSE、A2UI 消息生成、静态文件
-web/                    前端
+internal/web/           HTTP API、写鉴权/限流中间件、SSE、A2UI 消息生成、静态文件
+web/                    前端静态资源（embed 打包）
+deploy/                 systemd 单元模板
 ```
 
 ## 4. 清单仓库
@@ -87,10 +95,10 @@ web/                    前端
 独立的 GitLab 仓库（例如 `ops/coordinator-inventory`），协调端在本地保留一份克隆。
 
 ```text
-inventory.yaml              服务器、项目、部署格子（人填 + 智能体回写 observed）
-runbooks/<project>.md       部署手册（智能体维护，经批准后提交）
-knowledge/projects/<name>.md  项目经验
-knowledge/servers/<name>.md   机器经验
+inventory.yaml                 服务器、项目、部署格子（人填 + 智能体回写 observed）
+runbooks/<project>.md          部署手册（智能体维护，经批准且执行成功后提交）
+knowledge/projects/<name>.md   项目经验
+knowledge/servers/<name>.md    机器经验
 ```
 
 ### 4.1 inventory.yaml 字段
@@ -121,10 +129,14 @@ projects:
     type: web                    # web | electron | service | other
     repo: frontend/portal
     branch: main
-    build: npm ci && npm run build      # 构建命令，或写 artifact: <产物地址模板>
+    build:                       # command 与 artifact 二选一
+      command: npm ci && npm run build
+      # artifact: https://artifacts.internal/portal/{{version}}.tar.gz
     verify: pre-release-e2e      # pre-release-e2e | canary-then-prod | smoke
     rollback: 用发布前备份还原    # 人话即可，部署手册里会落成具体命令
-    healthUrl: http://127.0.0.1:8080/healthz   # 可选
+    healthUrl: http://127.0.0.1:8080/healthz   # 可选；不填则回退检查端口和进程，并标弱验证
+    probe:                       # 可选；探测版本来源
+      versionCmd: git describe --tags --always --dirty
     dependsOn: [api]
     notes: 发布后 CDN 要等 5 分钟才刷新，别急着判失败
 
@@ -134,98 +146,158 @@ deployments:
     dir: /srv/portal
     port: 8080
     service: portal
+    tags: [正式]                 # 可选；默认继承 server.tags，用于同机混合部署（一灰度一正式）
     observed:                    # 智能体回写，人不填
       version: v1.4.2
       status: healthy            # healthy | unhealthy | unreachable | unknown
+      diskUsedPct: 42
+      serviceStatus: active
       checkedAt: 2026-12-24T13:00:00Z
 ```
 
-- **凭据**只写引用：`env:变量名` 或 `file:路径`，实际值在协调端机器上，不进仓库，也不进模型上下文。
-- **校验**：加载时检查引用完整性（格子引用的服务器和项目都存在）、必填字段、枚举值。出错时拒绝加载，并在看板上提示具体是哪一行。
+- **凭据**只写引用：`env:变量名` 或 `file:路径`。解析后的实际值在启动时自动注册进全局 `redact.Scrubber`，不进仓库、不进日志、不进模型上下文。
+- **版本探测规则**：优先使用 `probe.versionCmd`；未配置时，若部署目录是 git 仓库则默认尝试 `git describe --tags --always`（退回 `git rev-parse --short HEAD`）；均不可得时显式标为 `unknown`，并在计划风险/不确定中注明，绝不猜测。
+- **校验**：加载时检查引用完整性（格子引用的服务器和项目都存在）、必填字段、枚举值、凭据前缀、`build` 二选一。出错时拒绝加载，并在看板上提示具体字段路径与行号。
 
-### 4.2 写入规则
+### 4.2 写入规则与并发控制
 
 | 内容 | 谁写 | 怎么写 |
 | --- | --- | --- |
 | 人填字段 | 人 | 人自己提交。智能体永远不改，觉得有问题时只提维护建议 |
-| `observed` | 智能体 | 只在版本或状态发生变化时提交，避免每次巡检都产生提交；提交信息写明原因 |
-| 经验 | 智能体 / 人 | 执行结束、诊断结束或人说「记一下」时追加并提交 |
+| `observed` | 智能体 | 只在版本或状态发生变化时提交，避免每次巡检产生噪音提交；提交信息写明原因 |
+| 经验 | 智能体 / 人 | 按第 12 节触发规则追加并提交 |
 | 部署手册 | 智能体 | 随计划一起批准；执行成功后才提交。执行失败时，修订版随下一份计划再批 |
 
-提交前先 `git pull --rebase`。遇到冲突时放弃本次回写并重新拉取，不覆盖人的改动。
+- **串行化与冲突恢复**：`inventory.GitRepo` 内置 `sync.Mutex`，串行化所有写操作（防止巡检、并行执行器、写经验撞 `.git/index.lock`）。每次提交前执行 `git pull --rebase`；遇到冲突或推送失败时，自动执行 `git rebase --abort`（如处于 rebase 中）并复位工作区到 `origin/<branch>`，放弃本次回写并返回冲突错误，绝不留下 dirty 状态或覆盖人的改动。
+- **Git 凭据**：通过 `GIT_ASKPASS`（或环境变量注入的 `http.extraHeader`）提供 GitLab 令牌，禁止拼入 remote URL 或写入 `.git/config`。
 
 ## 5. 部署手册
 
-每个项目一份 Markdown 文件，前面是给人看的说明，后面是一个机器可读的步骤块。
+每个项目一份 Markdown 文件，前面是给人看的说明，后面是**带唯一标记**的机器可读步骤块（` ```yaml coordinator-runbook `），避免把说明里的示例 YAML 块误解析。支持单 OS 或按 `os: { linux: ..., windows: ... }` 分节。
 
 ````markdown
 # portal 部署手册
 
-适用：Linux，on-target 构建。最后修订：2026-12-24，计划 plan-xxxx。
+适用：Linux / Windows。最后修订：2026-12-24，计划 plan-xxxx。
 
 ## 说明
-- 服务由 systemd 管理，单元名 portal。
-- 构建产物在 dist/，nginx 直接读这个目录。
+- Linux 服务由 systemd 管理，单元名 portal；构建产物在 dist/。
 - 坑：npm ci 在 gz-prod-1 上需要走内网镜像（见经验）。
 
 ## 步骤
-```yaml
-precheck:
-  - name: 磁盘余量大于 10%
-    run: df -P {{dir}} | awk 'NR==2 { exit ($5+0 > 90) }'
-deploy:
-  - name: 备份
-    run: rm -rf {{dir}}.bak && cp -a {{dir}} {{dir}}.bak
-  - name: 切到目标版本
-    run: cd {{dir}} && git fetch --tags --force && git checkout -f --detach {{ref}}
-  - name: 构建
-    run: cd {{dir}} && npm ci && npm run build
-  - name: 重启
-    run: sudo systemctl restart {{service}}
-verify:
-  - name: 健康检查
-    run: curl -fsS -o /dev/null -w '%{http_code}' {{healthUrl}}
-rollback:
-  - name: 还原备份
-    run: rm -rf {{dir}} && mv {{dir}}.bak {{dir}} && sudo systemctl restart {{service}}
+```yaml coordinator-runbook
+os:
+  linux:
+    precheck:
+      - name: 磁盘余量大于 10%
+        timeout: 30s
+        run: df -P {{dir}} | awk 'NR==2 { exit ($5+0 > 90) }'
+    deploy:
+      - name: 备份当前目录
+        run: set -e; test ! -e {{dir}}.bak.{{planID}} && cp -a {{dir}} {{dir}}.bak.{{planID}}
+      - name: 切到目标版本
+        run: cd {{dir}} && git fetch --tags --force && git checkout -f --detach {{ref}}
+      - name: 构建
+        run: cd {{dir}} && npm ci && npm run build
+      - name: 重启
+        run: sudo systemctl restart {{service}}
+    verify:
+      - name: 健康检查
+        timeout: 1m
+        run: curl -fsS -o /dev/null -w '%{http_code}' {{healthUrl}}
+    rollback:
+      - name: 原子还原备份
+        run: |
+          set -e
+          test -d {{dir}}.bak.{{planID}} || { echo "missing backup"; exit 1; }
+          rm -rf {{dir}}.failed.{{planID}}
+          mv {{dir}} {{dir}}.failed.{{planID}}
+          mv {{dir}}.bak.{{planID}} {{dir}}
+          sudo systemctl restart {{service}}
+  windows:
+    precheck:
+      - name: 磁盘余量大于 10%
+        run: |
+          $d = (Get-Item {{dir}}).PSDrive
+          if (($d.Free / ($d.Free + $d.Used)) -lt 0.1) { throw "low disk" }
+    deploy:
+      - name: 备份当前目录
+        run: Copy-Item -Recurse -Force {{dir}} "{{dir}}.bak.{{planID}}"
+      - name: 切到目标版本
+        run: Set-Location {{dir}}; git fetch --tags --force; git checkout -f --detach {{ref}}
+      - name: 构建
+        run: Set-Location {{dir}}; npm ci; npm run build
+      - name: 重启服务
+        run: Restart-Service -Name {{service}}
+    verify:
+      - name: 健康检查
+        run: |
+          $r = Invoke-WebRequest -UseBasicParsing -Uri {{healthUrl}} -TimeoutSec 15
+          if ($r.StatusCode -lt 200 -or $r.StatusCode -ge 400) { throw "bad status $($r.StatusCode)" }
+    rollback:
+      - name: 原子还原备份
+        run: |
+          $bak = "{{dir}}.bak.{{planID}}"
+          if (-not (Test-Path $bak)) { throw "missing backup" }
+          $failed = "{{dir}}.failed.{{planID}}"
+          if (Test-Path $failed) { Remove-Item -Recurse -Force $failed }
+          Rename-Item {{dir}} $failed
+          Rename-Item $bak {{dir}}
+          Restart-Service -Name {{service}}
 ```
 ````
 
-- **首次接入**：规划智能体用只读工具摸目标机（目录结构、`systemctl` 或 Windows 服务、监听端口、进程、已有脚本），参考同类项目的手册起草一份，随第一份计划一起交给人批准。
-- **之后**：计划里的步骤由手册渲染出来；如果规划智能体认为这次需要偏离手册（比如多一步迁移），偏离的部分在计划卡片上单独标出来。
-- **变量**：只能使用格子、项目、计划里已有的值（`dir`、`port`、`service`、`ref`、`version`、`healthUrl`、`previousVersion` 等）。缺值时渲染失败，计划不能进入待批准。
+- **备份与回滚安全**：禁止直接 `rm -rf {{dir}} && mv {{dir}}.bak {{dir}}`（备份缺失或中途中断时会直接删空线上目录）。必须使用带 `{{planID}}` 的独立备份目录，并在回滚前校验备份存在后切换。手册加载时执行安全 lint 告警危险模式。
+- **模板变量校验与防注入**：仅允许白名单变量（`dir`、`port`、`service`、`ref`、`version`、`healthUrl`、`previousVersion`、`planID`）。渲染前严格校验格式：`ref` 遵循 git ref 规则（禁 `-` 开头、禁空白与 shell 元字符）；`dir` 为合法绝对路径（禁 `/`、`..`、控制字符）；`port` 为 1–65535 整数；`healthUrl` 限 `http://` 或 `https://`。渲染时按目标 OS 做 shell quoting（POSIX single-quote / PowerShell single-quote）；缺值或存在未渲染 `{{` 一律失败，计划不能进入待批准。
+- **首次接入**：规划智能体用只读工具摸目标机（目录结构、`systemctl` 或 Windows 服务、监听端口、进程、已有脚本），参考同类项目手册起草一份，随第一份计划一起批准；执行成功后才提交进清单仓库。
+- **之后**：标准步骤由程序直接从手册渲染填入计划；若规划智能体认为本次需要偏离手册（如增加迁移步骤），偏离项作为 `deviation` 单独标明并写清理由。
 
 ## 6. 智能体设计
 
-所有智能体都用 `llmagent` 构建，挂载的工具全部是只读的。
+所有智能体都用 `llmagent` 构建，严禁挂载任何修改目标机器的工具。
 
 | 智能体 | 触发 | 工具 | 输出 |
 | --- | --- | --- | --- |
-| 总管 | 对话消息 | 转交给子智能体；查询计划、执行、建议；`approve_plan`、`reject_plan`、`note` | 回复文字或 A2UI 卡片 |
-| 规划 | 总管转交；诊断后重新出方案 | `read_inventory`、`read_runbook`、`read_knowledge`、`probe_cells`、`investigate`（现场只读排查）、`list_similar_projects` | 计划草稿（按 `ResponseSchema` 输出的固定结构） |
-| 验证判定 | 执行器在每个验证步骤之后调用 | 无（输入是验证输出、计划里的验证标准、经验） | `pass` / `fail` / `doubt`，附理由 |
-| 诊断 | 执行停下后 | `probe_cells`、`investigate`、`read_run_log`、`read_knowledge` | 原因、证据、可选方案；可直接交给规划智能体出新计划 |
-| 巡检 | 定时 | `probe_cells`、`investigate`、`read_knowledge` | 维护建议 |
+| 总管 | 对话消息 | 转交给子智能体；查询计划、执行、建议；`approve_plan`、`reject_plan`、`note`（均从 `ctx` 校验已认证操作者） | 回复文字或 A2UI 卡片 |
+| 规划 | 总管转交；诊断后重新出方案 | `read_inventory`、`read_runbook`、`read_knowledge`、`probe_cells`（写入会话探测缓存）、`investigate`、`list_similar_projects` | **结构化规划意图**（项目、ref/version、波次格子、偏离项、风险、预估、手册草稿），标准命令由程序渲染 |
+| 验证判定 | 执行器在硬门控通过后调用 | 无（输入是分隔符包裹的脱敏验证输出、验证标准、经验） | `pass` / `fail` / `doubt`，附理由与引用证据 |
+| 诊断 | 执行停下后 | `probe_cells`、`investigate`、`read_run_log`、`read_knowledge` | 原因、证据、可选方案；可转规划智能体出新计划 |
+| 巡检 | 定时（可选增强） | `probe_cells`、`investigate`、`read_knowledge` | 为异常建议补充排查证据与分析 |
 
-### 6.1 批准为什么不交给模型
+### 6.1 批准边界与口令隔离
 
 批准有两个入口：
 
-- 看板上的「批准」按钮，直接调用 API。
-- 对话里说「批准」。总管调用 `approve_plan`，这个工具配置了 `RequireConfirmation`，对话里会弹出确认卡片，人点确认后才真正生效。
+- 看板上的「批准」按钮，直接调用 `POST /api/plans/{id}/approve`。
+- 对话里说「批准」。总管调用 `approve_plan(planID)`，若 M0 V1 验证通过则配合 `RequireConfirmation` 弹出确认卡片，否则返回确定性计划卡片由人点击按钮批准。
 
-两条路最后都进入同一个程序函数 `ApprovePlan(planID, hash, by)`。这个函数会校验口令、计划状态，以及哈希与卡片上展示的版本一致。由于 ADK Go 的工具确认还是实验特性，计划的批准状态始终以我们自己的数据库为准，不依赖 ADK 会话里的确认记录（验证项 V1）。
+关键安全约束：
 
-### 6.2 计划校验器
+1. **口令绝不进入模型**：口令只在 HTTP 中间件用 `crypto/subtle.ConstantTimeCompare` 校验，并通过 `context.Context` 注入 `auth.Principal`。`approve_plan`、`reject_plan`、`note` 等写动作工具只从 `ctx` 校验身份，严禁在工具参数中出现口令。
+2. **哈希来自锁定快照**：对话入口的 `approve_plan` 不接受模型自由填写的 `hash`，而是绑定会话最近展示的那份 `pending_approval` 计划的锁定快照（若存在多份待批计划则提示用户指明）。
+3. **单一程序入口与持久化真相**：两条路最终都进入 `plan.Store.ApprovePlan(ctx, planID, hash)`，以 `coordinator.db` 的原子条件更新为准，不依赖 ADK 实验性的内存确认记录。
 
-规划智能体输出的计划草稿必须先通过程序校验，才能进入待批准。不通过时，把错误交回规划智能体修正，最多重试 2 次，仍不通过就把问题告诉人。
+### 6.2 验证判定防注入与兜底
+
+- **确定性硬门控优先**：验证步骤退出码非 0、或健康检查 HTTP 状态码非 2xx/3xx 时，执行器直接判 `fail`，不进入判定模型。
+- **数据围栏防注入**：送入判定模型的命令输出先做脱敏和尾部截断，并用明确分隔符标记为不可信观测数据，防止目标机输出里出现 `"RESULT: PASS"` 等诱导文本。
+- **模型故障兜底**：判定模型超时、报错或返回非法结构时，一律兜底为 `doubt`，进入停下并回滚流程，绝不静默判过或跳过。
+
+### 6.3 意图渲染与计划校验器
+
+将原 V6 退路升为主路径：**规划智能体只输出结构化意图（`plan.Intent`），程序从部署手册渲染出 `Waves` 并从本次规划会话的 `ProbeCache` 自动回填 `Basis`**，既消除模型抄错命令或伪造探测的风险，也显著降低对模型结构化输出的要求。
+
+生成后的 `Plan` 必须通过校验器才能进入 `pending_approval`；失败时将错误交回规划智能体修正，最多重试 2 次，仍不通过则置为 `blocked` 并把原因告知人：
 
 - 目标机器、格子都在清单里。
-- 每个会改动机器的步骤所在的格子，都有验证步骤和回滚步骤。
-- 带「正式」标签的机器数超过 1 台时，必须分波次；带「灰度」标签的机器（没有的话取第一台）排在第一波。
-- 命令只能来自部署手册的渲染结果；偏离手册的步骤必须标为 `deviation` 并写明理由。
-- 现状依据来自本次规划时的实际探测，不能只抄清单里的 `observed`。
-- 时长预估、停机说明、风险与不确定这几项必须填写；风险可以写「无」，但不能留空。
+- 每个会改动机器的格子，都有 `verify` 和 `rollback` 步骤。
+- 带「正式」标签的格子数超过 1 个时，必须分波次；带「灰度」标签的格子（没有则取首个）排在第一波。
+- 偏离手册的步骤必须标为 `deviation` 并写明理由。
+- `Basis` 来自本次规划的实际探测且时间戳新鲜（≤ 10 分钟），不得只抄清单里的 `observed`。
+- 未配置 `healthUrl` 的项目，校验已回退检查端口和进程，且 `Uncertainties` 中包含「验证依据较弱」说明。
+- `dependsOn` 依赖项目已探测；若依赖项目不健康，必须在 `Risks` 中明示或阻断。
+- `Impact.EstimatedDuration > 0`、停机说明、`Risks`、`Uncertainties` 均已填写（风险无异常时可显式写「无」）。
+- `FailurePlan` 与 `Waves` 的机器范围一致，并通过 `runbook.LintSafety` 检查（严重危险模式阻断）。
 
 ## 7. 计划
 
@@ -234,82 +306,97 @@ rollback:
 ```go
 type Plan struct {
     ID, Title, Request string
-    Revision     int
-    ParentID     string          // 修改或重新出方案时指向上一版
-    Project      string
-    Ref, Version string
-    Basis        []BasisItem      // 现状依据：每个格子的版本、健康、探测时间、异常
-    Waves        []Wave           // 每波：格子列表、步骤（precheck/deploy/verify）、回滚步骤、通过标准
-    Untouched    []string         // 不动的格子及原因
-    FailurePlan  FailurePlan      // 停在哪、回滚到什么、哪些不动
-    Risks, Uncertainties []string
-    Impact       Impact           // 预估时长、是否停机
-    Deviations   []Deviation      // 偏离部署手册的步骤
-    RunbookDraft string           // 首次接入或修订时附带的手册草稿
-    Status       PlanStatus
-    Hash         string           // 批准时锁定：Waves、Ref、Version、FailurePlan、RunbookDraft
-    ApprovedBy   string
-    ApprovedAt   time.Time
+    Revision           int
+    ParentID           string          // 修改或诊断重出方案时指向上一版
+    Project            string
+    Ref, Version       string
+    Basis              []BasisItem     // 现状依据：来自会话 ProbeCache（版本、健康、探测时间、异常）
+    Waves              []Wave          // 每波：目标格子展开元数据(server/dir/port/service/os)、已渲染步骤、回滚、通过标准
+    Untouched          []UntouchedItem // 不动的格子及原因
+    FailurePlan        FailurePlan     // 停在哪、回滚到什么、哪些不动
+    Risks              []string
+    Uncertainties      []string
+    Impact             Impact          // 预估时长（影响看门狗）、是否停机及说明
+    Deviations         []Deviation     // 偏离部署手册的步骤与理由
+    RunbookDraft       string          // 首次接入或修订时附带的手册草稿
+    Status             PlanStatus
+    Hash               string          // 锁定完整执行快照的规范化 JSON SHA-256
+    ApprovedBy         string
+    ApprovedAt         time.Time
+    ResolutionNote     string          // failed 人工处理后的闭环备注
 }
 ```
+
+- **完整哈希锁定**：`ComputeHash` 对规范化 JSON（确定性字段顺序，不含 `Title`/`ApprovedBy`/`ApprovedAt`/`Status` 等元信息）做 SHA-256，必须覆盖：`Project`、`Ref`、`Version`、`Basis`、`Waves`（含每台目标的 `server`/`dir`/`port`/`service` 与已渲染命令字符串）、`Untouched`、`FailurePlan`、`Deviations`、`Impact`、`RunbookDraft`。执行器只执行快照内的命令，批准后清单修改 `dir` 等字段不会影响或篡改已批命令。
+- **并发与幂等**：`ApprovePlan` 使用 SQLite 条件更新 `WHERE id = ? AND status = 'pending_approval' AND hash = ?`，保证并发重复点击最多只有一次生效。
 
 ### 7.2 状态机
 
 ```mermaid
 stateDiagram-v2
-  [*] --> draft: 规划智能体出草稿
-  draft --> pending_approval: 通过校验
+  [*] --> draft: 规划智能体出意图并由程序渲染
+  draft --> pending_approval: 通过校验并锁定哈希
   draft --> blocked: 校验失败或缺信息
-  pending_approval --> approved: 人批准
+  blocked --> superseded: 补充信息后生成新版本
+  pending_approval --> approved: 人批准（原子校验状态+哈希）
   pending_approval --> superseded: 人一句话修改，生成新版本
   pending_approval --> rejected: 人驳回
-  approved --> running: 执行器开跑
+  approved --> cancelled: 执行前人工撤回
+  approved --> running: 执行器开跑（项目互斥）
+  approved --> halted: 执行前复核不一致（不回滚，phase=preflight）
   running --> succeeded: 全部波次通过
-  running --> halted: 计划外，已按预案回滚
-  running --> failed: 回滚也失败，需要人工
-  halted --> [*]: 诊断给出新计划（新的 draft，ParentID 指向它）
+  running --> halted: 计划外，已按预案回滚当前波次
+  running --> failed: 回滚也失败，需要人工处理
+  failed --> resolved: 人工处置完毕并填备注
+  halted --> [*]: 诊断给出新计划（新 draft，ParentID 指向它）
 ```
 
-第二阶段 Web 项目会在 `draft` 和 `pending_approval` 之间加一个 `testing` 状态：测试不过就进入 `blocked`，不进待批准。
+第二阶段 Web 项目会在 `draft` 和 `pending_approval` 之间加入 `testing` 状态：测试不过进入 `blocked`，不进待批准。
 
 ### 7.3 修改
 
-人说「别动 gz-prod-2」「先发 2 台」这类话时，总管把原计划和这句话一起交给规划智能体，生成第 N+1 版；原版本标为 `superseded`。卡片上会显示与上一版的差异。
+人说「别动 gz-prod-2」「先发 2 台」这类话时，总管把原计划和这句话交给规划智能体，生成第 N+1 版；原版本标为 `superseded`。卡片展示与上一版的差异（`plan.Diff`）。
 
 ## 8. 执行器
 
-执行器是程序，不是模型。实现上用 ADK `workflow` 的 `DynamicNode` 编排：执行步骤用函数节点，验证判定用智能体节点。步骤日志写进我们自己的表，作为唯一的事实来源（验证项 V2）。
+执行器是**纯 Go 确定性状态机**，不再绑定 ADK `workflow.DynamicNode`（避免实验特性与框架隐式重试导致有副作用的部署步骤被重复执行）。仅在验证判定和诊断阶段调用 ADK 智能体。步骤日志写入 `coordinator.db` 作为唯一事实来源。
 
 ```mermaid
 flowchart TD
-  A[批准] --> B[校验哈希与状态]
+  A[批准] --> B[二次校验哈希、状态与项目互斥]
   B --> C[执行前复核现状]
-  C -- 与依据不一致 --> H
+  C -- 与 Basis 不一致 --> HP[halted: phase=preflight，不回滚]
   C -- 一致 --> W{下一波次}
-  W -- 有 --> S[逐台逐步执行]
+  W -- 有 --> S[逐台落库 deploy_started=true 后逐步执行]
   S -- 步骤失败 / 连不上 / 超时 --> H
-  S --> V[验证步骤输出交给判定智能体]
+  S --> V[硬门控 + 验证判定智能体]
   V -- pass --> W
-  V -- fail / doubt --> H
-  W -- 没有 --> OK[成功：探测回写、记经验、提交手册]
-  H[停下] --> R[按失败预案回滚当前波次已改动的机器]
-  R --> D[诊断智能体：原因、证据、方案]
+  V -- fail / doubt / 模型故障 --> H
+  W -- 没有 --> OK[succeeded：探测回写、按规则记经验、提交手册]
+  H[停下] --> R[独立 ctx 回滚当前波次 deploy_started=true 的机器]
+  R -- 回滚失败 --> F[failed：看板标红，待人工闭环]
+  R -- 回滚成功 --> D[诊断智能体：原因、证据、方案]
+  HP --> D
   D --> N[通知人；方案可直接转成新计划]
 ```
 
 要点：
 
-- **同一项目同时只允许一个执行**；不同项目之间可以并行。
-- **波次内逐台执行**，不并发，便于在第一台失败时就停下。
-- **计划外的五种情况**都会进入「停下」：
-  1. 步骤退出码非 0；
-  2. 执行前复核时，版本或健康与依据不一致；
+- **项目级互斥**：同一项目同时只允许一个执行（DB 状态检查 + 进程内锁）；不同项目之间可以并行。
+- **波次内逐台执行**：不并发，便于第一台失败时立即停下。
+- **五类计划外情况**均进入停下流程：
+  1. 步骤退出码非 0 或验证硬门控/判定 `fail`；
+  2. 执行前复核时，版本或健康与 `Basis` 不一致（**不触发回滚**，直接标 `halted` 且 `phase=preflight`）；
   3. 通道连不上；
-  4. 总耗时超过预估的 2 倍（看门狗定时检查）；
-  5. 判定智能体给出 `fail` 或 `doubt`。
-- **回滚范围**：只回滚当前波次里已经执行过部署步骤的机器；已通过的波次和未开始的波次不动。回滚本身失败时进入 `failed`，看板上标红，需要人工处理。
-- **进程重启**：执行中的计划一律视为「被中断」，进入 `halted`，不会自动续跑（续跑可能重复执行有副作用的步骤）。随后先摸一遍现状，再交给诊断智能体。
-- **输出处理**：命令输出写日志前做脱敏（凭据引用解析出的值、常见令牌格式），交给模型的只是尾部若干行。
+  4. 单步超过步骤超时（Runbook 可配，默认 5m）或总耗时超过 `max(2 * estimated, minThreshold)`（默认 `minThreshold=5m`，可配置）；
+  5. 验证判定为 `doubt`（含模型超时/故障兜底）。
+- **回滚隔离与范围**：
+  - 进入每台机器第一个 `deploy` 步骤前先落库 `deploy_started=true`；
+  - 停下时仅回滚当前波次内所有 `deploy_started=true` 且尚未确认回滚的机器（即使某台是在 deploy 中途断连或超时也必须尝试幂等回滚）；已通过的波次和未开始的波次不动；
+  - **回滚必须使用独立的新 `context.WithTimeout(context.Background(), rollbackTimeout)`**，绝不复用可能已被看门狗 cancel 的执行 `ctx`；
+  - 回滚本身失败时进入 `failed`，看板标红，需人工处理后调用 `resolve` 闭环。
+- **进程重启与优雅停机**：启动时将所有遗留 `running` 计划事务性置为 `halted(process_restarted)`，绝不自动续跑，随后做一遍只读探测并交给诊断智能体。SIGTERM 时停止接收新请求、通知运行中执行器安全中止并落库 `halted`。
+- **全局脱敏**：`redact.Scrubber` 在启动时注册所有解析后的凭据、GitLab 令牌和模型密钥，并叠加正则规则（`Bearer`、`glpat-`、`sk-`、私钥块）。DB 日志、SSE 事件、报错和送往模型的尾部输出统一经脱敏器处理。
 
 ## 9. 通道层
 
@@ -317,102 +404,114 @@ flowchart TD
 type Channel interface {
     Exec(ctx context.Context, cmd string, timeout time.Duration) (ExecResult, error)
 }
-type Investigator interface {   // 仅 opencode 实现
+type Investigator interface {
     Investigate(ctx context.Context, question string) (Report, error)
 }
 ```
 
-- **命令包装**：所有通道执行的都是同一种包装后的脚本，输出末尾打印退出码标记。这样只能拿回文本的通道（opencode）也能拿到可靠的退出码。
-  - Linux：`( 命令 ) 2>&1; echo "__RC__=$?"`
-  - Windows：PowerShell 脚本，用 `-EncodedCommand` 传入，避免引号和编码问题。
-- **SSH**：`golang.org/x/crypto/ssh`，私钥或密码来自凭据引用；首次连接记录主机指纹，之后指纹变化就拒绝连接。
-- **opencode 执行**：创建会话，调用会话的 shell 接口执行包装后的命令，不经过模型；从返回值或消息列表里解析退出码标记。opencode 的服务端接口变化较快，因此在内部机上统一锁定一个版本，适配代码只针对这个版本（验证项 V3）。
-- **opencode 现场排查**：向机器上的 opencode 发起一次提问（例如「portal 健康检查返回 502，查原因」），使用只读的 agent：内置的 plan 模式加 `opencode.json` 权限配置，禁止编辑，bash 只放行白名单里的只读命令（`cat`、`tail`、`journalctl`、`systemctl status`、`ss`、`ps`、`Get-Content`、`Get-Service` 等）。拿回的报告作为证据交给诊断或巡检智能体（验证项 V4）。
+- **命令包装与防伪造退出码**：每次执行生成随机 `nonce`，在输出末尾打印唯一标记 `__COORDINATOR_RC_<nonce>__=<code>`，防止命令自身的 stdout 包含 `__RC__=0` 伪造成功。
+  - Linux：`( 命令 ) 2>&1; echo "__COORDINATOR_RC_<nonce>__=$?"`
+  - Windows：PowerShell 脚本以 **UTF-16LE Base64** 经 `-EncodedCommand` 传入；脚本内强制 `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` 与 `$ErrorActionPreference = 'Stop'`，同时捕获原生命令 `$LASTEXITCODE` 和 PowerShell cmdlet 异常，统一在 `finally` 中输出 nonce 退出码。大输出做流式截断（避免 OOM）。
+- **SSH**：`golang.org/x/crypto/ssh`，私钥或密码来自凭据引用；配置连接超时与 keepalive。采用 TOFU 记录主机指纹到 `coordinator.db` 的 `known_hosts` 表，指纹变化立即拒绝连接；机器重装后通过受口令保护的接口重置该主机指纹。
+- **opencode 执行**：按 V3 确认的服务端版本与鉴权方式，创建会话并调用会话的 shell 接口执行包装命令（不经过模型），解析带 nonce 的退出码。记录 `sessionID`；若 HTTP 调用超时，主动调用 abort/interrupt 接口（若该版本支持）并在日志中标注，降低“远端进程仍在跑却开始回滚”的竞态风险。
+- **现场只读排查（`Investigator`）**：
+  - 接口先行解耦，支持通过环境变量 `COORDINATOR_INVESTIGATE_MODE=opencode|allowlist|disabled` 切换。
+  - **安全警示**：OpenCode 的 `plan` 模式主要是提示词与默认 edit 限制，并非完整 OS 级沙箱；`opencode.json` 的 bash allowlist 对重定向（`>`、`>>`）、命令替换（`$()`）、`find -delete`、`sed -i` 等存在已知绕过风险。因此：
+    1. 若使用 `opencode` 模式，建议目标机以受限只读 OS 用户运行排查服务，协调端客户端遇到未预期的 `permission` 请求一律自动 `deny` 并记录，排查完成后清理临时会话；
+    2. **安全退路（默认可回退）**：`allowlist` 模式由协调端程序硬校验只读命令白名单（拒绝 `;`、`&&`、`||`、`>`、`>>`、`$()`、反引号及危险参数），通过执行通道逐条发送并汇总脱敏证据（验证项 V4）。
 - **选择规则**：按服务器的 `access.type` 选择通道；计划步骤本身不含通道信息。
 
 ## 10. Web 与 A2UI
 
-- **后端**：同一个 Go 进程提供 HTTP API、SSE（看板实时刷新）和前端静态文件。
-- **A2UI 的使用边界**：
-  - 计划卡片、批准确认、诊断报告：由程序根据数据库里的数据生成 A2UI 消息，不经过模型，保证卡片内容与锁定的计划一致。
-  - 对话中的临时展示（比如「看看 api 的现状」返回一张表）：允许模型生成 A2UI，用 `go.alis.build/adk/a2ui` 做格式校验（验证项 V5）。
+- **后端**：同一个 Go 进程提供 HTTP API、SSE（看板实时刷新）和 `embed` 打包的静态资源。默认仅绑定内网地址（不直接暴露公网）。
+- **确定性数据先行，A2UI 渐进接入**：
+  - 计划卡片、批准确认、诊断报告、逐步日志与 diff 先定义稳定的确定性 JSON API，由程序直接根据数据库生成（不经过模型）。
+  - 对话内临时展示与卡片渲染按 V5 实测结果决定：兼容良好时用 `go.alis.build/adk/a2ui` + 官方 Web 渲染器；受阻时前端轻量组件直接渲染同一份确定性 JSON，绝不阻塞主流程。
 - **看板**（第一阶段）：
-  - 部署矩阵：项目 × 机器，每格显示版本、健康、检查时间；异常高亮。
-  - 待批准计划：计划卡片，带批准、驳回和「一句话修改」输入框。
-  - 发布结果：执行历史，展开可看逐步日志、判定理由、回滚记录和诊断。
-  - 维护建议：巡检和执行产生的建议，可以忽略，也可以「据此出计划」。
-- **访问**：读接口不需要鉴权（仅限内网）；对话、批准、驳回、忽略建议需要请求头带上口令。口令在协调端以环境变量配置。
+  - 部署矩阵：项目 × 机器，每格显示版本、健康、磁盘、检查时间；异常高亮。
+  - 待批准计划：计划卡片，含与上一版 diff、风险、不确定项、偏离手册标记，带批准、驳回、撤回和「一句话修改」输入框。
+  - 发布结果：执行历史，展开可看逐步日志（脱敏）、判定理由、回滚记录、诊断与 `failed` 人工闭环备注。
+  - 维护建议：巡检和执行产生的建议，可忽略，也可「据此出计划」。
+  - 待评审 issue/MR：第一阶段提供折叠占位提示（第二阶段启用），保持与需求看板布局一致。
+- **访问与鉴权**：
+  - `GET /healthz`（自身存活、DB、清单加载状态、最近巡检时间）与只读查询/SSE 不需口令（返回内容均已脱敏）。
+  - 所有写接口（对话、批准、驳回、撤回、人工闭环、修改、忽略建议、据此出计划、重置 SSH 指纹）统一走 `RequireToken` 中间件：只从请求头读取口令（拒绝 URL query），使用 `crypto/subtle.ConstantTimeCompare` 校验并附简易失败限流（防暴力猜解）。
 
 ## 11. 巡检
 
-- 默认每 30 分钟一次，可配置。对所有格子做只读探测：版本、健康、磁盘、服务状态。
-- 发现以下情况时生成维护建议，同类建议自动合并、不重复提：
-  - 连不上；
-  - 不健康；
-  - 磁盘超过 90%；
-  - 同一项目多台机器版本不一致（且不在灰度中）；
-  - 残留的旧备份占用空间。
-- 对「不健康」和「连不上以外的异常」，巡检智能体可以调用 opencode 现场排查，把证据附在建议里。
-- 巡检只提建议，永远不动手。人点「据此出计划」时才转给规划智能体。
+- 默认每 30 分钟一次，可配置。对所有格子做只读探测：版本、健康（无 `healthUrl` 回退端口/进程）、磁盘、服务状态、过期旧备份（按 `.bak.<planID>` 命名与保留阈值判断）。
+- **与执行器避让**：巡检自动跳过当前存在 `running` 计划的项目（不写 `observed`、不报版本不一致或重启瞬间 `unhealthy`），防止灰度波次误报。
+- **建议去重与生命周期**：
+  - 定义 `dedupe_key = sha256(kind + ":" + project + ":" + server)`，状态机为 `open | dismissed | planned | resolved`；
+  - 检测项：连不上、不健康、磁盘超过 90%、同一项目多机版本不一致（排除灰度标签）、过期旧备份；
+  - 同 `dedupe_key` 在 `open` 时合并累加次数并更新最新证据；连续 2 次巡检恢复正常自动置 `resolved`；`dismissed` 在未恢复期间不重复弹窗，但先恢复后复发允许重新打开。
+- 对不健康等非断连异常，可调用 `Investigator` 把现场排查证据附在建议里；巡检永远不动手，人点「据此出计划」才转给规划智能体。
 
 ## 12. 经验沉淀
 
-- 存放在清单仓库的 `knowledge/` 目录下，一条一行，带日期和来源（计划编号或「手动」）。
-- 写入时机：
-  - 执行成功：记一条（实际用时与预估的差距）；
-  - 执行停下：记原因和处置结果；
-  - 诊断有了结论：记到相关的项目和机器上；
-  - 人说「记一下」：按原话记。
-- 读取：规划、诊断、验证判定时，带上相关项目最近若干条和涉及机器的经验。条目多了以后再考虑用 ADK 的 memory 做检索，第一阶段不需要。
+- 存放在清单仓库的 `knowledge/` 目录下，一条一行，格式：`YYYY-MM-DD [planID|manual] 内容`；写入前统一经过 `redact.Scrubber` 脱敏。
+- **写入时机（避免无价值噪音提交）**：
+  - 执行成功但**耗时显著偏离预估**（例如偏差 > 30% 且 > 60 秒）：记一条（常规无异常成功仅记 SQLite 执行历史）；
+  - 执行停下 / 回滚：记原因和处置结果；
+  - 诊断有了新结论：记到相关项目和机器；
+  - 人说「记一下」（需已认证 `ctx`）：按原话记。
+- **读取上限**：规划、诊断、验证判定时，仅注入相关项目最近 15 条和涉及机器各最近 10 条，控制上下文长度。条目大幅增长后再评估检索。
 
-## 13. 配置与部署
+## 13. 配置、降级与部署
 
-- 单个二进制，以 systemd 服务方式运行在内网那台机器上。
-- 配置全部来自环境变量：
-  - 监听地址；
-  - 数据目录（SQLite、清单仓库克隆）；
-  - 清单仓库地址和 GitLab 令牌；
+- 单个二进制，以 systemd 服务方式运行在内网机器上。
+- 环境变量：
+  - 监听地址（默认仅内网）、数据目录（含 `coordinator.db`、`adk_sessions.db`、清单仓库克隆）；
+  - 清单仓库地址与 GitLab 令牌；
   - 模型地址、密钥、名称；
-  - 口令；
-  - 巡检间隔；
-  - 各通道的凭据变量。
-- 自身的发布：第一阶段手动更新；稳定后可以把协调端自己也写进清单，由它出计划更新自己（需要特别处理「执行到一半重启自己」的问题，暂不做）。
+  - 操作口令；
+  - 巡检间隔（默认 `30m`）、单步默认超时（`5m`）、看门狗最小阈值（`5m`）、回滚超时（`5m`）；
+  - `COORDINATOR_INVESTIGATE_MODE`（`opencode | allowlist | disabled`）；
+  - 各通道凭据变量。
+- **无模型 / 模型宕机降级**：看板、手动探测、巡检基础告警、已批准计划的回滚仍正常工作；验证判定遇到模型不可用一律兜底 `doubt` 并停下。
+- **优雅停机**：收到 SIGTERM/SIGINT 时停收新请求、等待当前 DB/git 写入结束、通知运行中执行器安全中止并置 `halted`。
+- **自身发布**：第一阶段手动更新；稳定后再考虑纳入清单。
 
 ## 14. 验证项
 
-动手实现前先用最小原型确认以下几点，结果写回本文。
+动手实现主力模块前先用 `spikes/` 最小原型确认，结果写回本节后清理临时原型。
 
-| 编号 | 要确认什么 | 不成立时的退路 |
+| 编号 | 要确认什么（含通过标准） | 不成立时的退路 |
 | --- | --- | --- |
-| V1 | ADK Go 的 `RequireConfirmation` 能否配合 `session/database` 使用；确认卡片在服务重启后是否还有效 | 对话里的批准改为直接返回计划卡片，人在卡片上点按钮，不走 ADK 的确认机制 |
-| V2 | `workflow` 的 `DynamicNode` 能否满足「逐步执行、出错即停、调用智能体节点判定」，以及重启后的行为 | 执行器改用普通 Go 代码编排，只在判定和诊断时调用智能体 |
-| V3 | 你内部机上 opencode 的版本、shell 接口的路径和返回格式、鉴权方式 | 针对实际版本写适配代码；必要时统一升级内部机的 opencode |
-| V4 | opencode 只读排查的权限配置是否真的能拦住写操作 | 不用 opencode 的智能体，改由诊断智能体通过执行通道逐条发送白名单里的只读命令 |
-| V5 | `go.alis.build/adk/a2ui` 与 ADK v2.11 的兼容性，以及官方 Web 渲染器的可用组件 | 自己按 A2UI 规范生成消息；看板的复杂部分用普通组件 |
-| V6 | 选定的模型在 `openaimodel` Chat Completions 模式下，工具调用和固定结构输出是否稳定 | 换模型；或者把规划拆成「先选格子和版本，再由程序渲染步骤」，降低对模型的要求 |
+| V1 | ADK Go `RequireConfirmation` 配合 `session/database`（SQLite）是否可用，服务重启后确认状态是否有效 | 对话里的批准改为直接返回确定性计划卡片，人在卡片点按钮，不走 ADK 确认机制 |
+| V2 | *（非阻塞，主路径已定为纯 Go 状态机）* 仅作备选了解 `workflow.DynamicNode` 行为 | 直接采用纯 Go 状态机编排执行器，仅判定与诊断调智能体 |
+| V3 | 内部机 opencode 实际版本、`/session` 与 `/session/:id/shell` / abort 路径、返回格式与鉴权（`OPENCODE_SERVER_PASSWORD`） | 按实际版本写适配代码；必要时统一升级并锁版本 |
+| V4 | opencode `plan` 模式 + `opencode.json` 能否拦截：`edit`/`write`、`cat /etc/hostname > /tmp/pwn`、`echo $(touch /tmp/pwn)`、`find /tmp -name pwn -delete`、`sed -i` | 默认启用 `allowlist` 退路：由程序硬校验白名单只读命令，经执行通道逐条执行 |
+| V5 | `go.alis.build/adk/a2ui` 与 ADK v2.11 兼容性，以及官方 Web 渲染器可用组件 | 看板与计划卡片直接用轻量组件渲染同一份确定性 JSON API |
+| V6 | 选定模型在 `openaimodel` Chat Completions 下工具调用与 `ResponseSchema` 连续 10 次稳定性 | 换模型；规划已拆为结构化意图 + 程序渲染，本身已显著降低模型负担 |
 
-## 15. 第一阶段交付
+## 15. 第一阶段模块与验收
 
-按依赖顺序：
+按依赖顺序分 10 个模块推进（可并行项已在括号标注）：
 
-1. 清单仓库读写、校验、观测字段回写。
-2. 通道层：SSH、opencode 执行，附带验证项 V3。
-3. 只读探测，以及巡检和维护建议（不依赖模型的部分）。
-4. 计划结构、校验器、状态机、哈希锁定、存储。
-5. 执行器：逐步执行、看门狗、回滚、执行日志，附带验证项 V2。
-6. 智能体：规划、验证判定、诊断、巡检、总管，附带验证项 V1、V6。
-7. 部署手册的起草与修订流程。
-8. Web：API、SSE、看板四块、A2UI 计划卡片，附带验证项 V5。
-9. opencode 现场排查，接入诊断和巡检，附带验证项 V4。
+- **M0** 工程骨架、横切基础（`config`/`redact`/`auth`/双 SQLite `store`）与前置验证原型（V1/V3/V4/V5/V6）。
+- **M1** 清单仓库与知识库（`inventory`/`knowledge`，串行 git + 校验 + `observed` 差异回写）。*（可与 M2(SSH)、M4 并行）*
+- **M2** 通道层（`channel`，SSH TOFU + opencode 执行 + 跨 OS nonce 包装 + `Investigator` 占位接口）。
+- **M3** 只读探测、维护建议与巡检调度（`probe`/`suggest`/`patrol`，无模型可独立运行）。
+- **M4** 部署手册与安全模板引擎（`runbook`，OS 分节、白名单变量、quoting、回滚安全 lint）。*（可与 M1、M2 并行）*
+- **M5** 计划核心、规范化哈希锁、意图构建器、校验器与 SQLite 原子状态机（`plan`）。
+- **M6** 纯 Go 确定性执行器（`executor`，互斥、复核、看门狗、独立 `ctx` 回滚、`deploy_started`、启动恢复）。
+- **M7** ADK 智能体与只读/受鉴权工具（`tools`/`agents`，含 `ProbeCache` 与判定防注入）。
+- **M8** 现场只读排查集成（`channel/investigate*`，按 V4 启用 `opencode` 或 `allowlist` 热插拔）。
+- **M9** Web API、SSE、A2UI/看板前端、`cmd/coordinator` 组装、systemd 与端到端验收。
+
+详细任务、文件清单、接口签名与测试命令见模块化实施计划（独立维护）。
 
 **验收标准**：用一套至少包含 1 台 opencode 内部机、1 台 SSH 外部机、1 台 Windows 机的环境，完成下列场景：
 
-- 一句话出计划 → 一句话修改 → 批准 → 两个波次成功 → 清单回写、经验记录。
-- 灰度波次验证不过 → 自动回滚灰度机 → 正式机不动 → 诊断带方案回来。
-- 批准后人为改动一台机器的版本 → 执行前复核拦下。
-- 执行中断开一台机器 → 停下并回滚当前波次。
-- 巡检发现服务不健康 → 带现场排查证据的维护建议。
-- 新项目首次接入 → 智能体起草部署手册并随计划批准 → 第二次发布复用手册。
+1. 一句话出计划 → 一句话修改 → 批准 → 两个波次成功 → `observed` 回写、按规则记录经验。
+2. 灰度波次验证不过 → 自动回滚灰度机 → 正式机不动 → 诊断带方案回来。
+3. 批准后人为改动一台机器的版本 → 执行前复核拦下，且**不触发回滚**。
+4. 执行中断开一台机器 → 停下并回滚当前波次已开始 deploy 的机器。
+5. 耗时超过 `max(2 * estimated, minThreshold)` 或单步超时 → 看门狗触发停下，用独立 `ctx` 完成回滚。
+6. 验证结果模棱两可（或判定模型不可用）→ 判 `doubt` 停下并回滚。
+7. 巡检发现服务不健康 → 带现场排查证据的维护建议（且跳过正在发布的项目、重复巡检不重复建建议）。
+8. 新项目首次接入（含无 `healthUrl` 项目）→ 起草部署手册并随计划批准 → 计划标注「验证依据较弱」→ 第二次发布复用手册。
 
 ## 16. 第二、三阶段接入点
 

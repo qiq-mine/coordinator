@@ -2,15 +2,16 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 分两段交付第一阶段 `coordinator`。**A 段（发布闭环，M0–M8）**：清单 → 首次接入/出计划 → 批准 → 产物分发执行 → 自动回滚 → 诊断 → 看板。**B 段（运维增强，M9–M12）**：巡检与维护建议、经验沉淀、opencode 现场排查、A2UI。
+**Goal:** 分两段交付第一阶段 `coordinator`。**A 段（发布闭环，M0–M10）**：清单 → 首次接入/出计划 → 批准 → 产物分发执行 → 自动回滚 → 诊断 → Claude Code 风格 Web 控制台（流式对话 + 高密度看板）→ 单二进制组装验收。**B 段（运维增强，M11–M13）**：巡检与维护建议、经验沉淀、opencode 现场排查。
 
-**Architecture:** 单一 Go 进程。推理交给 Google ADK Go v2（总管、规划、验证判定、诊断），改动机器只能由纯 Go 确定性执行器执行人批准、按规范化 SHA-256 锁定的完整快照。规划智能体只出结构化意图，标准步骤由程序从部署手册安全渲染。产物靠目标机**拉取**：协调端经通道下发锁定的下载命令，目标机自取并校验 sha256，部署和回滚都是切换版本目录。通道层封装 SSH（TOFU）与 opencode（只当命令通道），支持 Linux 和 Windows。业务数据和观测数据存 `coordinator.db`，ADK 会话存 `adk_sessions.db`；清单、手册、经验存独立 GitLab 仓库，git 操作串行化。
+**Architecture:** 单一 Go 进程。推理交给 Google ADK Go v2（总管、规划、验证判定、诊断），改动机器只能由纯 Go 确定性执行器执行人批准、按规范化 SHA-256 锁定的完整快照。规划智能体只出结构化意图，标准步骤由程序从部署手册安全渲染。产物靠目标机**拉取**：协调端经通道下发锁定的下载命令，目标机自取并校验 sha256，部署和回滚都是切换版本目录。通道层封装 SSH（TOFU）与 opencode（只当命令通道），支持 Linux 和 Windows。业务数据和观测数据存 `coordinator.db`，ADK 会话存 `adk_sessions.db`；清单、手册、经验存独立 GitLab 仓库，git 操作串行化。前端采用 `Vite + React 19 + TypeScript + Tailwind CSS v4 + HeroUI v3`，严格遵循根目录 `DESIGN.md` 的 Claude / Claude Code 视觉系统，构建静态产物由 Go `//go:embed` 打进同一二进制（不引入 A2UI）。
 
-**Tech Stack:** Go 1.26（跟随 ADK）、`google.golang.org/adk/v2`（v2.11.0+）、`github.com/glebarez/sqlite`、`golang.org/x/crypto/ssh`、`gopkg.in/yaml.v3`、系统 `git`、轻量 Web 前端（B 段按 V5 接入 A2UI）。
+**Tech Stack:** Go 1.26（跟随 ADK）、`google.golang.org/adk/v2`（v2.11.0+）、`github.com/glebarez/sqlite`、`golang.org/x/crypto/ssh`、`gopkg.in/yaml.v3`、系统 `git`；前端 Node 22+ / `pnpm`、`Vite 6`、`React 19`、`TypeScript`、`Tailwind CSS v4`、`@heroui/react` v3 + `@heroui/styles` v3、`Vitest`。
 
 **Spec:**
 - 需求：[docs/requirements.md](../../requirements.md)
-- 设计：[docs/design.md](../../design.md)（第 15 节为本计划的模块与验收来源）
+- 设计：[docs/design.md](../../design.md)（第 10、15 节为前端规范、模块划分与验收来源）
+- 前端视觉系统：[DESIGN.md](../../../DESIGN.md)（Claude 设计系统 Token 与排版规范）
 
 ## Global Constraints
 
@@ -25,6 +26,7 @@
 - **回滚隔离与重启安全**：回滚用独立 `context.WithTimeout(context.Background(), rollbackTimeout)`；只回滚当前波次 `deploy_started=true` 的机器；重启后 `running` 一律置 `halted(process_restarted)`，不续跑。
 - **观测不进 Git**：版本、健康、磁盘、服务状态写 `observations` 表；清单仓库只放人填内容、手册、经验。
 - **排查默认只读白名单**：`COORDINATOR_INVESTIGATE_MODE` 默认 `allowlist`；`opencode` 模式只在 B 段按 V4 结论启用，且目标机须以只读账号运行。
+- **前端与视觉边界**：严格遵守根目录 `DESIGN.md`（暖米色画布 `#faf9f5` / 卡片 `#efe9de` + `1px #e6dfd8` hairline + 深色代码/终端窗 `#181715`/`#1f1e1b`/`#252320` + 稀缺珊瑚橙 `#cc785c` 主按钮；标题衬线体 400 字重负字距、正文 `Inter`、代码与命令 `JetBrains Mono`；禁用重阴影、蓝紫渐变与浮夸弹跳动画）。不使用 Next.js、Node 运行时或 A2UI。
 - **阶段范围**：只做第一阶段；不做插件体系、多租户、项目仓库克隆、CI 触发、Electron 打包等第二/三阶段内容（看板「待评审」仅占位）。
 
 ## Review Focus
@@ -34,7 +36,8 @@
 3. **回滚切错或删库**：部署在下载阶段就失败（尚未切换）、首次部署无上一版、`previous.<planID>` 缺失 → M4 模板 + M6 测试验证：未切换时回滚是幂等的切回原版本；无上一版时显式 `failed`，不删除任何目录。
 4. **stdout 伪造退出码与超时后回滚竞态**：输出含 `__RC__=0` 而实际退出 1；超时 cancel 后立即回滚 → M2 随机 nonce 标记 + M6 独立 `ctx` 回滚。
 5. **并发批准、口令缺失与重启中断**：并发批准同一 `planID`；对话绕过 HTTP 鉴权触发 `approve_plan`；deploy 中途崩溃 → M5 恰好一次批准成功、无 `auth.Principal` 被拒；M6 启动恢复置 `halted(process_restarted)`。
-6. **（B 段）巡检撞上灰度与告警风暴**：`running` 项目被巡检误报；同一异常重复建建议 → M9 跳过 `running` 项目、`dedupe_key` 只累加计数。
+6. **前端视觉跑偏与卡片不一致**：直接使用 HeroUI 默认圆角/阴影/蓝色主题偏离 `DESIGN.md`，或对话内联卡片与右侧看板展示的命令/哈希不一致 → M9 强制映射 `DESIGN.md` Token，对话内联与看板复用同一个 `<PlanCard />` 渲染后端锁定快照 JSON。
+7. **（B 段）巡检撞上灰度与告警风暴**：`running` 项目被巡检误报；同一异常重复建建议 → M11 跳过 `running` 项目、`dedupe_key` 只累加计数。
 
 ---
 
@@ -42,19 +45,20 @@
 
 | 段 | 模块 | 目录 / 包 | 依赖 | 并行 |
 | --- | --- | --- | --- | --- |
-| A | **M0** 骨架与验证原型 | `cmd/coordinator`, `internal/{config,redact,auth,store}`, `spikes/` | 无 | 起点；V6 最先 |
+| A | **M0** 骨架与验证原型 | `internal/{config,redact,auth,store}`, `spikes/` | 无 | 起点；V6 最先 |
 | A | **M1** 清单仓库 | `internal/inventory` | M0 | 与 M2、M4 并行 |
-| A | **M2** 通道层与产物下载 | `internal/channel`, `internal/artifact` | M0（opencode 依赖 V3，拉取来源依赖 V7） | 与 M1、M4 并行 |
+| A | **M2** 通道层与产物元数据 | `internal/channel`, `internal/artifact` | M0（opencode 依赖 V3，拉取来源依赖 V7） | 与 M1、M4 并行 |
 | A | **M3** 只读探测、观测与白名单 | `internal/probe`, `internal/observe`, `internal/channel/investigate_allowlist.go` | M1, M2 | M1+M2 后 |
 | A | **M4** 部署手册与安全模板 | `internal/runbook` | M0 | 与 M1、M2 并行 |
 | A | **M5** 计划核心 | `internal/plan` | M1, M3, M4 | — |
 | A | **M6** 确定性执行器 | `internal/executor` | M1, M2, M3, M5 | 可用 fake Verifier 先行 |
 | A | **M7** ADK 智能体与工具 | `internal/tools`, `internal/agents` | M1, M3–M6 + V6 | M6 后 |
-| A | **M8** Web、组装与 A 段验收 | `internal/web`, `web/`, `cmd/coordinator`, `deploy/` | M3, M5–M7 | 收尾 |
-| B | **M9** 巡检与维护建议 | `internal/patrol`, `internal/suggest` | A 段 | 与 M10、M11 并行 |
-| B | **M10** 经验沉淀 | `internal/knowledge` | A 段 | 与 M9、M11 并行 |
-| B | **M11** opencode 现场排查 | `internal/channel/investigate_opencode.go` | A 段 + V4 | 与 M9、M10 并行 |
-| B | **M12** A2UI 与对话内批准 | `internal/web/a2ui.go`, `web/` | A 段 + V1, V5 | 最后 |
+| A | **M8** Web API、鉴权与 SSE | `internal/web` | M3, M5–M7 | M7 后（API 契约确定后 M9 可并行） |
+| A | **M9** Claude Code 风格前端控制台 | `web/`（React 19 + Tailwind v4 + HeroUI v3） | `DESIGN.md` + M8 契约 | 可与 M7/M8 并行开发 UI 组件 |
+| A | **M10** 组装、单二进制打包与 A 段验收 | `cmd/coordinator`, `web/embed.go`, `deploy/` | M0–M9 | A 段收尾 |
+| B | **M11** 巡检与维护建议 | `internal/patrol`, `internal/suggest`, `web/` 建议面板 | A 段 | 与 M12、M13 并行 |
+| B | **M12** 经验沉淀 | `internal/knowledge` | A 段 | 与 M11、M13 并行 |
+| B | **M13** opencode 现场排查 | `internal/channel/investigate_opencode.go` | A 段 + V4 | 与 M11、M12 并行 |
 
 ---
 
@@ -77,7 +81,7 @@
   - `auth.Principal{Actor, SourceIP string, Authenticated bool}` & `WithPrincipal`, `FromContext`, `RequireAuthenticated(ctx) error`, `ConstantTimeMatch(provided, expected string) bool`
   - `store.Open(dbPath string) (*sql.DB, error)`（`WAL`、`foreign_keys=ON`、`_busy_timeout=5000`）& `store.Migrate(ctx, db) error`
 
-- [ ] **Step 1: 初始化模块**：`go mod init github.com/qiq-mine/coordinator`，`Makefile`（`test`/`vet`/`build`），`.env.example`。
+- [ ] **Step 1: 初始化模块**：`go mod init github.com/qiq-mine/coordinator`，`Makefile`（`test`/`vet`/`web-build`/`build`），`.env.example`。
 - [ ] **Step 2: `internal/config`**：`TestLoadFromEnv_DefaultsAndRequired`（缺必填报错；默认 `PatrolInterval=30m`、各超时 `5m`、`InvestigateMode=allowlist`），红 → 绿。
 - [ ] **Step 3: `internal/redact`**：`TestScrub_SecretsAndPatterns`（注册值、`Bearer`、`glpat-`、`sk-`、私钥块 → `[REDACTED]`；短于 6 字节不替换）、`TestTailLines_TruncatesByBytesAndLines`。
 - [ ] **Step 4: `internal/auth`**：`TestConstantTimeMatch`、`TestRequireAuthenticated`（无 Principal 返回 `auth.ErrUnauthorized`）。
@@ -86,8 +90,8 @@
   - **V6（阻断，最先做）**：选定模型在 `openaimodel` Chat Completions 下连续 10 次工具调用与 `ResponseSchema` 稳定；给一台机器的只读探测结果，能起草出可解析的部署手册。不过就换模型，不往下做 M7。
   - **V3**：内部机 opencode 实际版本，`/session`、`/session/:id/shell`、abort、鉴权方式与响应样例。
   - **V7**：每台内部机能否 HTTP 访问 GitLab / 协调端 / 其他内网存储；Windows 内部机出网与代理；现有 Jenkins 如何把文件送进内部机。据此定 A 段产物存储（未定前用可配置的 `ArtifactStoreURL`）。
-  - V1、V4、V5 推迟到 B 段；V2 已决定不用。
-- [ ] **Step 7: 验证并提交**：`go test -race ./internal/... && go vet ./...` → PASS。Commit: `chore: bootstrap skeleton, core utilities, and spike notes`
+  - V4 推迟到 B 段；V1、V2 非阻塞；V5 已移除。
+- [ ] **Step 7: 模块验证**：运行 `go test -race ./internal/... && go vet ./...`，确认全部通过。
 
 ---
 
@@ -106,13 +110,13 @@
 
 - [ ] **Step 1: 校验失败测试**：引用不存在的 server/project、非法枚举、明文凭据、`build.where=ci` 缺 `artifact`、`keepReleases=0`、缺必填、`EffectiveTags` 继承/覆盖；YAML 中出现 `observed` 字段时报「观测数据不在清单里」。
 - [ ] **Step 2: 实现 `schema.go` 与 `Validate`**：`go test ./internal/inventory -run TestValidate -v`。
-- [ ] **Step 3: `GitRepo` 集成测试（本地 bare 仓库）**：并发提交无 `index.lock` 冲突；远端先提交造成冲突时恢复干净工作区并返回 `ErrConflict`；`.git/config` 不含 token。
-- [ ] **Step 4: 实现 `git.go`、`store.go`**：`TestCommitRunbook`（提交信息含 planID）。
-- [ ] **Step 5: 验证并提交**：`go test -race ./internal/inventory -v`。Commit: `feat: add inventory repository with validation and serialized git`
+- [ ] **Step 3: `GitRepo` 集成测试（本地 bare 仓库）**：多 goroutine 并发写清单仓库无 `index.lock` 冲突；远端先推进造成冲突时恢复干净工作区并返回 `ErrConflict`；`.git/config` 不含 token。
+- [ ] **Step 4: 实现 `git.go`、`store.go`**：`TestCommitRunbook`（写回手册的日志信息含 planID）。
+- [ ] **Step 5: 模块验证**：运行 `go test -race ./internal/inventory -v`，确认全部通过。
 
 ---
 
-### M2: 通道层与产物下载（`internal/channel` + `internal/artifact`）
+### M2: 通道层与产物元数据（`internal/channel` + `internal/artifact`）
 
 **Files:**
 - Create: `internal/channel/types.go`, `creds.go`, `wrapper.go`, `known_hosts.go`, `ssh.go`, `opencode.go`, `registry.go`, `channel_test.go`
@@ -136,7 +140,7 @@
 - [ ] **Step 4: `opencode.go`**（按 V3）：`httptest.Server` 测试建会话 → shell 接口（不经模型）→ 解析 nonce 退出码 → 超时调 abort 并 `TimedOut=true` → 鉴权失败返回脱敏错误。
 - [ ] **Step 5: `internal/artifact`**：`TestResolve_ReadsMetaWithoutDownloading`（`httptest` 断言没有对产物本体发 GET）、`TestValidateMeta` 覆盖非法 URL / sha256 / 大小。
 - [ ] **Step 6: `registry.go`**：按 `access.type` 选通道。
-- [ ] **Step 7: 验证并提交**：`go test -race ./internal/channel ./internal/artifact -v`。Commit: `feat: add SSH/opencode channels, nonce exit wrapper, and artifact metadata`
+- [ ] **Step 7: 模块验证**：运行 `go test -race ./internal/channel ./internal/artifact -v`，确认全部通过。
 
 ---
 
@@ -160,7 +164,7 @@
 - [ ] **Step 2: 实现 `internal/probe`**。
 - [ ] **Step 3: `internal/observe`**：`TestUpsertAndLatest`（同格子覆盖最新、历史可查）、迁移追加 `observations` 索引。
 - [ ] **Step 4: 白名单测试与实现**：放行 `systemctl status portal`、`tail -n 100 /var/log/portal.log`、`ss -tulpn`、`Get-Service portal`、`readlink /srv/portal/current`；拒绝 `cat /etc/hostname > /tmp/pwn`、`echo $(touch /tmp/pwn)`、`find / -delete`、`sed -i 's/a/b/' x`、`rm -rf /`。
-- [ ] **Step 5: 验证并提交**：`go test -race ./internal/probe ./internal/observe ./internal/channel -v`。Commit: `feat: add cross-OS probing, observation store, and read-only allowlist`
+- [ ] **Step 5: 模块验证**：运行 `go test -race ./internal/probe ./internal/observe ./internal/channel -v`，确认全部通过。
 
 ---
 
@@ -178,14 +182,14 @@
   - `runbook.Vars{Dir, Port, Service, Ref, Version, HealthURL, PreviousVersion, PlanID, ArtifactURL, ArtifactSHA256 string}`
   - `runbook.Parse(markdown, osName string) (*Document, error)`（只认 ` ```yaml coordinator-runbook ` 块；单 OS 或 `os:` 分节；必填区块非空；解析 `irreversible`）
   - `runbook.RenderSpec(spec Spec, vars Vars, osName string) (Spec, error)`（白名单变量 + 格式校验 + 按 OS single-quote；残留 `{{` 拒绝）
-  - `runbook.LintSafety(spec Spec, osName string) []LintIssue`（严重：回滚中出现 `rm -rf {{dir}}` / `Remove-Item -Recurse {{dir}}`、回滚删除 `releases/`；警告：部署第一步未记录当前版本、下载未校验 sha256、`build.where: target` 却没有对应风险说明的占位）
+  - `runbook.LintSafety(spec Spec, osName string) []LintIssue`（严重：回滚中出现 `rm -rf {{dir}}` / `Remove-Item -Recurse {{dir}}`、回滚删除 `releases/`；警告：部署第一步未记录当前版本、下载未校验 sha256）
   - `runbook.Store`: `Load(project, osName string) (*Document, error)`
 
 - [ ] **Step 1: 解析与 OS 选择测试**：其他 ` ```yaml ` 块不解析；`linux`/`windows` 分节；缺 `deploy`/`verify`/`rollback` 报错；`irreversible: true` 被解析。
 - [ ] **Step 2: 注入拦截测试**：`ref`/`version` = `"v1.0; rm -rf /"`、`"--upload-pack=evil"`、`"a/b"` → 拒绝；`dir` = `/`、`/srv/../etc` → 拒绝；`healthUrl`/`artifactUrl` = `file:///etc/passwd` 或含换行 → 拒绝；`artifactSha256` 长度/字符非法 → 拒绝；`port = "8080; id"` → 拒绝；合法值带空格时按 POSIX / PowerShell 正确转义；残留 `{{unknown}}` → 拒绝。
-- [ ] **Step 3: 黄金样例渲染测试**：`testdata` 两份手册渲染后的命令与快照一致（`go test -update` 生成），Linux 用 `bash -n`、Windows 用 PowerShell 解析器（CI 有 `pwsh` 时）做语法检查。
+- [ ] **Step 3: 黄金样例渲染测试**：`testdata` 两份手册渲染后的命令与快照一致，Linux 用 `bash -n`、Windows（环境有 `pwsh` 时）做语法检查。
 - [ ] **Step 4: Lint 测试**：回滚含 `rm -rf {{dir}}` → 严重；样例手册通过。
-- [ ] **Step 5: 实现并提交**：`go test -race ./internal/runbook -v`。Commit: `feat: add runbook parser, release-dir templates, safe renderer, and linter`
+- [ ] **Step 5: 模块验证**：运行 `go test -race ./internal/runbook -v`，确认全部通过。
 
 ---
 
@@ -209,7 +213,7 @@
 - [ ] **Step 2: 校验器测试**：2 台正式机未分波；灰度不在第一波；缺 verify/rollback；无 `healthUrl` 未写弱验证；`Basis` 超 10 分钟；`dependsOn` 不健康无风险；`EstimatedDuration <= 0`；**`Artifact` 缺 sha256**；**`build.where: target` 无风险说明**；**含 `irreversible` 步骤却没写失败处理**；正常计划通过。
 - [ ] **Step 3: 实现 `types.go`、`hash.go`、`builder.go`、`validator.go`、`diff.go`**：`TestBuildFromIntent_IgnoresModelSuppliedBasisAndArtifact`（意图里夹带伪造的版本或 sha256 被忽略）。
 - [ ] **Step 4: `store.go` 并发与权限测试**：未认证 → `ErrUnauthorized`；错哈希 → `ErrHashMismatch`；10 goroutine 并发恰好 1 个成功；`approved→cancelled`、`failed→resolved`、`pending_approval→superseded`。
-- [ ] **Step 5: 验证并提交**：`go test -race ./internal/plan -v`。Commit: `feat: add plan model, hash lock covering artifact/irreversible, validator, and state machine`
+- [ ] **Step 5: 模块验证**：运行 `go test -race ./internal/plan -v`，确认全部通过。
 
 ---
 
@@ -237,7 +241,7 @@
   7. **首次部署无上一版**时回滚报错 → `failed`，断言没有执行任何删除命令；
   8. **已执行 `irreversible` 步骤后失败** → 只回滚可回滚部分，事件里带计划写明的失败处理，`halted`。
 - [ ] **Step 3: 重启恢复测试**：`running` 计划 → `RecoverOnStartup` → `halted(process_restarted)`，不重跑 deploy，触发 `OnHalted`。
-- [ ] **Step 4: 实现并提交**：`go test -race ./internal/executor -v`。Commit: `feat: add deterministic executor with watchdog, release-dir rollback, and crash recovery`
+- [ ] **Step 4: 模块验证**：运行 `go test -race ./internal/executor -v`，确认全部通过。
 
 ---
 
@@ -253,8 +257,9 @@
   - `tools.ProbeCache`（本会话真实探测结果与时间戳，供 `BuildFromIntent` 回填 `Basis`）
   - 只读工具：`read_inventory`, `read_runbook`, `probe_cells`, `investigate`（A 段为 allowlist）, `list_similar_projects`, `resolve_artifact`, `read_run_log`, `query_plans`, `query_observations`
   - 受鉴权动作工具（从 `ctx` 校验）：`approve_plan(planID)`（绑定会话最近锁定快照，不收口令和 hash）、`reject_plan(planID, reason)`
-  - `agents.Runtime`: `Verifier() executor.Verifier`, `Plan(ctx, request, parentPlanID)`（校验失败最多重试 2 次，否则 `blocked`）, `Onboard(ctx, project)`（摸目标机 → 参考同类手册起草 `RunbookDraft` → 出首份计划）, `Diagnose(ctx, planID)`, `Chat(ctx, sessionID, text)`
-  - 会话用独立 `adk_sessions.db`；A 段对话里说「批准」时返回确定性计划卡片，由人点按钮（不依赖 `RequireConfirmation`）。
+  - `agents.ToolTraceEvent{ToolName, Summary, Output string, DurationMs int64}`（流式回调给 Web 层，在对话流中展示 Claude Code 式折叠工具轨迹）
+  - `agents.Runtime`: `Verifier() executor.Verifier`, `Plan(ctx, request, parentPlanID)`（校验失败最多重试 2 次，否则 `blocked`）, `Onboard(ctx, project)`（摸目标机 → 参考同类手册起草 `RunbookDraft` → 出首份计划）, `Diagnose(ctx, planID)`, `ChatStream(ctx, sessionID, text, onEvent)`
+  - 会话用独立 `adk_sessions.db`；产出的计划附带确定性计划卡片 JSON 事件，由前端在对话流内联渲染 `<PlanCard />`。
 
 - [ ] **Step 1: 工具测试**：只读工具输出脱敏且截断；`probe_cells` 写 `ProbeCache`；无 Principal 调 `approve_plan`/`reject_plan` 被拒；`approve_plan` 无口令/hash 参数；多份待批计划未指明 ID 返回歧义提示。
 - [ ] **Step 2: 实现 `internal/tools`**。
@@ -262,52 +267,97 @@
 - [ ] **Step 4: `planner.go`、`onboarding.go`、`diagnostician.go`、`coordinator.go`**：
   - `TestPlanner_RetriesTwiceOnValidationError`；
   - `TestOnboarding_DraftsRunbookFromProbes`（mock 模型 + fake 探测：草稿能被 `runbook.Parse` 解析、通过 `LintSafety`、使用版本目录结构；无 `healthUrl` 时计划带弱验证说明）；
-  - `TestDiagnostician_LinksNewDraftParentID`。
-- [ ] **Step 5: 验证并提交**：`go test -race ./internal/tools ./internal/agents -v`。Commit: `feat: add ADK agents for planning, onboarding, verification, and diagnosis`
+  - `TestDiagnostician_LinksNewDraftParentID`；
+  - `TestChatStream_EmitsToolTraceAndPlanCard`（验证流式发出工具调用摘要与锁定后的计划卡片数据）。
+- [ ] **Step 5: 模块验证**：运行 `go test -race ./internal/tools ./internal/agents -v`，确认全部通过。
 
 ---
 
-### M8: Web、组装与 A 段验收
+### M8: Web API、鉴权中间件与 SSE 事件流（`internal/web`）
 
 **Files:**
-- Create: `internal/web/server.go`, `middleware.go`, `cards.go`, `web_test.go`
-- Create: `web/index.html`, `web/app.js`, `web/styles.css`（`embed` 打包，轻量组件渲染确定性 JSON）
-- Create: `cmd/coordinator/main.go`, `deploy/coordinator.service`
+- Create: `internal/web/server.go`, `middleware.go`, `cards.go`, `sse.go`, `web_test.go`
 
 **Interfaces:**
-- Consumes: A 段全部模块
+- Consumes: `config`, `auth`, `redact.Scrubber`, `inventory.Manager`, `observe.Store`, `channel.KnownHostsStore`, `plan.Store`, `executor.Engine`, `agents.Runtime`
 - Produces:
-  - 只读：`GET /healthz`, `/api/matrix`（读 `observations`）, `/api/plans`, `/api/plans/{id}`, `/api/plans/{id}/runs`, `/api/known-hosts`, `/api/events`（SSE）
-  - 写（`RequireToken` + 限流，拒绝 query 口令）：`POST /api/chat`, `/api/plans/{id}/approve`, `/reject`, `/cancel`, `/resolve`, `/revise`, `DELETE /api/known-hosts/{host}`
-  - `cards.BuildPlanCard(p *plan.Plan)`（从锁定快照生成，突出：产物地址与 sha256、`Irreversible` 及失败处理、现场构建风险、偏离、弱验证、与上一版 diff）
+  - 只读端点：`GET /healthz`, `GET /api/matrix`（合并清单与 `observations`）, `GET /api/plans`, `GET /api/plans/{id}`, `GET /api/plans/{id}/runs`, `GET /api/known-hosts`, `GET /api/events`（看板实时 SSE）
+  - 写端点（统一 `RequireToken` 恒定时间比对 + 失败限流，拒绝 URL query 口令）：`POST /api/chat`（SSE 流式返回增量文字、`tool_trace`、`plan_card` 事件）, `POST /api/plans/{id}/approve`, `POST /api/plans/{id}/reject`, `POST /api/plans/{id}/cancel`, `POST /api/plans/{id}/resolve`, `POST /api/plans/{id}/revise`, `DELETE /api/known-hosts/{host}`
+  - `cards.BuildPlanCardView(p *plan.Plan, prev *plan.Plan) PlanCardView`（完全从数据库锁定快照生成，含哈希、波次与展开命令、产物地址与 sha256、`Irreversible` 及失败处理、现场构建风险、偏离项、弱验证说明、与上一版 `PlanDiff`）
+  - 支持传入 `fs.FS` 托管前端静态资源与 SPA 路由回退。
 
-- [ ] **Step 1: HTTP 测试**：写接口无/错口令 401；query 口令 401；连续失败 429；只读接口脱敏；approve 透传 Principal 与 hash；SSE 收到执行器事件。
-- [ ] **Step 2: 实现 `internal/web` 与看板**：对话 + 部署矩阵 + 待批计划（批准/驳回/撤回/一句话修改）+ 发布结果（逐步日志、判定理由、回滚记录、诊断、`failed` 闭环）；「维护建议」「待评审」为占位。
-- [ ] **Step 3: `cmd/coordinator/main.go`**：config → 注册脱敏 → 双 SQLite 迁移 → 拉清单仓库 → 通道/探测/执行器 → `RecoverOnStartup` → 智能体 → HTTP；SIGTERM 优雅停机。
-- [ ] **Step 4: 构建**：`go test -race ./... && go vet ./... && go build ./cmd/coordinator` → PASS。
-- [ ] **Step 5: A 段端到端验收**（≥1 台 opencode 内部机、1 台 SSH 外部机、1 台 Windows 机；按 design §15 逐条记录）：
-  1. 新项目首次接入（含无 `healthUrl`）→ 起草手册随计划批准 → 标「验证依据较弱」→ 第二次发布复用手册；
-  2. 一句话出计划 → 一句话修改 → 批准 → 内部机经 opencode 自取产物并校验 → 两波次成功 → 观测入库；
+- [ ] **Step 1: 鉴权与限流测试**：写接口无/错口令返回 401；口令放 URL query 返回 401；同 IP 连续失败触发 429；只读接口免口令且内容经 `Scrubber` 脱敏。
+- [ ] **Step 2: 确定性卡片视图测试**：`TestBuildPlanCardView_MatchesLockedSnapshot`（断言卡片字段与锁定快照逐项一致，带 `prev` 时产出结构化 diff）。
+- [ ] **Step 3: API 与双 SSE 测试**：`POST /api/plans/{id}/approve` 透传 `auth.Principal` 与 `hash` 并触发执行器；`GET /api/events` 收到逐步执行事件；`POST /api/chat` 依序推送 `tool_trace` → 文字 → `plan_card`。
+- [ ] **Step 4: 模块验证**：运行 `go test -race ./internal/web -v`，确认全部通过。
+
+---
+
+### M9: Claude Code 风格前端控制台（`web/`）
+
+**Files:**
+- Create: `web/package.json`, `web/tsconfig.json`, `web/vite.config.ts`, `web/index.html`
+- Create: `web/src/styles/globals.css`（Tailwind CSS v4 `@import "tailwindcss"` + `@heroui/styles` + `DESIGN.md` 全套颜色/字体/圆角 Token 映射，覆盖 HeroUI 默认圆角、阴影与动效）
+- Create: `web/src/api/client.ts`, `web/src/api/sse.ts`, `web/src/api/types.ts`（与 M8 JSON 契约一一对应）
+- Create: `web/src/components/AppShell.tsx`（顶部 64px 暖米色导航栏：Anthropic 星芒风格标识 + `coordinator` 衬线标题、运行状态指示点、深/浅控制台切换、口令状态抽屉；主体左右分栏工作台）
+- Create: `web/src/components/chat/ChatPane.tsx`, `ToolTraceBlock.tsx`, `Composer.tsx`（Claude Code 式流式对话、单行可展开深色终端轨迹块）
+- Create: `web/src/components/plan/PlanCard.tsx`, `PlanDiffView.tsx`（对话流内联与看板共用的锁定计划卡片：哈希徽章、产物 sha256、`Irreversible` 警示块、命令折叠预览、珊瑚橙 `#cc785c`「批准计划」主按钮、驳回/撤回/一句话修改输入框）
+- Create: `web/src/components/board/DeployMatrix.tsx`, `RunTerminal.tsx`, `RunsPane.tsx`, `Placeholders.tsx`（紧凑项目×机器矩阵、深色 `#181715` 逐步实时日志窗、执行历史与人工闭环、「维护建议/待评审」折叠占位）
+- Create: `web/src/__tests__/PlanCard.test.tsx`, `ToolTraceBlock.test.tsx`, `DeployMatrix.test.tsx`
+
+**Interfaces:**
+- Consumes: 根目录 `DESIGN.md`, M8 HTTP/SSE JSON 契约
+- Produces: `web/dist/` 纯静态构建产物（供 M10 `go:embed` 打包）
+
+- [ ] **Step 1: 初始化工程与 `DESIGN.md` 主题 Token**：安装 `react@^19`, `react-dom@^19`, `tailwindcss@^4`, `@heroui/react` v3, `@heroui/styles` v3, `vitest`, `@testing-library/react`。在 `globals.css` 精确写入 `DESIGN.md` Token：`--color-canvas: #faf9f5`、`--color-surface-card: #efe9de`、`--color-hairline: #e6dfd8`、`--color-surface-dark: #181715`、`--color-surface-dark-soft: #1f1e1b`、`--color-surface-dark-elevated: #252320`、`--color-primary: #cc785c`、`--color-primary-active: #a9583e`、`--color-accent-teal: #5db8a6` 及语义色；配置衬线标题（`Cormorant Garamond` / `Georgia`, weight 400, 负字距）、`Inter` 正文、`JetBrains Mono` 等宽字体；关闭重阴影与弹跳过渡。
+- [ ] **Step 2: API 客户端、口令内存/会话管理与 SSE 订阅**：口令只放请求头 `Authorization: Bearer <token>`，绝不拼 URL；401 时用 HeroUI v3 Modal/Drawer 唤起口令输入。
+- [ ] **Step 3: 实现 `<PlanCard />`、`<PlanDiffView />` 与 `<ToolTraceBlock />`**：
+  - `<ToolTraceBlock />` 默认紧凑单行（工具名、目标摘要、耗时），展开后为 `#181715` 深色代码窗（`JetBrains Mono`，横向滚动不折行）；
+  - `<PlanCard />` 在对话流和看板「待批计划」Tab 100% 复用，突出不可逆步骤警示、现场构建风险、弱验证提示、偏离手册项及锁定命令预览；只有「批准计划」使用珊瑚橙主按钮。
+- [ ] **Step 4: 实现左栏流式对话 `<ChatPane />` 与右栏高密度看板（`<DeployMatrix />`、`<RunsPane />` + `<RunTerminal />`）**：使用 HeroUI v3 Tabs 切换看板视图（部署矩阵 / 待批计划 / 发布结果 / 待评审占位）。
+- [ ] **Step 5: 组件测试与静态构建验证**：运行 `pnpm --dir web test --run && pnpm --dir web build`，断言测试全绿且 `web/dist/index.html` 正常产出。
+
+---
+
+### M10: 进程组装、`go:embed` 单二进制打包与 A 段验收
+
+**Files:**
+- Create: `web/embed.go`（`//go:embed all:dist` 导出 `DistFS()`）
+- Create: `cmd/coordinator/main.go`
+- Create: `deploy/coordinator.service`
+- Modify: `Makefile`（串联 `pnpm --dir web build` 与 `go build ./cmd/coordinator`）
+
+**Interfaces:**
+- Consumes: M0–M9 全部模块
+- Produces: 单一可执行文件 `coordinator` 与 systemd 服务单元
+
+- [ ] **Step 1: 实现 `web/embed.go` 与 `cmd/coordinator/main.go`**：
+  启动顺序：加载 config → 注册全部秘密到 `redact.Scrubber` → 打开双 SQLite（`coordinator.db` + `adk_sessions.db`）并迁移 → 克隆/拉取清单仓库并校验 → 初始化通道/探测/观测/执行器 → 执行 `RecoverOnStartup` → 初始化 ADK 智能体 → 挂载 `web.DistFS()` 启动 HTTP 服务；收到 SIGTERM/SIGINT 时停收新请求、等待 DB/git 写完、中止运行中执行器并落库 `halted`。
+- [ ] **Step 2: 添加 `deploy/coordinator.service` 并验证完整构建**：
+  运行 `pnpm --dir web test --run && pnpm --dir web build && go test -race ./... && go vet ./... && go build -o bin/coordinator ./cmd/coordinator`，验证单个二进制在无 `node_modules` 目录下可直接启动并打开前端页面与 `/healthz`。
+- [ ] **Step 3: A 段端到端验收**（≥1 台 opencode 内部机、1 台 SSH 外部机、1 台 Windows 机；按 design §15 逐条记录）：
+  1. 新项目首次接入（含无 `healthUrl`）→ 对话流实时展开只读探测轨迹 → 起草手册随内联 `<PlanCard />` 批准 → 标「验证依据较弱」→ 第二次发布复用手册；
+  2. 一句话出计划 → 一句话修改（展示紧凑 Diff）→ 批准 → 内部机经 opencode 自取产物并校验 → 右侧 `<RunTerminal />` 实时滚动两波次输出 → 成功并更新部署矩阵；
   3. 产物 sha256 不一致 → 停下并回滚当前波次；
-  4. 灰度验证不过 → 切回上一版本目录 → 正式机不动 → 诊断带方案；
+  4. 灰度验证不过 → 切回上一版本目录 → 正式机不动 → 诊断带方案卡片回来；
   5. 批准后人为改版本 → 复核拦下，不回滚；
   6. 执行中断开一台 → 停下并回滚已开始 deploy 的机器；
   7. 超时 → 看门狗停下，独立 `ctx` 回滚；
   8. 判定模棱两可或模型不可用 → `doubt` 停下回滚；
-  9. 含 `irreversible` 步骤的计划 → 卡片单独标出；未写失败处理时进不了待批准。
-- [ ] **Step 6: 提交**：Commit: `feat: add web dashboard, SSE, entrypoint, and systemd unit (phase 1A)`
+  9. 含 `irreversible` 步骤的计划 → `<PlanCard />` 单独警示；未写失败处理时进不了待批准。
 
 ---
 
 # 第一阶段 B：运维增强
 
-B 段四个模块互不依赖（M12 除外），A 段验收通过后可并行推进。
+B 段三个模块互不依赖，A 段验收通过后可并行推进。
 
-### M9: 巡检与维护建议（`internal/patrol` + `internal/suggest`）
+### M11: 巡检与维护建议（`internal/patrol` + `internal/suggest` + 前端建议面板）
 
 **Files:**
 - Create: `internal/suggest/store.go`, `suggest_test.go`, `internal/patrol/patrol.go`, `patrol_test.go`
-- Modify: `internal/web`（`GET /api/suggestions`, `POST /api/suggestions/{id}/dismiss`, `POST /api/suggestions/{id}/plan`）、`web/`（维护建议区块）、`cmd/coordinator/main.go`
+- Create: `web/src/components/board/SuggestionsPane.tsx`, `web/src/__tests__/SuggestionsPane.test.tsx`
+- Modify: `internal/web`（`GET /api/suggestions`, `POST /api/suggestions/{id}/dismiss`, `POST /api/suggestions/{id}/plan`）、`cmd/coordinator/main.go`
 
 **Interfaces:**
 - Produces:
@@ -316,28 +366,28 @@ B 段四个模块互不依赖（M12 除外），A 段验收通过后可并行推
 
 - [ ] **Step 1: `suggest` 测试与实现**：合并累加、连续 2 次正常自动 `resolved`、`dismissed` 行为。
 - [ ] **Step 2: `patrol` 测试与实现**：跳过 `running` 项目（不写观测、不报不一致）；灰度不误报；旧版本目录只提建议不删除；调用 `EnrichFunc`。
-- [ ] **Step 3: 接入 Web 与组装**；「据此出计划」转 `agents.Runtime.Plan`。
-- [ ] **Step 4: 验证并提交**：`go test -race ./internal/suggest ./internal/patrol ./internal/web -v`。Commit: `feat: add patrol scheduler and deduplicated maintenance suggestions`
+- [ ] **Step 3: 接入 Web API、前端 `<SuggestionsPane />`（遵循 `DESIGN.md` 卡片与深色证据块，支持忽略与一键「据此出计划」）与进程组装**。
+- [ ] **Step 4: 模块验证**：运行 `pnpm --dir web test --run && pnpm --dir web build && go test -race ./internal/suggest ./internal/patrol ./internal/web -v`，确认全部通过。
 
 ---
 
-### M10: 经验沉淀（`internal/knowledge`）
+### M12: 经验沉淀（`internal/knowledge`）
 
 **Files:**
 - Create: `internal/knowledge/store.go`, `knowledge_test.go`
 - Modify: `internal/tools`（`read_knowledge`、受鉴权 `note`）、`internal/agents`（规划/诊断/判定注入最近经验）、`cmd/coordinator/main.go`（注册执行器 Hooks）
 
 **Interfaces:**
-- Produces: `knowledge.Store`: `Append(ctx, scope, name, line, source string) error`（脱敏、`YYYY-MM-DD [source] text`、经 `GitRepo` 提交）, `ReadRecent(scope, name string, limit int) ([]Entry, error)`
+- Produces: `knowledge.Store`: `Append(ctx, scope, name, line, source string) error`（脱敏、`YYYY-MM-DD [source] text`、经 `GitRepo` 写入清单仓库）, `ReadRecent(scope, name string, limit int) ([]Entry, error)`
 
 - [ ] **Step 1: 测试与实现**：`TestKnowledge_AppendScrubAndReadRecent`（脱敏、取最近 N 条、格式）。
-- [ ] **Step 2: 写入时机经 Hooks 接入**：耗时偏差 > 30% 且 > 60 秒、停下/回滚、诊断新结论、人说「记一下」（需 Principal）；常规成功不写。测试断言常规成功不产生提交。
+- [ ] **Step 2: 写入时机经 Hooks 接入**：耗时偏差 > 30% 且 > 60 秒、停下/回滚、诊断新结论、人说「记一下」（需 Principal）；常规无异常成功不写。测试断言常规成功不向清单仓库产生新记录。
 - [ ] **Step 3: 读取上限**：项目最近 15 条、机器各最近 10 条注入智能体。
-- [ ] **Step 4: 验证并提交**：Commit: `feat: add knowledge store wired via executor hooks`
+- [ ] **Step 4: 模块验证**：运行 `go test -race ./internal/knowledge ./internal/tools ./internal/agents -v`，确认全部通过。
 
 ---
 
-### M11: opencode 现场只读排查
+### M13: opencode 现场只读排查
 
 **Files:**
 - Create: `internal/channel/investigate_opencode.go`, `investigate_opencode_test.go`
@@ -345,28 +395,13 @@ B 段四个模块互不依赖（M12 除外），A 段验收通过后可并行推
 
 - [ ] **Step 1: V4 实测**：`plan` 模式 + `opencode.json` 能否拦住 `edit`/`write`、`cat /etc/hostname > /tmp/pwn`、`echo $(touch /tmp/pwn)`、`find /tmp -name pwn -delete`、`sed -i`。任一拦不住 → 本模块只交付「只读账号 + 自动 deny」版本，且文档写明仍以 `allowlist` 为默认。
 - [ ] **Step 2: `OpencodeInvestigator` 测试（`httptest`）**：`permission` 询问自动 `deny` 并记录；结束清理会话；报告脱敏；目标机未配置只读账号标记时拒绝启用。
-- [ ] **Step 3: 接入 `registry.go`**（`COORDINATOR_INVESTIGATE_MODE=opencode` 时启用）。
-- [ ] **Step 4: 验证并提交**：Commit: `feat: add opt-in opencode investigator behind read-only account`
-
----
-
-### M12: A2UI 与对话内批准
-
-**Files:**
-- Create: `internal/web/a2ui.go`, `a2ui_test.go`
-- Modify: `web/`、`internal/agents/coordinator.go`、`spikes/README.md`（V1、V5 结论）
-
-- [ ] **Step 1: V1、V5 实测**：`RequireConfirmation` + `session/database` 重启后是否有效；`go.alis.build/adk/a2ui` 与 ADK v2.11 兼容性及官方渲染器组件。
-- [ ] **Step 2: A2UI 卡片**：`a2ui.BuildPlanCard` 与 `cards.BuildPlanCard` 来自同一份锁定快照，测试两者字段一致。V5 不过则保持轻量组件，本步跳过。
-- [ ] **Step 3: 对话内批准**：V1 通过才启用 `RequireConfirmation`；无论哪条路，最终都走 `plan.Store.ApprovePlan`。
-- [ ] **Step 4: B 段验收**（design §15）：巡检带证据的建议且不误报发布中项目、不重复建；经验按规则写入；旧版本目录只提清理建议。
-- [ ] **Step 5: 提交**：Commit: `feat: add A2UI cards and in-chat approval (phase 1B)`
+- [ ] **Step 3: 接入 `registry.go`**（`COORDINATOR_INVESTIGATE_MODE=opencode` 时启用）并完成 B 段验收（design §15）。
+- [ ] **Step 4: 模块验证**：运行 `go test -race ./internal/channel/... -v`，确认全部通过。
 
 ---
 
 ## 执行建议
 
-- **先过 V6 再写 M7**：M0 的 V6 不过就换模型，M1–M6 不依赖模型，可以照常推进。
+- **先过 V6 再写 M7**：M0 的 V6 不过就换模型；M1–M6 和 M9（前端 UI 组件）不依赖真实模型，可以先行推进。
 - **V7 决定产物存储来源**：未定前 `ArtifactStoreURL` 走配置，M2 的下载命令与存储无关；V7 结论出来后只改配置和手册，不改代码。
-- **Subagent-driven**：A 段按 M0 → (M1 ∥ M2 ∥ M4) → M3 → M5 → M6 → M7 → M8 推进；M4（注入、回滚模板）、M5（哈希、权限、校验）、M6（看门狗、回滚隔离）各设一次独立代码审查门禁。B 段 M9 ∥ M10 ∥ M11 并行，最后 M12。
-- **每个模块**结束跑 `go test -race` 并独立提交。
+- **推进顺序与审查门禁**：A 段按 M0 → (M1 ∥ M2 ∥ M4) → M3 → M5 → M6 → M7 → (M8 ∥ M9) → M10 推进；M4（注入、回滚模板）、M5（哈希、权限、校验）、M6（看门狗、回滚隔离）、M9（`DESIGN.md` 视觉还原度与锁定卡片一致性）各设一次独立代码审查门禁。B 段 M11 ∥ M12 ∥ M13 并行推进。

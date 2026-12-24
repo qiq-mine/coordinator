@@ -7,9 +7,9 @@
 
 ```mermaid
 flowchart LR
-  subgraph Browser["浏览器"]
-    Chat["对话"]
-    Board["看板（确定性 JSON / A2UI）"]
+  subgraph Browser["浏览器（React 19 + HeroUI v3）"]
+    Chat["流式对话（内联探测轨迹 / 计划卡片）"]
+    Board["看板（确定性 JSON）"]
   end
 
   subgraph Coord["协调端（内网一台机，单个 Go 进程）"]
@@ -68,7 +68,7 @@ flowchart LR
 | SSH | `golang.org/x/crypto/ssh` | TOFU 主机指纹存于 `coordinator.db` 的 `known_hosts` 表 |
 | Git | 调用系统 `git` 命令操作清单仓库的本地克隆 | 凭据通过 `GIT_ASKPASS` / `http.extraHeader` 注入，不进 URL 和 `.git/config` |
 | 产物存储 | Electron 安装包：RustFS（兼容 S3）；其他产物待定（见 V7） | 协调端只记元数据（地址、sha256、大小），不中转文件 |
-| 前端 | 确定性 JSON API + 轻量 Web 组件；第一阶段 B 按 V5 结论接入 A2UI 官方渲染器 | 见第 10 节 |
+| 前端 | `Vite + React 19 + TypeScript + Tailwind CSS v4 + HeroUI v3` | 构建产物 `web/dist` 经 `go:embed` 打包进单个 Go 二进制；视觉遵循根目录 [DESIGN.md](../DESIGN.md)（Claude Code 风格），不引入 A2UI（见第 10 节） |
 
 ## 3. 代码结构
 
@@ -91,8 +91,8 @@ internal/plan/          计划结构、规范化哈希、意图渲染构建、�
 internal/executor/      纯 Go 执行器：互斥、复核、看门狗、独立 ctx 回滚、启动恢复
 internal/tools/         给智能体用的只读工具与受鉴权动作工具（含探测缓存）
 internal/agents/        ADK 智能体定义：总管、规划、诊断、巡检、验证判定
-internal/web/           HTTP API、写鉴权/限流中间件、SSE、A2UI 消息生成、静态文件
-web/                    前端静态资源（embed 打包）
+internal/web/           HTTP API、写鉴权/限流中间件、SSE（对话与看板事件流）、确定性卡片 JSON、静态资源托管
+web/                    Vite + React 19 + Tailwind CSS v4 + HeroUI v3 前端工程（遵循 DESIGN.md，dist 由 embed 打包）
 deploy/                 systemd 单元模板
 ```
 
@@ -305,7 +305,7 @@ os:
 
 | 智能体 | 触发 | 工具 | 输出 |
 | --- | --- | --- | --- |
-| 总管 | 对话消息 | 转交给子智能体；查询计划、执行、建议；`approve_plan`、`reject_plan`、`note`（均从 `ctx` 校验已认证操作者） | 回复文字或 A2UI 卡片 |
+| 总管 | 对话消息 | 转交给子智能体；查询计划、执行、建议；`approve_plan`、`reject_plan`、`note`（均从 `ctx` 校验已认证操作者） | 回复文字与结构化事件（工具轨迹、确定性计划卡片 JSON） |
 | 规划 | 总管转交；诊断后重新出方案 | `read_inventory`、`read_runbook`、`read_knowledge`、`probe_cells`（写入会话探测缓存）、`investigate`、`list_similar_projects` | **结构化规划意图**（项目、ref/version、波次格子、偏离项、风险、预估、手册草稿），标准命令由程序渲染 |
 | 验证判定 | 执行器在硬门控通过后调用 | 无（输入是分隔符包裹的脱敏验证输出、验证标准、经验） | `pass` / `fail` / `doubt`，附理由与引用证据 |
 | 诊断 | 执行停下后 | `probe_cells`、`investigate`、`read_run_log`、`read_knowledge` | 原因、证据、可选方案；可转规划智能体出新计划 |
@@ -316,7 +316,7 @@ os:
 批准有两个入口：
 
 - 看板上的「批准」按钮，直接调用 `POST /api/plans/{id}/approve`。
-- 对话里说「批准」。总管调用 `approve_plan(planID)`，第一阶段 B 若 V1 验证通过则配合 `RequireConfirmation` 弹出确认卡片，否则返回确定性计划卡片由人点击按钮批准。
+- 对话里说「批准」，或直接点对话流内联 `<PlanCard />` 上的「批准计划」按钮。对话说「批准」时总管调用 `approve_plan(planID)`（绑定会话最近展示的锁定快照）；点内联卡片按钮与点看板按钮一样直接调用 `POST /api/plans/{id}/approve`。
 
 关键安全约束：
 
@@ -482,18 +482,28 @@ type Investigator interface {
 - 内部机从哪里拉取（GitLab 通用包仓库、协调端只读下载服务或其他内网存储），取决于网络情况，见 V7。Electron 安装包固定放 RustFS。
 - 拉取走不通时，小文件（配置、脚本）可以经通道用 base64 分块写入，作为兜底；大文件不走这条路。
 
-## 10. Web 与 A2UI
+## 10. Web 前端与 Claude Code 视觉规范
 
-- **后端**：同一个 Go 进程提供 HTTP API、SSE（看板实时刷新）和 `embed` 打包的静态资源。默认仅绑定内网地址（不直接暴露公网）。
-- **确定性数据先行，A2UI 渐进接入**：
-  - 计划卡片、批准确认、诊断报告、逐步日志与 diff 先定义稳定的确定性 JSON API，由程序直接根据数据库生成（不经过模型）。
-  - 第一阶段 A 由前端轻量组件直接渲染确定性 JSON；第一阶段 B 的对话内展示与卡片渲染按 V5 实测结果决定：兼容良好时用 `go.alis.build/adk/a2ui` + 官方 Web 渲染器；受阻时前端轻量组件直接渲染同一份确定性 JSON，绝不阻塞主流程。
-- **看板**（第一阶段）：
-  - 部署矩阵：项目 × 机器，每格显示版本、健康、磁盘、检查时间；异常高亮。
-  - 待批准计划：计划卡片，含与上一版 diff、风险、不确定项、偏离手册标记，带批准、驳回、撤回和「一句话修改」输入框。
-  - 发布结果：执行历史，展开可看逐步日志（脱敏）、判定理由、回滚记录、诊断与 `failed` 人工闭环备注。
-  - 维护建议（第一阶段 B）：巡检和执行产生的建议，可忽略，也可「据此出计划」。
-  - 待评审 issue/MR：第一阶段提供折叠占位提示（第二阶段启用），保持与需求看板布局一致。
+- **工程与单二进制部署**：
+  - 前端位于 `web/`，技术栈固定为 **`Vite + React 19 + TypeScript + Tailwind CSS v4 + HeroUI v3`**（`@heroui/react` + `@heroui/styles`，底层为 React Aria Components，无 `framer-motion` 和 `<HeroUIProvider>` 负担）。
+  - 不使用 Next.js 或任何 Node 服务端运行时。`vite build` 产出静态资源到 `web/dist`，由 Go `//go:embed` 打进单一二进制，生产机器零 Node 依赖。
+  - **不引入 A2UI**：计划卡片、诊断报告、逐步日志与版本 diff 全部由后端从数据库锁定快照输出确定性 JSON（不经模型拼界面），前端用统一的 React 组件在对话流内联与右侧看板同步渲染，避免 Web Components 渲染器破坏整体视觉。
+- **视觉设计系统（严格遵循根目录 [DESIGN.md](../DESIGN.md)）**：
+  - **三层表面节奏（Color-block first, shadow rare）**：
+    1. 暖米色画布 `canvas`（`#faf9f5`，墨色字 `ink` `#141413` / 正文 `#3d3d3a`）作为工作台底色，拒绝刺眼纯白与冰冷蓝灰；
+    2. 浅米色卡片 `surface-card`（`#efe9de`）配 `1px` `hairline`（`#e6dfd8`）细边框承载说明与表单，几乎不用外部阴影；
+    3. **深色代码与终端表面** `surface-dark`（`#181715`，内嵌块 `#1f1e1b`，顶/底状态栏 `#252320`，文字 `#faf9f5` / `#a09d96`）——对应 `DESIGN.md` 的 `code-window-card` 与 `product-mockup-card-dark`，专门承载**只读探测折叠轨迹（Tool Call Trace）、锁定的部署手册命令预览、版本 Diff 块、逐步实时终端输出流**；同时支持一键切换全深色控制台主题。
+  - **克制的强调色**：珊瑚橙 `primary`（`#cc785c`，按压态 `#a9583e`）**仅用于核心主操作**（如「批准计划」、发送指令）和关键高亮徽章，绝不大面积铺满；活跃连接与运行脉冲点使用 `accent-teal`（`#5db8a6`），语义状态使用 `success`（`#5db872`）、`warning`（`#d4a017`）、`error`（`#c64545`）。
+  - **字体分工**：分区大标题使用衬线体（`Cormorant Garamond` / `Tiempos Headline` 400 字重 + 负字距，绝不加粗）；UI 标签、导航与说明使用人文无衬线（`Inter` 400/500）；所有命令、路径、版本号、sha256、退出码、耗时与日志一律使用 `JetBrains Mono` 等宽字体（水平滚动，不折断命令）。
+  - **HeroUI v3 职责边界**：在 `globals.css` 中通过 Tailwind v4 `@theme` 与 `@heroui/styles` 变量覆盖默认圆角（按钮/输入 `8px`、卡片 `12px`、小徽章 `4px–6px`）并关闭浮夸动效；HeroUI v3 负责 Tabs、Modal、Drawer、Popover、Tooltip、Select、口令抽屉等无障碍交互原语；**核心业务视图**（Claude Code 式折叠探测轨迹、内联/看板共用 `<PlanCard />` 与 `<PlanDiff />`、实时终端日志窗 `<RunTerminal />`、紧凑部署矩阵 `<DeployMatrix />`）用 Tailwind v4 按 `DESIGN.md` Token 定制。
+- **工作台布局与看板**（第一阶段 A 一步到位）：
+  - **左栏（Claude Code 式流式对话）**：消息流中内联展示可折叠的只读工具调用轨迹（如 `probe_cells`、`read_runbook`，默认单行摘要、点击展开深色终端详情）以及确定性 `<PlanCard />`（可直接在对话流内批准、驳回或输入一句话修改）。
+  - **右栏（高密度看板）**：
+    - 部署矩阵：项目 × 机器，每格紧凑展示等宽版本号、健康状态点、磁盘占用、检查时间；异常高亮。
+    - 待批准计划：锁定哈希徽章、产物地址与 sha256、`Irreversible` 不可逆步骤警示框、偏离手册标记、与上一版紧凑 Diff，附珊瑚橙「批准计划」主按钮及驳回/撤回/一句话修改。
+    - 发布结果：执行历史与深色 `<RunTerminal />` 逐步实时输出（脱敏）、硬门控/模型判定理由、回滚记录、诊断报告与 `failed` 人工闭环备注。
+    - 维护建议（第一阶段 B 启用）：巡检和执行产生的建议，可忽略，也可一键「据此出计划」。
+    - 待评审 issue/MR：第一阶段提供折叠占位提示（第二阶段启用）。
 - **访问与鉴权**：
   - `GET /healthz`（自身存活、DB、清单加载状态、最近巡检时间）与只读查询/SSE 不需口令（返回内容均已脱敏）。
   - 所有写接口（对话、批准、驳回、撤回、人工闭环、修改、忽略建议、据此出计划、重置 SSH 指纹）统一走 `RequireToken` 中间件：只从请求头读取口令（拒绝 URL query），使用 `crypto/subtle.ConstantTimeCompare` 校验并附简易失败限流（防暴力猜解）。
@@ -541,11 +551,11 @@ type Investigator interface {
 
 | 编号 | 要确认什么（含通过标准） | 不成立时的退路 |
 | --- | --- | --- |
-| V1 | ADK Go `RequireConfirmation` 配合 `session/database`（SQLite）是否可用，服务重启后确认状态是否有效 | 对话里的批准改为直接返回确定性计划卡片，人在卡片点按钮，不走 ADK 确认机制 |
+| V1 | *（非阻塞，主路径已改为 React 内联确定性 `<PlanCard />` 按钮与 `approve_plan` 工具）* 仅作备选了解 ADK Go `RequireConfirmation` 行为 | 直接采用对话流内联确定性计划卡片 + 持久化 `ApprovePlan` |
 | V2 | *（非阻塞，主路径已定为纯 Go 状态机）* 仅作备选了解 `workflow.DynamicNode` 行为 | 直接采用纯 Go 状态机编排执行器，仅判定与诊断调智能体 |
 | V3 | 内部机 opencode 实际版本、`/session` 与 `/session/:id/shell` / abort 路径、返回格式与鉴权（`OPENCODE_SERVER_PASSWORD`） | 按实际版本写适配代码；必要时统一升级并锁版本 |
 | V4 | opencode `plan` 模式 + `opencode.json` 能否拦截：`edit`/`write`、`cat /etc/hostname > /tmp/pwn`、`echo $(touch /tmp/pwn)`、`find /tmp -name pwn -delete`、`sed -i` | 默认启用 `allowlist` 退路：由程序硬校验白名单只读命令，经执行通道逐条执行 |
-| V5 | `go.alis.build/adk/a2ui` 与 ADK v2.11 兼容性，以及官方 Web 渲染器可用组件 | 看板与计划卡片直接用轻量组件渲染同一份确定性 JSON API |
+| V5 | *（已移除：前端已定为 React 19 + HeroUI v3，不引入 A2UI）* | — |
 | V6 | **（阻断，第一个做）** 选定模型在 `openaimodel` Chat Completions 下工具调用与 `ResponseSchema` 连续 10 次稳定性；能否根据只读探测起草可用的部署手册 | 换模型；规划已拆为结构化意图 + 程序渲染，本身已显著降低模型负担 |
 | V7 | 每台内部机能否通过 HTTP 访问 GitLab、协调端或其他内网存储；Windows 内部机能否出网、代理怎么配；现有 Jenkins 是怎么把文件送进内部机的 | 小文件经通道 base64 兜底；大文件必须先打通一条内网拉取路径，否则该机器暂不纳入产物分发，只能用现场构建兜底 |
 
@@ -563,14 +573,15 @@ type Investigator interface {
 - **M5** 计划核心（`plan`：哈希锁覆盖 `Artifact`/`Irreversible`、意图构建、校验器、SQLite 原子状态机）。
 - **M6** 纯 Go 确定性执行器（`executor`：互斥、复核、看门狗、独立 `ctx` 回滚、`deploy_started`、启动恢复）。
 - **M7** ADK 智能体与工具（`tools`/`agents`：总管、规划（含首次接入起草手册）、验证判定、诊断；`ProbeCache` 与判定防注入）。
-- **M8** Web API、SSE、轻量组件看板（部署矩阵、待批计划、发布结果）、`cmd/coordinator` 组装、systemd 与端到端验收。
+- **M8** Web API、鉴权/限流中间件与 SSE 事件流（`internal/web`，含对话流工具轨迹事件与确定性卡片 JSON）。
+- **M9** Claude Code 风格前端控制台（`web/`：`Vite + React 19 + Tailwind CSS v4 + HeroUI v3`，严格遵循 [DESIGN.md](../DESIGN.md)）。
+- **M10** 进程组装、`go:embed` 单二进制打包、systemd 与第一阶段 A 端到端验收（`cmd/coordinator`、`deploy/`）。
 
 **第一阶段 B：运维增强**
 
-- **M9** 定时巡检与维护建议（`patrol`/`suggest`）。
-- **M10** 经验沉淀（`knowledge`）。
-- **M11** opencode 现场只读排查（`channel/investigate*`，按 V4 决定是否启用 `opencode` 模式）。
-- **M12** A2UI 接入与对话内批准（按 V1、V5）。
+- **M11** 定时巡检与维护建议（`patrol`/`suggest` + 前端维护建议面板）。
+- **M12** 经验沉淀（`knowledge`）。
+- **M13** opencode 现场只读排查（`channel/investigate*`，按 V4 决定是否启用 `opencode` 模式）。
 
 详细任务、文件清单、接口签名与测试命令见 [第一阶段模块化实施计划](superpowers/plans/2026-12-24-phase1-coordinator.md)。
 

@@ -2,11 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import { Tabs } from '@heroui/react';
 import { api, AuthRequiredError, getOperatorToken, setOperatorToken } from './api/client';
 import { streamChat, subscribeEvents } from './api/sse';
-import type { MatrixCell, PlanCardView, StepRecord } from './api/types';
+import type { MatrixCell, PlanCardView, StepRecord, Suggestion } from './api/types';
 import { AppShell } from './components/AppShell';
 import { DeployMatrix } from './components/board/DeployMatrix';
 import { Placeholders } from './components/board/Placeholders';
 import { RunsPane } from './components/board/RunsPane';
+import { SuggestionsPane } from './components/board/SuggestionsPane';
 import { ChatPane, type ChatMessage } from './components/chat/ChatPane';
 import { PlanCard } from './components/plan/PlanCard';
 
@@ -14,6 +15,7 @@ export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [cells, setCells] = useState<MatrixCell[]>([]);
   const [plans, setPlans] = useState<PlanCardView[]>([]);
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [activeProjects, setActiveProjects] = useState<Record<string, boolean>>({});
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [liveStepsByPlan, setLiveStepsByPlan] = useState<Record<string, StepRecord[]>>({});
@@ -26,10 +28,11 @@ export function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [hz, mx, pl] = await Promise.all([api.healthz(), api.matrix(), api.plans()]);
+      const [hz, mx, pl, sg] = await Promise.all([api.healthz(), api.matrix(), api.plans(), api.suggestions()]);
       setActiveProjects(hz.activeProjects ?? {});
       setCells(mx.cells ?? []);
       setPlans(pl.plans ?? []);
+      setSuggestions(sg.suggestions ?? []);
     } catch {
       // 保持当前视图
     }
@@ -161,7 +164,35 @@ export function App() {
     }
   };
 
+  const handleDismissSuggestion = async (id: string) => {
+    setBusy(true);
+    try {
+      await api.dismissSuggestion(id);
+      await refresh();
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePlanSuggestion = async (id: string) => {
+    setBusy(true);
+    try {
+      const res = await api.planSuggestion(id);
+      await refresh();
+      if (res.prompt) {
+        void handleSend(res.prompt);
+      }
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const pendingPlans = plans.filter((p) => p.status === 'pending_approval' || p.status === 'blocked');
+  const openSuggestionsCount = suggestions.filter((s) => s.status === 'open').length;
 
   return (
     <AppShell
@@ -207,7 +238,7 @@ export function App() {
                   发布结果
                 </Tabs.Tab>
                 <Tabs.Tab id="more" className="rounded-[8px] px-3 py-1.5 text-sm font-medium">
-                  维护建议 / 待评审
+                  维护建议 ({openSuggestionsCount})
                 </Tabs.Tab>
               </Tabs.List>
             </Tabs.ListContainer>
@@ -247,7 +278,12 @@ export function App() {
             </Tabs.Panel>
 
             <Tabs.Panel id="more" className="space-y-3">
-              <Placeholders section="suggestions" />
+              <SuggestionsPane
+                suggestions={suggestions}
+                busy={busy}
+                onDismiss={(id) => void handleDismissSuggestion(id)}
+                onCreatePlan={(id) => void handlePlanSuggestion(id)}
+              />
               <Placeholders section="reviews" />
             </Tabs.Panel>
           </Tabs>

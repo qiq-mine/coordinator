@@ -18,10 +18,11 @@ import (
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/redact"
 	"github.com/qiq-mine/coordinator/internal/store"
+	"github.com/qiq-mine/coordinator/internal/suggest"
 	"github.com/qiq-mine/coordinator/internal/tools"
 )
 
-func setupTestServer(t *testing.T) (*Server, *plan.Store) {
+func setupTestServer(t *testing.T) (*Server, *plan.Store, *suggest.Store) {
 	t.Helper()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "web.db"))
@@ -38,6 +39,7 @@ func setupTestServer(t *testing.T) (*Server, *plan.Store) {
 	_, _ = invMgr.Load(context.Background())
 
 	ps := plan.NewStore(db)
+	ss := suggest.NewStore(db)
 	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
 	ac := tools.NewActionToolset(ps)
 	rt := agents.NewRuntime(nil, ro, ac, invMgr, nil, ps, redact.NewScrubber())
@@ -50,14 +52,15 @@ func setupTestServer(t *testing.T) (*Server, *plan.Store) {
 		Scrubber:      redact.NewScrubber(),
 		Inventory:     invMgr,
 		Plans:         ps,
+		Suggestions:   ss,
 		Agents:        rt,
 		StaticFS:      static,
 	})
-	return srv, ps
+	return srv, ps, ss
 }
 
 func TestTokenGuard_RejectsQueryAndRateLimits(t *testing.T) {
-	srv, _ := setupTestServer(t)
+	srv, _, _ := setupTestServer(t)
 	h := srv.Handler()
 
 	// 只读接口免口令
@@ -104,7 +107,7 @@ func TestTokenGuard_RejectsQueryAndRateLimits(t *testing.T) {
 }
 
 func TestApproveAndChatSSE_DeterministicCard(t *testing.T) {
-	srv, ps := setupTestServer(t)
+	srv, ps, _ := setupTestServer(t)
 	h := srv.Handler()
 
 	p := &plan.Plan{
@@ -158,5 +161,83 @@ func TestApproveAndChatSSE_DeterministicCard(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approve = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSuggestionsAPI_PublicReadAndProtectedWrites(t *testing.T) {
+	srv, _, ss := setupTestServer(t)
+	h := srv.Handler()
+
+	_, err := ss.Upsert(context.Background(), suggest.Input{
+		Kind:     suggest.KindUnhealthy,
+		Project:  "portal",
+		Server:   "gz-prod-1",
+		Severity: "error",
+		Title:    "portal 健康检查异常",
+		Detail:   "token=sk-1234567890abcdef",
+		Evidence: []string{"HTTP 502"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// GET 免口令且已脱敏
+	req := httptest.NewRequest(http.MethodGet, "/api/suggestions", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/suggestions = %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "sk-1234567890abcdef") {
+		t.Fatalf("expected scrubbed response, got %s", rec.Body.String())
+	}
+	var listed struct {
+		Suggestions []suggest.Suggestion `json:"suggestions"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Suggestions) != 1 {
+		t.Fatalf("expected 1 suggestion, got %d", len(listed.Suggestions))
+	}
+	id := listed.Suggestions[0].ID
+
+	// 未带口令 dismiss -> 401
+	req = httptest.NewRequest(http.MethodPost, "/api/suggestions/"+id+"/dismiss", nil)
+	req.RemoteAddr = "10.0.0.20:1111"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated dismiss, got %d", rec.Code)
+	}
+
+	// 带口令 plan -> 200 并返回 prompt
+	req = httptest.NewRequest(http.MethodPost, "/api/suggestions/"+id+"/plan", bytes.NewReader([]byte(`{}`)))
+	req.RemoteAddr = "10.0.0.21:1111"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("plan suggestion = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var planned struct {
+		Suggestion suggest.Suggestion `json:"suggestion"`
+		Prompt     string             `json:"prompt"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &planned); err != nil {
+		t.Fatal(err)
+	}
+	if planned.Suggestion.Status != suggest.StatusPlanned || planned.Prompt == "" {
+		t.Fatalf("unexpected planned response: %+v", planned)
+	}
+
+	// 带口令 dismiss -> 200
+	req = httptest.NewRequest(http.MethodPost, "/api/suggestions/"+id+"/dismiss", nil)
+	req.RemoteAddr = "10.0.0.21:1111"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dismiss suggestion = %d body=%s", rec.Code, rec.Body.String())
 	}
 }

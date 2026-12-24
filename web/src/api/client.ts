@@ -1,4 +1,4 @@
-import type { MatrixCell, PlanCardView, RunRecord, StepRecord } from './types';
+import type { MatrixCell, PlanCardView, RunRecord, StepRecord, Suggestion } from './types';
 
 let memoryToken = '';
 
@@ -40,9 +40,25 @@ async function request<T>(path: string, init?: RequestInit, requireAuth = false)
 }
 
 export const api = {
-  healthz: () => request<{ status: string; inventoryLoaded: boolean; activeProjects: Record<string, boolean> }>('/healthz'),
+  healthz: () =>
+    request<{ status: string; inventoryLoaded: boolean; activeProjects: Record<string, boolean>; lastPatrolAt?: string }>(
+      '/healthz',
+    ),
   matrix: () => request<{ cells: MatrixCell[] }>('/api/matrix'),
   plans: () => request<{ plans: PlanCardView[] }>('/api/plans'),
+  suggestions: (status?: string) =>
+    request<{ suggestions: Suggestion[] }>(
+      status ? `/api/suggestions?status=${encodeURIComponent(status)}` : '/api/suggestions',
+    ),
+  dismissSuggestion: (id: string) =>
+    request<Suggestion>(`/api/suggestions/${encodeURIComponent(id)}/dismiss`, {
+      method: 'POST',
+    }, true),
+  planSuggestion: (id: string, planId?: string) =>
+    request<{ suggestion: Suggestion; prompt: string }>(`/api/suggestions/${encodeURIComponent(id)}/plan`, {
+      method: 'POST',
+      body: JSON.stringify(planId ? { planId } : {}),
+    }, true),
   getPlan: (id: string) => request<PlanCardView>(`/api/plans/${encodeURIComponent(id)}`),
   planRuns: (id: string) => request<{ runs: RunRecord[] }>(`/api/plans/${encodeURIComponent(id)}/runs`),
   runSteps: (runId: string) => request<{ steps: StepRecord[] }>(`/api/runs/${encodeURIComponent(runId)}/steps`),

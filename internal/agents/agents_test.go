@@ -3,6 +3,8 @@ package agents
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -306,5 +308,107 @@ os:
 	}
 	if card2 == nil || card2.Status != plan.StatusPendingApproval || card2.Revision != 2 || card2.ParentID != card1.ID {
 		t.Fatalf("expected rev 2 child of %s, got %+v", card1.ID, card2)
+	}
+	oldCard1, err := ps.Get(context.Background(), card1.ID)
+	if err != nil {
+		t.Fatalf("get old card1: %v", err)
+	}
+	if oldCard1.Status != plan.StatusSuperseded {
+		t.Fatalf("expected old plan %s to be superseded after revision, got %s", card1.ID, oldCard1.Status)
+	}
+}
+
+func TestChatStream_ResolvesCIArtifactMetadata(t *testing.T) {
+	sha := strings.Repeat("b", 64)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/artifacts/portal-v2.0.0.tar.gz":
+			w.Header().Set("Content-Length", "4096")
+			w.Header().Set("X-Checksum-Sha256", sha)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "ci.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+    tags: [正式]
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: ci
+      artifact: ` + ts.URL + `/artifacts/portal-{{version}}.tar.gz
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rbContent := "# portal\n\n```yaml coordinator-runbook\nos:\n  linux:\n    deploy:\n      - name: pull\n        run: \"echo deploy {{version}}\"\n    verify:\n      - name: health\n        run: \"echo ok\"\n    rollback:\n      - name: revert\n        run: \"echo rollback\"\n```\n"
+	if err := os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(rbContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rbStore := runbook.NewStore(repo)
+	ps := plan.NewStore(db)
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv1.9.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.9.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, prober, nil, nil, ps, nil, redact.NewScrubber())
+	ac := tools.NewActionToolset(ps)
+
+	planJSON := `{"action":"plan","project":"portal","version":"v2.0.0","intent":{"title":"发布 portal v2.0.0","project":"portal","ref":"v2.0.0","version":"v2.0.0","waves":[{"name":"正式","servers":["gz-1"]}],"failurePlan":{"stopAt":"当前波次","rollbackTo":"v1.9.0"},"risks":["无"],"uncertainties":["无"],"impact":{"estimatedDuration":60000000000}}}`
+	rt := NewRuntime(&fakeModel{reply: planJSON}, ro, ac, invMgr, rbStore, ps, redact.NewScrubber())
+
+	var card *plan.Plan
+	if err := rt.ChatStream(context.Background(), "发 portal v2.0.0", func(ev StreamEvent) {
+		if ev.Type == "plan_card" {
+			card, _ = ev.PlanCard.(*plan.Plan)
+		}
+	}); err != nil {
+		t.Fatalf("ChatStream ci plan failed: %v", err)
+	}
+	if card == nil || card.Status != plan.StatusPendingApproval {
+		t.Fatalf("expected pending_approval card for CI project, got %+v", card)
+	}
+	if card.Artifact == nil {
+		t.Fatal("expected resolved Artifact metadata on CI plan")
+	}
+	if card.Artifact.URL != ts.URL+"/artifacts/portal-v2.0.0.tar.gz" || card.Artifact.SHA256 != sha || card.Artifact.Size != 4096 || card.Artifact.Source != "ci" {
+		t.Fatalf("unexpected resolved artifact: %+v", card.Artifact)
 	}
 }

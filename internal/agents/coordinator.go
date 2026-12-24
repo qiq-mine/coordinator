@@ -185,6 +185,23 @@ func (r *Runtime) PlanWithRetry(
 		}
 	}
 
+	// 若未显式传入产物元数据且项目使用构建产物（build.where != "target"），自动解析产物元数据（url/sha256/size）
+	if artifactMeta == nil && r.readOnly != nil && version != "" {
+		for _, proj := range inv.Projects {
+			if proj.Name != project {
+				continue
+			}
+			if proj.Build.Where != "" && proj.Build.Where != "target" {
+				meta, err := r.readOnly.ResolveArtifact(ctx, project, version)
+				if err != nil {
+					return nil, []plan.ValidationError{{Field: "artifact", Message: "解析产物元数据失败: " + r.scrubber.Scrub(err.Error())}}, err
+				}
+				artifactMeta = &meta
+			}
+			break
+		}
+	}
+
 	var lastErrs []plan.ValidationError
 	for attempt := 0; attempt < 3; attempt++ {
 		intent, err := intentFn(ctx, attempt, lastErrs)
@@ -215,6 +232,9 @@ func (r *Runtime) PlanWithRetry(
 					return nil, nil, err
 				}
 				p.Status = plan.StatusPendingApproval
+				if parentID != "" {
+					_ = r.plans.Supersede(ctx, parentID)
+				}
 			}
 			return p, nil, nil
 		}
@@ -265,14 +285,18 @@ func (r *Runtime) Diagnose(ctx context.Context, planID string) (DiagnosisReport,
 					rep.Summary = r.scrubber.Scrub(strings.TrimSpace(conclusion))
 					if r.know != nil {
 						entryText := "诊断结论：" + rep.Summary
-						_ = r.know.Append(ctx, knowledge.ScopeProjects, p.Project, entryText, p.ID)
+						if err := r.know.Append(ctx, knowledge.ScopeProjects, p.Project, entryText, p.ID); err != nil {
+							rep.Evidence = append(rep.Evidence, "knowledge project write failed: "+r.scrubber.Scrub(err.Error()))
+						}
 						seenServers := map[string]bool{}
 						for _, srv := range servers {
 							if srv == "" || seenServers[srv] {
 								continue
 							}
 							seenServers[srv] = true
-							_ = r.know.Append(ctx, knowledge.ScopeServers, srv, entryText, p.ID)
+							if err := r.know.Append(ctx, knowledge.ScopeServers, srv, entryText, p.ID); err != nil {
+								rep.Evidence = append(rep.Evidence, "knowledge server write failed: "+r.scrubber.Scrub(err.Error()))
+							}
 						}
 					}
 				}

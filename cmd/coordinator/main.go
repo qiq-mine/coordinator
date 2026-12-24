@@ -149,7 +149,17 @@ func main() {
 			}
 			runDiagnosis(ctx, p, phase, reason)
 		},
-		OnRestartRecovered: knowHooks.OnRestartRecovered,
+		OnRestartRecovered: func(ctx context.Context, plans []*plan.Plan) {
+			if knowHooks.OnRestartRecovered != nil {
+				knowHooks.OnRestartRecovered(ctx, plans)
+			}
+			for _, p := range plans {
+				if p == nil {
+					continue
+				}
+				runDiagnosis(ctx, p, "process_restarted", "协调端进程重启，未自动续跑")
+			}
+		},
 	})
 
 	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑

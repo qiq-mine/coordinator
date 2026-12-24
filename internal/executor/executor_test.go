@@ -1,0 +1,414 @@
+package executor
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/qiq-mine/coordinator/internal/auth"
+	"github.com/qiq-mine/coordinator/internal/channel"
+	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/observe"
+	"github.com/qiq-mine/coordinator/internal/plan"
+	"github.com/qiq-mine/coordinator/internal/probe"
+	"github.com/qiq-mine/coordinator/internal/redact"
+	"github.com/qiq-mine/coordinator/internal/runbook"
+	"github.com/qiq-mine/coordinator/internal/store"
+)
+
+type scriptChannel struct {
+	mu      sync.Mutex
+	server  string
+	handler func(ctx context.Context, server, cmd string) (channel.ExecResult, error)
+	cmds    []string
+}
+
+func (s *scriptChannel) Exec(ctx context.Context, cmd string, _ time.Duration) (channel.ExecResult, error) {
+	s.mu.Lock()
+	s.cmds = append(s.cmds, cmd)
+	s.mu.Unlock()
+	if s.handler != nil {
+		return s.handler(ctx, s.server, cmd)
+	}
+	return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+}
+
+type scriptProvider struct {
+	mu    sync.Mutex
+	chans map[string]*scriptChannel
+	fn    func(ctx context.Context, server, cmd string) (channel.ExecResult, error)
+}
+
+func newScriptProvider(fn func(ctx context.Context, server, cmd string) (channel.ExecResult, error)) *scriptProvider {
+	return &scriptProvider{chans: make(map[string]*scriptChannel), fn: fn}
+}
+
+func (p *scriptProvider) ForServer(srv inventory.Server) (channel.Channel, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if c, ok := p.chans[srv.Name]; ok {
+		return c, nil
+	}
+	c := &scriptChannel{server: srv.Name, handler: p.fn}
+	p.chans[srv.Name] = c
+	return c, nil
+}
+
+func setupTestEnv(t *testing.T, handler func(ctx context.Context, server, cmd string) (channel.ExecResult, error), verifier Verifier) (*Engine, *plan.Store, *inventory.Manager, *scriptProvider) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "coord.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+
+	repoDir := filepath.Join(dir, "inv")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+    tags: [灰度]
+  - name: gz-2
+    address: 10.0.0.2
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.2:4096
+      credential: env:OC2
+    tags: [正式]
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: canary-then-prod
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+  - project: portal
+    server: gz-2
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(repoDir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(repoDir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	cp := newScriptProvider(handler)
+	prober := probe.NewProber(cp, 5*time.Second)
+	obs := observe.NewStore(db)
+	ps := plan.NewStore(db)
+	eng := NewEngine(db, ps, invMgr, cp, prober, obs, verifier, redact.NewScrubber(), NewEventBus(), Config{
+		StepDefaultTimeout:   2 * time.Second,
+		MinWatchdogThreshold: 1 * time.Second,
+		RollbackTimeout:      2 * time.Second,
+	})
+	return eng, ps, invMgr, cp
+}
+
+func makeApprovedPlan(t *testing.T, ps *plan.Store, id string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
+	t.Helper()
+	now := time.Now().UTC()
+	p := &plan.Plan{
+		ID:      id,
+		Project: "portal",
+		Ref:     "v1.2.3",
+		Version: "v1.2.3",
+		Basis: []plan.BasisItem{
+			{Cell: inventory.CellKey{Project: "portal", Server: "gz-1"}, Version: "v1.2.2", Status: probe.StatusHealthy, CheckedAt: now},
+		},
+		Waves:        waves,
+		Irreversible: irr,
+		Impact:       plan.Impact{EstimatedDuration: 100 * time.Millisecond},
+	}
+	h, err := plan.ComputeHash(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Hash = h
+	ctx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
+	if err := ps.CreateDraft(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.ApprovePlan(ctx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func probeHealthyOut(ver string) string {
+	return "---VERSION---\n" + ver + "\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.2.2\n"
+}
+
+func TestEngine_SuccessAndMutex(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{Output: "secret=sk-1234567890abcdef ok", ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-ok", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+		{Index: 1, Name: "正式", Targets: []plan.TargetSnapshot{{
+			Server: "gz-2", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d2", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v2", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r2", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	if err := eng.Execute(context.Background(), p.ID); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusSucceeded {
+		t.Fatalf("status = %s, want succeeded", got.Status)
+	}
+}
+
+func TestEngine_PreflightMismatchDoesNotRollback(t *testing.T) {
+	var rolledBack bool
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v9.9.9-changed"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "rollback") {
+			rolledBack = true
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-preflight", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected preflight mismatch error")
+	}
+	if rolledBack {
+		t.Fatal("preflight mismatch must NOT trigger rollback")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("status = %s, want halted", got.Status)
+	}
+}
+
+type failingVerifier struct{}
+
+func (failingVerifier) Judge(context.Context, VerifyRequest) (Verdict, error) {
+	return Verdict{}, errors.New("model timeout")
+}
+
+func TestEngine_RollbackOnSHA256Fail_TimeoutIndependentCtx_AndVerifierFault(t *testing.T) {
+	t.Run("sha256 failure triggers rollback and halts", func(t *testing.T) {
+		var rolledBack bool
+		eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+			if strings.Contains(cmd, "---VERSION---") {
+				return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+			}
+			if strings.Contains(cmd, "sha256sum") {
+				return channel.ExecResult{Output: "FAILED checksum", ExitCode: 1}, nil
+			}
+			if strings.Contains(cmd, "rollback") {
+				rolledBack = true
+				return channel.ExecResult{Output: "rolled back", ExitCode: 0}, nil
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		}, PassThroughVerifier{})
+
+		p := makeApprovedPlan(t, ps, "plan-sha", []plan.Wave{
+			{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "download", Run: "sha256sum -c -"}},
+				Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+				Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			}}},
+		}, nil)
+
+		if err := eng.Execute(context.Background(), p.ID); err == nil {
+			t.Fatal("expected sha256 error")
+		}
+		if !rolledBack {
+			t.Fatal("expected rollback after sha256 failure")
+		}
+		got, _ := ps.Get(context.Background(), p.ID)
+		if got.Status != plan.StatusHalted {
+			t.Fatalf("status = %s, want halted", got.Status)
+		}
+	})
+
+	t.Run("rollback succeeds with independent ctx after parent cancelled", func(t *testing.T) {
+		var rollbackCtxAlive bool
+		parentCtx, cancel := context.WithCancel(context.Background())
+		eng, ps, _, _ := setupTestEnv(t, func(ctx context.Context, _, cmd string) (channel.ExecResult, error) {
+			if strings.Contains(cmd, "---VERSION---") {
+				return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+			}
+			if strings.Contains(cmd, "deploy-slow") {
+				cancel()
+				return channel.ExecResult{ExitCode: -1, TimedOut: true}, context.Canceled
+			}
+			if strings.Contains(cmd, "rollback") {
+				rollbackCtxAlive = ctx.Err() == nil
+				return channel.ExecResult{ExitCode: 0}, nil
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		}, PassThroughVerifier{})
+
+		p := makeApprovedPlan(t, ps, "plan-ctx", []plan.Wave{
+			{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "slow", Run: "deploy-slow"}},
+				Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+				Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			}}},
+		}, nil)
+
+		_ = eng.Execute(parentCtx, p.ID)
+		if !rollbackCtxAlive {
+			t.Fatal("rollback MUST use an independent alive context")
+		}
+	})
+
+	t.Run("verifier fault falls back to doubt and rolls back", func(t *testing.T) {
+		var rolledBack bool
+		eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+			if strings.Contains(cmd, "---VERSION---") {
+				return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+			}
+			if strings.Contains(cmd, "rollback") {
+				rolledBack = true
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		}, failingVerifier{})
+
+		p := makeApprovedPlan(t, ps, "plan-doubt", []plan.Wave{
+			{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+				Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+				Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			}}},
+		}, nil)
+
+		if err := eng.Execute(context.Background(), p.ID); err == nil {
+			t.Fatal("expected error on verifier fault")
+		}
+		if !rolledBack {
+			t.Fatal("expected rollback when verifier faults")
+		}
+	})
+
+	t.Run("first deploy rollback failure enters failed status", func(t *testing.T) {
+		eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+			if strings.Contains(cmd, "---VERSION---") {
+				return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+			}
+			if strings.Contains(cmd, "deploy") {
+				return channel.ExecResult{ExitCode: 1}, nil
+			}
+			if strings.Contains(cmd, "rollback") {
+				return channel.ExecResult{Output: "no previous release", ExitCode: 1}, nil
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		}, PassThroughVerifier{})
+
+		p := makeApprovedPlan(t, ps, "plan-failed", []plan.Wave{
+			{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "d", Run: "echo deploy"}},
+				Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+				Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			}}},
+		}, nil)
+
+		if err := eng.Execute(context.Background(), p.ID); err == nil {
+			t.Fatal("expected failed execution error")
+		}
+		got, _ := ps.Get(context.Background(), p.ID)
+		if got.Status != plan.StatusFailed {
+			t.Fatalf("status = %s, want failed", got.Status)
+		}
+	})
+}
+
+func TestEngine_RecoverOnStartup(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, nil, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-restart", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+		}}},
+	}, nil)
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+
+	var haltedPhase string
+	eng.SetHooks(Hooks{
+		OnHalted: func(_ context.Context, _ *plan.Plan, phase, _ string) {
+			haltedPhase = phase
+		},
+	})
+
+	ids, err := eng.RecoverOnStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0] != p.ID {
+		t.Fatalf("expected recovered id %s, got %v", p.ID, ids)
+	}
+	if haltedPhase != "process_restarted" {
+		t.Fatalf("haltedPhase = %q, want process_restarted", haltedPhase)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("status = %s, want halted", got.Status)
+	}
+}

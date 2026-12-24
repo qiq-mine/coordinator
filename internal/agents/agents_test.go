@@ -110,14 +110,25 @@ func TestChatStream_EmitsToolTraceAndTextAndChecksAuth(t *testing.T) {
 	_ = ps.CreateDraft(context.Background(), p)
 	_ = ps.MarkPendingApproval(context.Background(), p.ID)
 
+	var approvedTriggered string
+	rt.SetOnPlanApproved(func(planID string) {
+		approvedTriggered = planID
+	})
+
 	if err := rt.ChatStream(context.Background(), "批准 plan-1", nil); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized, got %v", err)
+	}
+	if approvedTriggered != "" {
+		t.Fatalf("unauthorized approve must not trigger executor callback, got %q", approvedTriggered)
 	}
 
 	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.1", Authenticated: true})
 	var approveEvents []StreamEvent
 	if err := rt.ChatStream(authCtx, "批准 plan-1", func(ev StreamEvent) { approveEvents = append(approveEvents, ev) }); err != nil {
 		t.Fatalf("authenticated approve failed: %v", err)
+	}
+	if approvedTriggered != "plan-1" {
+		t.Fatalf("expected executor callback for plan-1, got %q", approvedTriggered)
 	}
 	foundCard := false
 	for _, ev := range approveEvents {

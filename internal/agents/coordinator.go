@@ -43,14 +43,20 @@ type DiagnosisReport struct {
 
 // Runtime 汇总总管、规划、验证判定与诊断智能体运行时。
 type Runtime struct {
-	model    ChatModel
-	readOnly *tools.ReadOnlyToolset
-	actions  *tools.ActionToolset
-	inv      *inventory.Manager
-	rb       *runbook.Store
-	plans    *plan.Store
-	know     *knowledge.Store
-	scrubber *redact.Scrubber
+	model          ChatModel
+	readOnly       *tools.ReadOnlyToolset
+	actions        *tools.ActionToolset
+	inv            *inventory.Manager
+	rb             *runbook.Store
+	plans          *plan.Store
+	know           *knowledge.Store
+	scrubber       *redact.Scrubber
+	onPlanApproved func(planID string)
+}
+
+// SetOnPlanApproved 注册对话批准计划后的执行启动回调，使对话批准与看板批准共用同一条执行路径。
+func (r *Runtime) SetOnPlanApproved(fn func(planID string)) {
+	r.onPlanApproved = fn
 }
 
 // SetKnowledge 注入经验沉淀 Store（用于规划、诊断与验证判定注入最近经验及沉淀诊断结论）。
@@ -247,8 +253,11 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 			emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(err.Error())})
 			return err
 		}
+		if r.onPlanApproved != nil {
+			r.onPlanApproved(p.ID)
+		}
 		emit(StreamEvent{Type: "plan_card", PlanCard: p})
-		emit(StreamEvent{Type: "text", Text: fmt.Sprintf("计划 %s 已通过锁定快照校验并批准（操作者：%s）。", p.ID, p.ApprovedBy)})
+		emit(StreamEvent{Type: "text", Text: fmt.Sprintf("计划 %s 已通过锁定快照校验并批准（操作者：%s），正在启动执行器。", p.ID, p.ApprovedBy)})
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}

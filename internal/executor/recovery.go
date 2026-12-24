@@ -44,21 +44,54 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) ([]string, error) {
 			_ = tx.Rollback()
 			return nil, err
 		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM project_locks WHERE plan_id = ?`, id,
+		); err != nil {
+			_ = tx.Rollback()
+			return nil, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
 
-		e.events.Publish(Event{
-			Type:    "plan_halted",
-			PlanID:  id,
-			Phase:   "process_restarted",
-			Status:  string(plan.StatusHalted),
-			Message: "协调端进程重启，计划已置为 halted，请人工排查或重新出计划",
-		})
-		if e.hooks.OnHalted != nil {
-			if p, err := e.plans.Get(ctx, id); err == nil {
+		// 重启恢复后执行只读探测并落库，确保现场状态可见
+		if p, getErr := e.plans.Get(ctx, id); getErr == nil {
+			if e.prober != nil && e.inv != nil {
+				cells := e.inv.CellsForProject(p.Project)
+				if len(cells) > 0 {
+					reps := e.prober.ProbeCells(ctx, cells)
+					if e.obs != nil {
+						_ = e.obs.Upsert(ctx, reps)
+					}
+					e.events.Publish(Event{
+						Type:    "recovery_probed",
+						PlanID:  id,
+						Project: p.Project,
+						Phase:   "process_restarted",
+						Status:  string(plan.StatusHalted),
+						Message: "重启恢复已完成只读探测",
+					})
+				}
+			}
+			e.events.Publish(Event{
+				Type:    "plan_halted",
+				PlanID:  id,
+				Project: p.Project,
+				Phase:   "process_restarted",
+				Status:  string(plan.StatusHalted),
+				Message: "协调端进程重启，计划已置为 halted，请人工排查或重新出计划",
+			})
+			if e.hooks.OnHalted != nil {
 				e.hooks.OnHalted(ctx, p, "process_restarted", "协调端进程重启，未自动续跑")
 			}
+		} else {
+			e.events.Publish(Event{
+				Type:    "plan_halted",
+				PlanID:  id,
+				Phase:   "process_restarted",
+				Status:  string(plan.StatusHalted),
+				Message: "协调端进程重启，计划已置为 halted，请人工排查或重新出计划",
+			})
 		}
 	}
 	return ids, nil

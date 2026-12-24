@@ -16,8 +16,14 @@ var ErrAmbiguousPendingPlan = errors.New("multiple pending plans exist; please s
 // ActionToolset 提供受鉴权保护的计划写操作工具。
 // 所有方法均只从 context.Context 校验 auth.Principal，严禁接收口令或自由填写的 hash 参数。
 type ActionToolset struct {
-	plans *plan.Store
-	know  *knowledge.Store
+	plans         *plan.Store
+	know          *knowledge.Store
+	isProjectBusy func(ctx context.Context, project string) (bool, error)
+}
+
+// SetProjectBusyChecker 注入项目互斥检查函数，避免项目正忙时批准后留下无人执行的 approved 计划。
+func (a *ActionToolset) SetProjectBusyChecker(fn func(ctx context.Context, project string) (bool, error)) {
+	a.isProjectBusy = fn
 }
 
 // NewActionToolset 创建受鉴权动作工具集。
@@ -75,6 +81,15 @@ func (a *ActionToolset) ApprovePlan(ctx context.Context, planID string) (*plan.P
 	p, err := a.plans.Get(ctx, targetID)
 	if err != nil {
 		return nil, err
+	}
+	if a.isProjectBusy != nil {
+		busy, err := a.isProjectBusy(ctx, p.Project)
+		if err != nil {
+			return nil, err
+		}
+		if busy {
+			return nil, fmt.Errorf("project %s is busy: another plan is currently running", p.Project)
+		}
 	}
 	// 使用锁定快照中的 Hash，绝不接受模型传入的 hash。
 	if err := a.plans.ApprovePlan(ctx, p.ID, p.Hash); err != nil {

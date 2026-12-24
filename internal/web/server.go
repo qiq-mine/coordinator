@@ -341,6 +341,17 @@ func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 		return
 	}
+	existing, err := s.plans.Get(r.Context(), id)
+	if err != nil {
+		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.exec != nil {
+		if busy, err := s.exec.IsProjectBusy(r.Context(), existing.Project); err == nil && busy {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "项目正忙，已有计划正在执行，请等待当前执行完成"})
+			return
+		}
+	}
 	if err := s.plans.ApprovePlan(r.Context(), id, body.Hash); err != nil {
 		status := http.StatusConflict
 		if strings.Contains(err.Error(), "not found") {

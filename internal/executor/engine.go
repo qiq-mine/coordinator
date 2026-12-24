@@ -170,6 +170,43 @@ func (e *Engine) ActiveProjects() map[string]bool {
 	return out
 }
 
+// IsProjectBusy 检查项目是否正被执行器占用（同时检查本进程内存与数据库 project_locks 表）。
+func (e *Engine) IsProjectBusy(ctx context.Context, project string) (bool, error) {
+	e.mu.Lock()
+	if e.activeProjects[project] {
+		e.mu.Unlock()
+		return true, nil
+	}
+	e.mu.Unlock()
+
+	var count int
+	err := e.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM project_locks WHERE project = ?`, project).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func (e *Engine) acquireProjectLockDB(ctx context.Context, project, planID string) bool {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := e.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		project, planID, now,
+	)
+	if err != nil {
+		return false
+	}
+	n, err := res.RowsAffected()
+	return err == nil && n == 1
+}
+
+func (e *Engine) releaseProjectLockDB(project, planID string) {
+	_, _ = e.db.ExecContext(context.Background(),
+		`DELETE FROM project_locks WHERE project = ? AND plan_id = ?`,
+		project, planID,
+	)
+}
+
 func (e *Engine) acquireProject(project string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -226,6 +263,10 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
 	}
+	if !e.acquireProjectLockDB(parentCtx, p.Project, p.ID) {
+		e.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
+	}
 	execCtx, execCancel := context.WithCancel(parentCtx)
 	e.activeProjects[p.Project] = true
 	e.runningCancels[p.ID] = execCancel
@@ -234,6 +275,7 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 
 	defer func() {
 		execCancel()
+		e.releaseProjectLockDB(p.Project, p.ID)
 		e.mu.Lock()
 		delete(e.runningCancels, p.ID)
 		delete(e.activeProjects, p.Project)

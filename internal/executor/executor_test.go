@@ -579,3 +579,67 @@ func TestEngine_ShutdownHaltsRunningPlanAndRejectsNew(t *testing.T) {
 		t.Fatalf("expected ErrShuttingDown, got %v", err)
 	}
 }
+
+func TestEngine_DBProjectLockAcrossInstancesAndRecoveryProbe(t *testing.T) {
+	eng, ps, invMgr, cp := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	// 模拟另一个进程/实例已通过数据库持有 portal 的锁
+	if !eng.acquireProjectLockDB(context.Background(), "portal", "plan-other-instance") {
+		t.Fatal("failed to seed project lock")
+	}
+
+	eng2 := NewEngine(eng.db, ps, invMgr, cp, eng.prober, eng.obs, PassThroughVerifier{}, redact.NewScrubber(), NewEventBus(), Config{
+		StepDefaultTimeout:   2 * time.Second,
+		MinWatchdogThreshold: 1 * time.Second,
+		RollbackTimeout:      2 * time.Second,
+	})
+
+	busy, err := eng2.IsProjectBusy(context.Background(), "portal")
+	if err != nil || !busy {
+		t.Fatalf("expected eng2 to see portal as busy via DB lock, got busy=%v err=%v", busy, err)
+	}
+
+	p := makeApprovedPlan(t, ps, "plan-busy-db", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+		}}},
+	}, nil)
+
+	if err := eng2.Execute(context.Background(), p.ID); !errors.Is(err, ErrProjectBusy) {
+		t.Fatalf("expected ErrProjectBusy from DB lock, got %v", err)
+	}
+
+	// 将 plan-busy-db 置为 running 并模拟其持有锁，然后执行重启恢复
+	eng.releaseProjectLockDB("portal", "plan-other-instance")
+	eng.acquireProjectLockDB(context.Background(), "portal", p.ID)
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+
+	var diagCalled bool
+	eng2.SetHooks(Hooks{
+		OnHalted: func(_ context.Context, _ *plan.Plan, phase, _ string) {
+			if phase == "process_restarted" {
+				diagCalled = true
+			}
+		},
+	})
+	if _, err := eng2.RecoverOnStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !diagCalled {
+		t.Fatal("expected OnHalted (diagnosis hook) to be called on recovery")
+	}
+	busy, err = eng2.IsProjectBusy(context.Background(), "portal")
+	if err != nil || busy {
+		t.Fatalf("expected stale DB lock cleared after recovery, got busy=%v err=%v", busy, err)
+	}
+}

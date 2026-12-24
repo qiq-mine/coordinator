@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/qiq-mine/coordinator/internal/agents"
+	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/redact"
@@ -161,6 +163,68 @@ func TestApproveAndChatSSE_DeterministicCard(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approve = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func newDummyExecutor(db *sql.DB, ps *plan.Store) *executor.Engine {
+	return executor.NewEngine(db, ps, nil, nil, nil, nil, nil, redact.NewScrubber(), executor.NewEventBus(), executor.Config{})
+}
+
+func TestApprovePlan_RejectsWhenProjectBusy(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "busy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	// Seed project_locks row to simulate running execution
+	if _, err := db.ExecContext(context.Background(),
+		`INSERT INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		"portal", "plan-running", time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	ps := plan.NewStore(db)
+	p := &plan.Plan{
+		ID:      "plan-waiting",
+		Title:   "发布 portal",
+		Project: "portal",
+		Ref:     "v1.2.4",
+		Version: "v1.2.4",
+		Impact:  plan.Impact{EstimatedDuration: time.Minute},
+	}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wire executor backed by the same DB
+	execEng := newDummyExecutor(db, ps)
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Plans:         ps,
+		Executor:      execEng,
+	})
+
+	approveBody, _ := json.Marshal(map[string]string{"hash": p.Hash})
+	req := httptest.NewRequest(http.MethodPost, "/api/plans/plan-waiting/approve", bytes.NewReader(approveBody))
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when project busy, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusPendingApproval {
+		t.Fatalf("plan must remain pending_approval when rejected due to busy, got %s", got.Status)
 	}
 }
 

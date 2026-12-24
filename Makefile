@@ -1,9 +1,12 @@
-.PHONY: test vet web-test web-build build clean
+.PHONY: test vet web-test web-build check-dist build clean
 
-test:
+check-dist:
+	@test -f web/dist/index.html || (echo "error: web/dist/index.html not found; run 'make web-build' (or 'pnpm --dir web build') first" >&2; exit 1)
+
+test: check-dist
 	go test -race ./...
 
-vet:
+vet: check-dist
 	go vet ./...
 
 web-test:

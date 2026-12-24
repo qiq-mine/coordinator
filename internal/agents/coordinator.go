@@ -1,0 +1,257 @@
+package agents
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/qiq-mine/coordinator/internal/artifact"
+	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/plan"
+	"github.com/qiq-mine/coordinator/internal/redact"
+	"github.com/qiq-mine/coordinator/internal/runbook"
+	"github.com/qiq-mine/coordinator/internal/tools"
+)
+
+// ToolTraceEvent 描述对话流中展示的单条只读工具调用轨迹（对应 Claude Code 风格可折叠终端块）。
+type ToolTraceEvent struct {
+	ToolName   string `json:"toolName"`
+	Summary    string `json:"summary"`
+	Output     string `json:"output"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+// StreamEvent 描述对话 SSE 流上的事件。
+type StreamEvent struct {
+	Type     string          `json:"type"` // tool_trace | text | plan_card | error | done
+	Text     string          `json:"text,omitempty"`
+	Trace    *ToolTraceEvent `json:"trace,omitempty"`
+	PlanCard any             `json:"planCard,omitempty"`
+	Error    string          `json:"error,omitempty"`
+}
+
+// DiagnosisReport 描述执行停下后的诊断结论。
+type DiagnosisReport struct {
+	PlanID   string   `json:"planId"`
+	Summary  string   `json:"summary"`
+	Evidence []string `json:"evidence"`
+	Options  []string `json:"options"`
+}
+
+// Runtime 汇总总管、规划、验证判定与诊断智能体运行时。
+type Runtime struct {
+	model    ChatModel
+	readOnly *tools.ReadOnlyToolset
+	actions  *tools.ActionToolset
+	inv      *inventory.Manager
+	rb       *runbook.Store
+	plans    *plan.Store
+	scrubber *redact.Scrubber
+}
+
+// NewRuntime 创建智能体运行时。
+func NewRuntime(
+	model ChatModel,
+	readOnly *tools.ReadOnlyToolset,
+	actions *tools.ActionToolset,
+	inv *inventory.Manager,
+	rb *runbook.Store,
+	plans *plan.Store,
+	scrubber *redact.Scrubber,
+) *Runtime {
+	if scrubber == nil {
+		scrubber = redact.NewScrubber()
+	}
+	return &Runtime{
+		model:    model,
+		readOnly: readOnly,
+		actions:  actions,
+		inv:      inv,
+		rb:       rb,
+		plans:    plans,
+		scrubber: scrubber,
+	}
+}
+
+// Verifier 返回接入了防注入围栏与兜底逻辑的判定智能体。
+func (r *Runtime) Verifier() *ModelVerifier {
+	return NewModelVerifier(r.model, r.scrubber)
+}
+
+// PlanWithRetry 根据规划意图构建并校验计划；若校验失败，携带错误信息最多重试 2 次，仍不通过则置为 blocked。
+func (r *Runtime) PlanWithRetry(
+	ctx context.Context,
+	project string,
+	version string,
+	parentID string,
+	artifactMeta *artifact.Meta,
+	intentFn func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error),
+) (*plan.Plan, []plan.ValidationError, error) {
+	if r.inv == nil || r.inv.Current() == nil {
+		return nil, nil, fmt.Errorf("inventory not loaded")
+	}
+	inv := r.inv.Current()
+
+	// 先做一次真实只读探测并写入本会话 ProbeCache
+	cache := tools.NewProbeCache()
+	if r.readOnly != nil {
+		_, _ = r.readOnly.ProbeCells(ctx, project, cache)
+	}
+	probes := cache.Snapshot()
+
+	rev := 1
+	if parentID != "" && r.plans != nil {
+		if prev, err := r.plans.Get(ctx, parentID); err == nil {
+			rev = prev.Revision + 1
+		}
+	}
+
+	var lastErrs []plan.ValidationError
+	for attempt := 0; attempt < 3; attempt++ {
+		intent, err := intentFn(ctx, attempt, lastErrs)
+		if err != nil {
+			return nil, lastErrs, err
+		}
+		intent.Project = project
+		if version != "" {
+			intent.Version = version
+			if intent.Ref == "" {
+				intent.Ref = version
+			}
+		}
+
+		p, err := plan.BuildFromIntent(intent, inv, probes, r.rb, artifactMeta, parentID, rev)
+		if err != nil {
+			lastErrs = []plan.ValidationError{{Field: "build", Message: err.Error()}}
+			continue
+		}
+
+		// TODO: 如需探测 dependsOn 项目，在此扩展
+		errs := plan.Validate(p, inv, nil, time.Now().UTC())
+		if len(errs) == 0 {
+			if r.plans != nil {
+				if err := r.plans.CreateDraft(ctx, p); err != nil {
+					return nil, nil, err
+				}
+				if err := r.plans.MarkPendingApproval(ctx, p.ID); err != nil {
+					return nil, nil, err
+				}
+				p.Status = plan.StatusPendingApproval
+			}
+			return p, nil, nil
+		}
+		lastErrs = errs
+
+		// 最后一次仍失败则落库 blocked
+		if attempt == 2 && r.plans != nil {
+			_ = r.plans.CreateDraft(ctx, p)
+			_ = r.plans.MarkBlocked(ctx, p.ID)
+			p.Status = plan.StatusBlocked
+			return p, lastErrs, nil
+		}
+	}
+
+	return nil, lastErrs, fmt.Errorf("plan validation failed after retries")
+}
+
+// Diagnose 收集停下计划的现场只读证据并生成诊断报告。
+func (r *Runtime) Diagnose(ctx context.Context, planID string) (DiagnosisReport, error) {
+	p, err := r.plans.Get(ctx, planID)
+	if err != nil {
+		return DiagnosisReport{}, err
+	}
+	rep := DiagnosisReport{
+		PlanID:  planID,
+		Summary: fmt.Sprintf("计划 %s (%s) 已停下，当前状态：%s", p.ID, p.Project, p.Status),
+		Options: []string{
+			"检查目标机日志与健康端点后重新出计划",
+			"若为首次部署无上一版，人工确认目录状态后关闭",
+		},
+	}
+	if r.readOnly != nil {
+		if obs, err := r.readOnly.ProbeCells(ctx, p.Project, nil); err == nil {
+			for _, o := range obs {
+				rep.Evidence = append(rep.Evidence, fmt.Sprintf("%s: version=%s status=%s disk=%d%% %s",
+					o.Cell, o.Version, o.Status, o.DiskUsedPct, r.scrubber.Scrub(o.Error)))
+			}
+		}
+	}
+	return rep, nil
+}
+
+// ChatStream 处理总管对话请求，流式输出只读工具调用轨迹、文字回复与确定性计划卡片。
+func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(StreamEvent)) error {
+	emit := func(ev StreamEvent) {
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	}
+
+	// 1. 输出只读清单查询轨迹
+	t0 := time.Now()
+	invSummary := "{}"
+	if r.readOnly != nil {
+		invSummary = r.readOnly.ReadInventory()
+	}
+	emit(StreamEvent{
+		Type: "tool_trace",
+		Trace: &ToolTraceEvent{
+			ToolName:   "read_inventory",
+			Summary:    "读取当前部署清单快照（只读）",
+			Output:     redact.TailLines(invSummary, 25, 1024),
+			DurationMs: time.Since(t0).Milliseconds(),
+		},
+	})
+
+	// 2. 若指令意图是「批准」，走受鉴权 ActionToolset（从 ctx 校验 Principal）
+	trimmed := strings.TrimSpace(message)
+	if trimmed == "批准" || strings.HasPrefix(trimmed, "批准 ") {
+		planID := strings.TrimSpace(strings.TrimPrefix(trimmed, "批准"))
+		p, err := r.actions.ApprovePlan(ctx, planID)
+		if err != nil {
+			emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(err.Error())})
+			return err
+		}
+		emit(StreamEvent{Type: "plan_card", PlanCard: p})
+		emit(StreamEvent{Type: "text", Text: fmt.Sprintf("计划 %s 已通过锁定快照校验并批准（操作者：%s）。", p.ID, p.ApprovedBy)})
+		emit(StreamEvent{Type: "done"})
+		return nil
+	}
+
+	// 3. 若配置了真实模型，调用模型生成回复；否则输出清晰的离线降级说明
+	if r.model != nil {
+		sysPrompt := "你是 coordinator 总管智能体。你只能调用只读工具查看清单、探测、日志；改动机器只能由人批准锁定计划后由纯 Go 执行器完成。"
+		reply, err := r.model.Complete(ctx, sysPrompt, r.scrubber.Scrub(message))
+		if err == nil {
+			emit(StreamEvent{Type: "text", Text: r.scrubber.Scrub(reply)})
+			emit(StreamEvent{Type: "done"})
+			return nil
+		}
+		emit(StreamEvent{Type: "text", Text: "模型调用不可用，已切换为只读降级模式：" + r.scrubber.Scrub(err.Error())})
+		emit(StreamEvent{Type: "done"})
+		return nil
+	}
+
+	// 尝试回显最近一份待批计划卡片
+	if r.plans != nil {
+		if list, err := r.plans.List(ctx, 10); err == nil {
+			for _, p := range list {
+				if p.Status == plan.StatusPendingApproval {
+					raw, _ := json.Marshal(p)
+					_ = raw
+					emit(StreamEvent{Type: "plan_card", PlanCard: p})
+					break
+				}
+			}
+		}
+	}
+
+	emit(StreamEvent{
+		Type: "text",
+		Text: "当前处于离线开发模式（未配置 COORDINATOR_MODEL_BASE_URL / COORDINATOR_MODEL_NAME）。看板只读探测、手动计划批准、确定性执行与自动回滚均正常工作；配置模型后即可启用对话规划与验证判定。",
+	})
+	emit(StreamEvent{Type: "done"})
+	return nil
+}

@@ -1,0 +1,426 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/qiq-mine/coordinator/internal/agents"
+	"github.com/qiq-mine/coordinator/internal/channel"
+	"github.com/qiq-mine/coordinator/internal/executor"
+	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/observe"
+	"github.com/qiq-mine/coordinator/internal/plan"
+	"github.com/qiq-mine/coordinator/internal/probe"
+	"github.com/qiq-mine/coordinator/internal/redact"
+)
+
+// Server 提供 coordinator HTTP API、SSE 与静态前端托管。
+type Server struct {
+	guard    *TokenGuard
+	scrubber *redact.Scrubber
+	inv      *inventory.Manager
+	obs      *observe.Store
+	kh       *channel.KnownHostsStore
+	plans    *plan.Store
+	exec     *executor.Engine
+	agents   *agents.Runtime
+	staticFS fs.FS
+	mux      *http.ServeMux
+}
+
+// Config 汇总 Web Server 依赖。
+type Config struct {
+	OperatorToken string
+	Scrubber      *redact.Scrubber
+	Inventory     *inventory.Manager
+	Observe       *observe.Store
+	KnownHosts    *channel.KnownHostsStore
+	Plans         *plan.Store
+	Executor      *executor.Engine
+	Agents        *agents.Runtime
+	StaticFS      fs.FS
+}
+
+// NewServer 创建 HTTP 服务并注册全部路由。
+func NewServer(cfg Config) *Server {
+	scrubber := cfg.Scrubber
+	if scrubber == nil {
+		scrubber = redact.NewScrubber()
+	}
+	s := &Server{
+		guard:    NewTokenGuard(cfg.OperatorToken),
+		scrubber: scrubber,
+		inv:      cfg.Inventory,
+		obs:      cfg.Observe,
+		kh:       cfg.KnownHosts,
+		plans:    cfg.Plans,
+		exec:     cfg.Executor,
+		agents:   cfg.Agents,
+		staticFS: cfg.StaticFS,
+		mux:      http.NewServeMux(),
+	}
+	s.routes()
+	return s
+}
+
+// Handler 返回实现 http.Handler 的路由入口。
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
+func (s *Server) routes() {
+	// 只读接口（免口令，输出脱敏）
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /api/matrix", s.handleMatrix)
+	s.mux.HandleFunc("GET /api/plans", s.handleListPlans)
+	s.mux.HandleFunc("GET /api/plans/{id}", s.handleGetPlan)
+	s.mux.HandleFunc("GET /api/plans/{id}/runs", s.handlePlanRuns)
+	s.mux.HandleFunc("GET /api/runs/{runID}/steps", s.handleRunSteps)
+	s.mux.HandleFunc("GET /api/known-hosts", s.handleListKnownHosts)
+	s.mux.HandleFunc("GET /api/events", s.handleEventsSSE)
+
+	// 写接口（统一 RequireToken 中间件）
+	s.mux.HandleFunc("POST /api/chat", s.guard.RequireToken(s.handleChatSSE))
+	s.mux.HandleFunc("POST /api/plans/{id}/approve", s.guard.RequireToken(s.handleApprovePlan))
+	s.mux.HandleFunc("POST /api/plans/{id}/reject", s.guard.RequireToken(s.handleRejectPlan))
+	s.mux.HandleFunc("POST /api/plans/{id}/cancel", s.guard.RequireToken(s.handleCancelPlan))
+	s.mux.HandleFunc("POST /api/plans/{id}/resolve", s.guard.RequireToken(s.handleResolvePlan))
+	s.mux.HandleFunc("DELETE /api/known-hosts/{host}", s.guard.RequireToken(s.handleResetKnownHost))
+
+	// 静态前端托管（SPA 回退到 index.html）
+	if s.staticFS != nil {
+		fileServer := http.FileServer(http.FS(s.staticFS))
+		s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				http.NotFound(w, r)
+				return
+			}
+			cleanPath := strings.TrimPrefix(r.URL.Path, "/")
+			if cleanPath != "" {
+				if f, err := s.staticFS.Open(cleanPath); err == nil {
+					_ = f.Close()
+					fileServer.ServeHTTP(w, r)
+					return
+				}
+			}
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/"
+			fileServer.ServeHTTP(w, r2)
+		})
+	}
+}
+
+func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	raw, _ := json.Marshal(v)
+	_, _ = w.Write([]byte(s.scrubber.Scrub(string(raw))))
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	invLoaded := s.inv != nil && s.inv.Current() != nil
+	active := map[string]bool{}
+	if s.exec != nil {
+		active = s.exec.ActiveProjects()
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"status":          "ok",
+		"inventoryLoaded": invLoaded,
+		"activeProjects":  active,
+		"timestamp":       time.Now().UTC(),
+	})
+}
+
+type matrixCellDTO struct {
+	Project       string   `json:"project"`
+	Server        string   `json:"server"`
+	OS            string   `json:"os"`
+	AccessType    string   `json:"accessType"`
+	Dir           string   `json:"dir"`
+	Port          int      `json:"port,omitempty"`
+	Service       string   `json:"service,omitempty"`
+	Tags          []string `json:"tags"`
+	KeepReleases  int      `json:"keepReleases"`
+	Version       string   `json:"version"`
+	Status        string   `json:"status"`
+	WeakVerify    bool     `json:"weakVerify"`
+	DiskUsedPct   int      `json:"diskUsedPct"`
+	ServiceStatus string   `json:"serviceStatus"`
+	CheckedAt     string   `json:"checkedAt,omitempty"`
+	Error         string   `json:"error,omitempty"`
+}
+
+func (s *Server) handleMatrix(w http.ResponseWriter, r *http.Request) {
+	var inv *inventory.Inventory
+	if s.inv != nil {
+		inv = s.inv.Current()
+	}
+	latest := map[inventory.CellKey]probe.CellReport{}
+	if s.obs != nil {
+		if m, err := s.obs.Latest(r.Context()); err == nil {
+			latest = m
+		}
+	}
+	cells := make([]matrixCellDTO, 0)
+	if inv != nil {
+		for _, d := range inv.Deployments {
+			key := inventory.CellKey{Project: d.Project, Server: d.Server}
+			cv, ok := s.inv.CellByKey(key)
+			if !ok {
+				continue
+			}
+			item := matrixCellDTO{
+				Project:      d.Project,
+				Server:       d.Server,
+				OS:           cv.Server.OS,
+				AccessType:   cv.Server.Access.Type,
+				Dir:          d.Dir,
+				Port:         d.Port,
+				Service:      d.Service,
+				Tags:         cv.EffectiveTags,
+				KeepReleases: d.KeepReleases,
+				Version:      probe.StatusUnknown,
+				Status:       probe.StatusUnknown,
+			}
+			if obs, has := latest[key]; has {
+				item.Version = obs.Version
+				item.Status = obs.Status
+				item.WeakVerify = obs.WeakVerify
+				item.DiskUsedPct = obs.DiskUsedPct
+				item.ServiceStatus = obs.ServiceStatus
+				item.Error = s.scrubber.Scrub(obs.Error)
+				if !obs.CheckedAt.IsZero() {
+					item.CheckedAt = obs.CheckedAt.Format(time.RFC3339)
+				}
+			}
+			cells = append(cells, item)
+		}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"cells": cells})
+}
+
+func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
+	if s.plans == nil {
+		s.writeJSON(w, http.StatusOK, map[string]any{"plans": []PlanCardView{}})
+		return
+	}
+	list, err := s.plans.List(r.Context(), 50)
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	byID := make(map[string]*plan.Plan, len(list))
+	for _, p := range list {
+		byID[p.ID] = p
+	}
+	views := make([]PlanCardView, 0, len(list))
+	for _, p := range list {
+		views = append(views, BuildPlanCardView(p, byID[p.ParentID], s.scrubber))
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"plans": views})
+}
+
+func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	p, err := s.plans.Get(r.Context(), id)
+	if err != nil {
+		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	var prev *plan.Plan
+	if p.ParentID != "" {
+		prev, _ = s.plans.Get(r.Context(), p.ParentID)
+	}
+	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, prev, s.scrubber))
+}
+
+func (s *Server) handlePlanRuns(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.exec == nil {
+		s.writeJSON(w, http.StatusOK, map[string]any{"runs": []executor.RunRecord{}})
+		return
+	}
+	runs, err := s.exec.ListRuns(r.Context(), id)
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if runs == nil {
+		runs = []executor.RunRecord{}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+func (s *Server) handleRunSteps(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("runID")
+	if s.exec == nil {
+		s.writeJSON(w, http.StatusOK, map[string]any{"steps": []executor.StepRecord{}})
+		return
+	}
+	steps, err := s.exec.ListSteps(r.Context(), runID)
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if steps == nil {
+		steps = []executor.StepRecord{}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"steps": steps})
+}
+
+func (s *Server) handleListKnownHosts(w http.ResponseWriter, r *http.Request) {
+	if s.kh == nil {
+		s.writeJSON(w, http.StatusOK, map[string]any{"hosts": []channel.KnownHostRecord{}})
+		return
+	}
+	list, err := s.kh.List(r.Context())
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"hosts": list})
+}
+
+func (s *Server) handleResetKnownHost(w http.ResponseWriter, r *http.Request) {
+	host := r.PathValue("host")
+	if s.kh == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "known_hosts store not configured"})
+		return
+	}
+	if err := s.kh.Reset(r.Context(), host); err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]string{"status": "reset", "host": host})
+}
+
+func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Hash string `json:"hash"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	if err := s.plans.ApprovePlan(r.Context(), id, body.Hash); err != nil {
+		status := http.StatusConflict
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		s.writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	p, err := s.plans.Get(r.Context(), id)
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	// 异步触发纯 Go 执行器（使用独立后台 context，不随 HTTP 请求结束而取消）
+	if s.exec != nil {
+		go func(planID string) {
+			_ = s.exec.Execute(context.Background(), planID)
+		}(id)
+	}
+	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
+}
+
+func (s *Server) handleRejectPlan(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := s.plans.RejectPlan(r.Context(), id, body.Reason); err != nil {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	p, _ := s.plans.Get(r.Context(), id)
+	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
+}
+
+func (s *Server) handleCancelPlan(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.plans.CancelApproved(r.Context(), id); err != nil {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	p, _ := s.plans.Get(r.Context(), id)
+	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
+}
+
+func (s *Server) handleResolvePlan(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Note string `json:"note"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := s.plans.ResolveFailed(r.Context(), id, body.Note); err != nil {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	p, _ := s.plans.Get(r.Context(), id)
+	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
+}
+
+func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := prepareSSE(w)
+	if !ok {
+		return
+	}
+	if s.exec == nil {
+		writeSSE(w, flusher, "ping", map[string]string{"status": "ok"})
+		<-r.Context().Done()
+		return
+	}
+	ch, cancel := s.exec.Events().Subscribe()
+	defer cancel()
+
+	writeSSE(w, flusher, "connected", map[string]string{"status": "ok"})
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
+			writeSSE(w, flusher, ev.Type, ev)
+		}
+	}
+}
+
+func (s *Server) handleChatSSE(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	flusher, ok := prepareSSE(w)
+	if !ok {
+		return
+	}
+	if s.agents == nil {
+		writeSSE(w, flusher, "text", map[string]string{"text": "智能体运行时未配置"})
+		writeSSE(w, flusher, "done", map[string]string{})
+		return
+	}
+	_ = s.agents.ChatStream(r.Context(), body.Message, func(ev agents.StreamEvent) {
+		switch ev.Type {
+		case "plan_card":
+			if p, ok := ev.PlanCard.(*plan.Plan); ok {
+				writeSSE(w, flusher, "plan_card", BuildPlanCardView(p, nil, s.scrubber))
+				return
+			}
+			writeSSE(w, flusher, "plan_card", ev.PlanCard)
+		default:
+			writeSSE(w, flusher, ev.Type, ev)
+		}
+	})
+}

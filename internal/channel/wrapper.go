@@ -1,0 +1,93 @@
+package channel
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+)
+
+const MaxCapturedBytes = 256 * 1024 // 256KB 流式尾部截断上限，防止 OOM
+
+// NewNonce 生成一次命令执行专用的随机 nonce，用于防 stdout 伪造退出码。
+func NewNonce() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate nonce: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// ExitMarker 返回该 nonce 对应的退出码标记前缀。
+func ExitMarker(nonce string) string {
+	return "__COORDINATOR_RC_" + nonce + "__="
+}
+
+// WrapLinux 用 subshell + 随机 nonce 标记包装 Linux shell 命令。
+func WrapLinux(cmd, nonce string) string {
+	marker := ExitMarker(nonce)
+	return fmt.Sprintf("( %s ) 2>&1; echo \"%s$?\"", cmd, marker)
+}
+
+// WrapWindows 生成经 UTF-16LE Base64 编码的 PowerShell -EncodedCommand 调用。
+func WrapWindows(script, nonce string) string {
+	marker := ExitMarker(nonce)
+	ps := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$__rc = 0
+try {
+  $global:LASTEXITCODE = 0
+%s
+  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__rc = [int]$LASTEXITCODE }
+} catch {
+  [Console]::Error.WriteLine($_.ToString())
+  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__rc = [int]$LASTEXITCODE } else { $__rc = 1 }
+} finally {
+  Write-Output "%s$__rc"
+}
+`, script, marker)
+	encoded := encodeUTF16LEBase64(ps)
+	return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded
+}
+
+// encodeUTF16LEBase64 将字符串按 UTF-16LE 编码后做标准 Base64。
+func encodeUTF16LEBase64(s string) string {
+	u := utf16.Encode([]rune(s))
+	b := make([]byte, len(u)*2)
+	for i, v := range u {
+		b[i*2] = byte(v)
+		b[i*2+1] = byte(v >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// ParseExitCode 从原始输出末尾查找随机 nonce 退出码标记，并返回剥离标记后的输出与退出码。
+func ParseExitCode(raw, nonce string) (output string, exitCode int, found bool) {
+	marker := ExitMarker(nonce)
+	lines := strings.Split(raw, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimRight(lines[i], "\r")
+		if strings.HasPrefix(line, marker) {
+			codeStr := strings.TrimSpace(strings.TrimPrefix(line, marker))
+			code, err := strconv.Atoi(codeStr)
+			if err != nil {
+				continue
+			}
+			// 剥离这一行标记
+			cleaned := append(lines[:i], lines[i+1:]...)
+			out := strings.TrimRight(strings.Join(cleaned, "\n"), "\r\n")
+			return truncateOutput(out, MaxCapturedBytes), code, true
+		}
+	}
+	return truncateOutput(raw, MaxCapturedBytes), -1, false
+}
+
+func truncateOutput(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return s[len(s)-maxBytes:]
+}

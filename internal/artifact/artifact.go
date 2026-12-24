@@ -1,0 +1,121 @@
+package artifact
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/qiq-mine/coordinator/internal/inventory"
+)
+
+var reSHA256 = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// Meta 记录锁定的产物元数据；协调端只保存元数据，不下载产物本体。
+type Meta struct {
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+	Source string `json:"source"`
+}
+
+// ValidateMeta 校验产物元数据合法性：URL 限 http/https、sha256 为 64 位十六进制、大小 > 0。
+func ValidateMeta(m Meta) error {
+	if strings.ContainsAny(m.URL, "\r\n\t ") {
+		return fmt.Errorf("artifact url contains invalid whitespace")
+	}
+	u, err := url.Parse(m.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("artifact url must be valid http/https URL, got %q", m.URL)
+	}
+	if !reSHA256.MatchString(m.SHA256) {
+		return fmt.Errorf("artifact sha256 must be 64 hex chars, got %q", m.SHA256)
+	}
+	if m.Size <= 0 {
+		return fmt.Errorf("artifact size must be > 0, got %d", m.Size)
+	}
+	return nil
+}
+
+// Resolve 仅通过 HEAD 请求和旁路 .sha256 文件读取产物元数据，绝不向产物本体发 GET。
+func Resolve(ctx context.Context, project inventory.Project, version string, client *http.Client) (Meta, error) {
+	if project.Build.Where == "target" {
+		return Meta{}, fmt.Errorf("project %q builds on target; no remote artifact to resolve", project.Name)
+	}
+	tmpl := strings.TrimSpace(project.Build.Artifact)
+	if tmpl == "" {
+		return Meta{}, fmt.Errorf("project %q missing build.artifact template", project.Name)
+	}
+	if strings.TrimSpace(version) == "" {
+		return Meta{}, fmt.Errorf("version is required to resolve artifact")
+	}
+	artifactURL := strings.ReplaceAll(tmpl, "{{version}}", version)
+	if strings.Contains(artifactURL, "{{") {
+		return Meta{}, fmt.Errorf("unresolved template placeholder in artifact url %q", artifactURL)
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, artifactURL, nil)
+	if err != nil {
+		return Meta{}, fmt.Errorf("build HEAD request: %w", err)
+	}
+	headResp, err := client.Do(headReq)
+	if err != nil {
+		return Meta{}, fmt.Errorf("HEAD artifact: %w", err)
+	}
+	_ = headResp.Body.Close()
+	if headResp.StatusCode < 200 || headResp.StatusCode >= 300 {
+		return Meta{}, fmt.Errorf("HEAD artifact returned HTTP %d", headResp.StatusCode)
+	}
+
+	size := headResp.ContentLength
+	sha := strings.TrimSpace(headResp.Header.Get("X-Checksum-Sha256"))
+	if sha == "" {
+		sha, err = fetchSidecarSHA256(ctx, client, artifactURL+".sha256")
+		if err != nil {
+			return Meta{}, err
+		}
+	}
+
+	meta := Meta{
+		URL:    artifactURL,
+		SHA256: strings.ToLower(sha),
+		Size:   size,
+		Source: project.Build.Where,
+	}
+	if err := ValidateMeta(meta); err != nil {
+		return Meta{}, err
+	}
+	return meta, nil
+}
+
+func fetchSidecarSHA256(ctx context.Context, client *http.Client, shaURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, shaURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("build sidecar request: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("GET sidecar sha256: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("GET sidecar sha256 returned HTTP %d", resp.StatusCode)
+	}
+	// 限制读取 1KB，防止意外读到大文件
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if err != nil {
+		return "", fmt.Errorf("read sidecar sha256: %w", err)
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return "", fmt.Errorf("empty sidecar sha256 response")
+	}
+	return fields[0], nil
+}

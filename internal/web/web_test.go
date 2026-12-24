@@ -1,0 +1,162 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/qiq-mine/coordinator/internal/agents"
+	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/plan"
+	"github.com/qiq-mine/coordinator/internal/redact"
+	"github.com/qiq-mine/coordinator/internal/store"
+	"github.com/qiq-mine/coordinator/internal/tools"
+)
+
+func setupTestServer(t *testing.T) (*Server, *plan.Store) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "web.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := "servers: []\nprojects: []\ndeployments: []\n"
+	_ = os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644)
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	_, _ = invMgr.Load(context.Background())
+
+	ps := plan.NewStore(db)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
+	ac := tools.NewActionToolset(ps)
+	rt := agents.NewRuntime(nil, ro, ac, invMgr, nil, ps, redact.NewScrubber())
+
+	static := fstest.MapFS{
+		"index.html": {Data: []byte("<html><body>coordinator-spa</body></html>")},
+	}
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Inventory:     invMgr,
+		Plans:         ps,
+		Agents:        rt,
+		StaticFS:      static,
+	})
+	return srv, ps
+}
+
+func TestTokenGuard_RejectsQueryAndRateLimits(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	h := srv.Handler()
+
+	// 只读接口免口令
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz = %d, want 200", rec.Code)
+	}
+
+	// SPA fallback
+	req = httptest.NewRequest(http.MethodGet, "/plans/plan-1", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "coordinator-spa") {
+		t.Fatalf("SPA fallback failed: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// URL query 带口令必须拒绝 401
+	req = httptest.NewRequest(http.MethodPost, "/api/chat?token=secret-operator-token", bytes.NewReader([]byte(`{"message":"hi"}`)))
+	req.RemoteAddr = "10.0.0.99:1234"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("query token should return 401, got %d", rec.Code)
+	}
+
+	// 连续失败触发 429
+	for i := 0; i < 4; i++ {
+		req = httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader([]byte(`{"message":"hi"}`)))
+		req.RemoteAddr = "10.0.0.99:1234"
+		req.Header.Set("Authorization", "Bearer wrong")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader([]byte(`{"message":"hi"}`)))
+	req.RemoteAddr = "10.0.0.99:1234"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after repeated failures, got %d", rec.Code)
+	}
+}
+
+func TestApproveAndChatSSE_DeterministicCard(t *testing.T) {
+	srv, ps := setupTestServer(t)
+	h := srv.Handler()
+
+	p := &plan.Plan{
+		ID:      "plan-card-1",
+		Title:   "发布 portal",
+		Project: "portal",
+		Ref:     "v1.2.3",
+		Version: "v1.2.3",
+		Impact:  plan.Impact{EstimatedDuration: 2 * time.Minute},
+	}
+	_ = ps.CreateDraft(context.Background(), p)
+	_ = ps.MarkPendingApproval(context.Background(), p.ID)
+
+	// 确定性卡片视图
+	req := httptest.NewRequest(http.MethodGet, "/api/plans/plan-card-1", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET plan = %d", rec.Code)
+	}
+	var card PlanCardView
+	if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+		t.Fatal(err)
+	}
+	if card.Hash != p.Hash || card.ShortHash != p.Hash[:12] {
+		t.Fatalf("card hash mismatch: %+v", card)
+	}
+
+	// 对话 SSE
+	req = httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader([]byte(`{"message":"看看状态"}`)))
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/chat = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"event: tool_trace", "event: plan_card", "event: text", "event: done"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("SSE response missing %q:\n%s", want, body)
+		}
+	}
+
+	// 批准接口
+	approveBody, _ := json.Marshal(map[string]string{"hash": p.Hash})
+	req = httptest.NewRequest(http.MethodPost, "/api/plans/plan-card-1/approve", bytes.NewReader(approveBody))
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d body=%s", rec.Code, rec.Body.String())
+	}
+}

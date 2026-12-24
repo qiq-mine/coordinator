@@ -1,0 +1,260 @@
+package plan
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/qiq-mine/coordinator/internal/artifact"
+	"github.com/qiq-mine/coordinator/internal/auth"
+	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/probe"
+	"github.com/qiq-mine/coordinator/internal/runbook"
+	"github.com/qiq-mine/coordinator/internal/store"
+)
+
+const testSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func sampleInvAndPlan(now time.Time) (*inventory.Inventory, *Plan) {
+	inv := &inventory.Inventory{
+		Servers: []inventory.Server{
+			{Name: "gz-1", OS: "linux", Tags: []string{"灰度"}},
+			{Name: "gz-2", OS: "linux", Tags: []string{"正式"}},
+			{Name: "gz-3", OS: "linux", Tags: []string{"正式"}},
+		},
+		Projects: []inventory.Project{
+			{
+				Name:      "portal",
+				Type:      "web",
+				Repo:      "fe/portal",
+				Branch:    "main",
+				Build:     inventory.BuildSpec{Where: "ci", Artifact: "https://art.internal/portal/{{version}}.tar.gz"},
+				Verify:    "canary-then-prod",
+				HealthURL: "http://127.0.0.1:8080/healthz",
+				DependsOn: []string{"api"},
+			},
+		},
+		Deployments: []inventory.Deployment{
+			{Project: "portal", Server: "gz-1", Dir: "/srv/portal", Port: 8080, Service: "portal", KeepReleases: 3},
+			{Project: "portal", Server: "gz-2", Dir: "/srv/portal", Port: 8080, Service: "portal", KeepReleases: 3},
+			{Project: "portal", Server: "gz-3", Dir: "/srv/portal", Port: 8080, Service: "portal", KeepReleases: 3},
+		},
+	}
+
+	step := func(name, run string) runbook.Step { return runbook.Step{Name: name, Run: run} }
+	p := &Plan{
+		ID:      "plan-001",
+		Title:   "publish portal v1.2.3",
+		Project: "portal",
+		Ref:     "v1.2.3",
+		Version: "v1.2.3",
+		Basis: []BasisItem{
+			{Cell: inventory.CellKey{Project: "portal", Server: "gz-1"}, Version: "v1.2.2", Status: probe.StatusHealthy, CheckedAt: now},
+			{Cell: inventory.CellKey{Project: "portal", Server: "gz-2"}, Version: "v1.2.2", Status: probe.StatusHealthy, CheckedAt: now},
+			{Cell: inventory.CellKey{Project: "portal", Server: "gz-3"}, Version: "v1.2.2", Status: probe.StatusHealthy, CheckedAt: now},
+		},
+		Waves: []Wave{
+			{Index: 0, Name: "灰度", Targets: []TargetSnapshot{{Server: "gz-1", OS: "linux", Dir: "/srv/portal", Deploy: []runbook.Step{step("d", "echo d")}, Verify: []runbook.Step{step("v", "echo v")}, Rollback: []runbook.Step{step("r", "echo r")}}}},
+			{Index: 1, Name: "正式", Targets: []TargetSnapshot{
+				{Server: "gz-2", OS: "linux", Dir: "/srv/portal", Deploy: []runbook.Step{step("d", "echo d")}, Verify: []runbook.Step{step("v", "echo v")}, Rollback: []runbook.Step{step("r", "echo r")}},
+				{Server: "gz-3", OS: "linux", Dir: "/srv/portal", Deploy: []runbook.Step{step("d", "echo d")}, Verify: []runbook.Step{step("v", "echo v")}, Rollback: []runbook.Step{step("r", "echo r")}},
+			}},
+		},
+		FailurePlan:   FailurePlan{StopAt: "当前波次", RollbackTo: "v1.2.2"},
+		Risks:         []string{"无"},
+		Uncertainties: []string{"无"},
+		Impact:        Impact{EstimatedDuration: 3 * time.Minute, Downtime: false, DowntimeNote: "无停机"},
+		Artifact:      &artifact.Meta{URL: "https://art.internal/portal/v1.2.3.tar.gz", SHA256: testSHA, Size: 1024, Source: "ci"},
+	}
+	return inv, p
+}
+
+func TestComputeHash_CoversExecutionSnapshot(t *testing.T) {
+	now := time.Now().UTC()
+	_, base := sampleInvAndPlan(now)
+	baseHash, err := ComputeHash(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 元信息变化不改变哈希
+	_, metaChanged := sampleInvAndPlan(now)
+	metaChanged.Title = "different title"
+	metaChanged.ApprovedBy = "someone"
+	metaChanged.Status = StatusApproved
+	h, _ := ComputeHash(metaChanged)
+	if h != baseHash {
+		t.Fatalf("metadata change should not alter hash: %s vs %s", h, baseHash)
+	}
+
+	mutations := []struct {
+		name   string
+		mutate func(*Plan)
+	}{
+		{"project", func(p *Plan) { p.Project = "other" }},
+		{"ref", func(p *Plan) { p.Ref = "v1.2.4" }},
+		{"version", func(p *Plan) { p.Version = "v1.2.4" }},
+		{"basis", func(p *Plan) { p.Basis[0].Version = "v1.0.0" }},
+		{"target dir", func(p *Plan) { p.Waves[0].Targets[0].Dir = "/srv/other" }},
+		{"step cmd", func(p *Plan) { p.Waves[0].Targets[0].Deploy[0].Run = "echo evil" }},
+		{"untouched", func(p *Plan) { p.Untouched = []UntouchedItem{{Cell: inventory.CellKey{Project: "portal", Server: "gz-4"}, Reason: "skip"}} }},
+		{"failurePlan", func(p *Plan) { p.FailurePlan.StopAt = "other" }},
+		{"deviations", func(p *Plan) { p.Deviations = []Deviation{{Step: "d", Reason: "special"}} }},
+		{"artifact sha256", func(p *Plan) { p.Artifact.SHA256 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" }},
+		{"artifact url", func(p *Plan) { p.Artifact.URL = "https://evil.internal/x.tar.gz" }},
+		{"irreversible", func(p *Plan) { p.Irreversible = []Irreversible{{Step: "m", FailureHandling: "manual"}} }},
+		{"estimatedDuration", func(p *Plan) { p.Impact.EstimatedDuration = 10 * time.Minute }},
+		{"runbookDraft", func(p *Plan) { p.RunbookDraft = "# new" }},
+	}
+
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cp := sampleInvAndPlan(now)
+			tc.mutate(cp)
+			got, err := ComputeHash(cp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == baseHash {
+				t.Fatalf("mutation %q did not change hash", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidate_Rules(t *testing.T) {
+	now := time.Now().UTC()
+	depHealthy := map[string][]probe.CellReport{"api": {{Status: probe.StatusHealthy}}}
+
+	inv, okPlan := sampleInvAndPlan(now)
+	if errs := Validate(okPlan, inv, depHealthy, now); len(errs) != 0 {
+		t.Fatalf("expected valid plan, got errors: %v", errs)
+	}
+
+	// 1. 缺 Artifact
+	_, p := sampleInvAndPlan(now)
+	p.Artifact = nil
+	if errs := Validate(p, inv, depHealthy, now); len(errs) == 0 {
+		t.Error("expected error when artifact missing")
+	}
+
+	// 2. build.where: target 无风险说明
+	invTarget, pTarget := sampleInvAndPlan(now)
+	invTarget.Projects[0].Build.Where = "target"
+	pTarget.Artifact = nil
+	pTarget.Risks = []string{"无"}
+	if errs := Validate(pTarget, invTarget, depHealthy, now); len(errs) == 0 {
+		t.Error("expected error when build.where=target lacks risk note")
+	}
+
+	// 3. 无 healthUrl 未说明弱验证
+	invNoH, pNoH := sampleInvAndPlan(now)
+	invNoH.Projects[0].HealthURL = ""
+	if errs := Validate(pNoH, invNoH, depHealthy, now); len(errs) == 0 {
+		t.Error("expected error when missing healthUrl lacks weak verify uncertainty")
+	}
+
+	// 4. 不可逆步骤无失败处理
+	_, pIrr := sampleInvAndPlan(now)
+	pIrr.Waves[0].Targets[0].Deploy[0].Irreversible = true
+	if errs := Validate(pIrr, inv, depHealthy, now); len(errs) == 0 {
+		t.Error("expected error when irreversible step lacks failureHandling")
+	}
+
+	// 5. Basis 过期 (>10m)
+	_, pOld := sampleInvAndPlan(now)
+	pOld.Basis[0].CheckedAt = now.Add(-15 * time.Minute)
+	if errs := Validate(pOld, inv, depHealthy, now); len(errs) == 0 {
+		t.Error("expected error when basis is stale")
+	}
+
+	// 6. 灰度不在第一波
+	_, pWave := sampleInvAndPlan(now)
+	pWave.Waves[0], pWave.Waves[1] = pWave.Waves[1], pWave.Waves[0]
+	if errs := Validate(pWave, inv, depHealthy, now); len(errs) == 0 {
+		t.Error("expected error when canary is not in wave 0")
+	}
+
+	// 7. 依赖项目不健康无风险明示
+	depBad := map[string][]probe.CellReport{"api": {{Status: probe.StatusUnhealthy}}}
+	if errs := Validate(okPlan, inv, depBad, now); len(errs) == 0 {
+		t.Error("expected error when unhealthy dependsOn not noted in risks")
+	}
+}
+
+func TestStore_ApproveConcurrencyAndTransitions(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "plan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := NewStore(db)
+	ctx := context.Background()
+	authCtx := auth.WithPrincipal(ctx, auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
+
+	_, p := sampleInvAndPlan(time.Now().UTC())
+	if err := ps.CreateDraft(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 未认证必须失败
+	if err := ps.ApprovePlan(ctx, p.ID, p.Hash); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized, got %v", err)
+	}
+	// 错误哈希必须失败
+	if err := ps.ApprovePlan(authCtx, p.ID, "wrong-hash"); !errors.Is(err, ErrHashMismatch) {
+		t.Fatalf("expected ErrHashMismatch, got %v", err)
+	}
+
+	// 10 goroutine 并发批准，恰好 1 个成功
+	var okCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err == nil {
+				okCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 approval success, got %d", okCount.Load())
+	}
+
+	got, err := ps.Get(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusApproved || got.ApprovedBy != "口令持有人 (10.0.0.9)" {
+		t.Fatalf("unexpected approved plan: status=%s by=%q", got.Status, got.ApprovedBy)
+	}
+
+	// approved -> cancelled
+	if err := ps.CancelApproved(authCtx, p.ID); err != nil {
+		t.Fatalf("CancelApproved failed: %v", err)
+	}
+
+	// failed -> resolved
+	_, p2 := sampleInvAndPlan(time.Now().UTC())
+	p2.ID = "plan-002"
+	_ = ps.CreateDraft(ctx, p2)
+	_ = ps.MarkPendingApproval(ctx, p2.ID)
+	_ = ps.ApprovePlan(authCtx, p2.ID, p2.Hash)
+	_ = ps.SetStatus(ctx, p2.ID, []PlanStatus{StatusApproved}, StatusRunning)
+	_ = ps.SetStatus(ctx, p2.ID, []PlanStatus{StatusRunning}, StatusFailed)
+	if err := ps.ResolveFailed(authCtx, p2.ID, "手动切回并恢复"); err != nil {
+		t.Fatalf("ResolveFailed failed: %v", err)
+	}
+}

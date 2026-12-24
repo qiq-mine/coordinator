@@ -1,0 +1,162 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+
+/* 严格映射根目录 DESIGN.md — Claude / Claude Code 视觉系统 Token */
+@theme {
+  --color-primary: #cc785c;
+  --color-primary-active: #a9583e;
+  --color-primary-disabled: #e6dfd8;
+
+  --color-ink: #141413;
+  --color-body: #3d3d3a;
+  --color-body-strong: #252523;
+  --color-muted: #6c6a64;
+  --color-muted-soft: #8e8b82;
+
+  --color-hairline: #e6dfd8;
+  --color-hairline-soft: #ebe6df;
+
+  --color-canvas: #faf9f5;
+  --color-surface-soft: #f5f0e8;
+  --color-surface-card: #efe9de;
+  --color-surface-cream-strong: #e8e0d2;
+
+  --color-surface-dark: #181715;
+  --color-surface-dark-soft: #1f1e1b;
+  --color-surface-dark-elevated: #252320;
+
+  --color-on-primary: #ffffff;
+  --color-on-dark: #faf9f5;
+  --color-on-dark-soft: #a09d96;
+
+  --color-accent-teal: #5db8a6;
+  --color-accent-amber: #e8a55a;
+  --color-success: #5db872;
+  --color-warning: #d4a017;
+  --color-error: #c64545;
+
+  --font-display: "Cormorant Garamond", "Tiempos Headline", Garamond, Georgia, "Times New Roman", serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+}
+
+:root {
+  --bg-canvas: #faf9f5;
+  --bg-soft: #f5f0e8;
+  --bg-card: #efe9de;
+  --border-hairline: #e6dfd8;
+  --text-ink: #141413;
+  --text-body: #3d3d3a;
+  --text-muted: #6c6a64;
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #181715;
+  --bg-soft: #1f1e1b;
+  --bg-card: #252320;
+  --border-hairline: #34312d;
+  --text-ink: #faf9f5;
+  --text-body: #d8d4cb;
+  --text-muted: #a09d96;
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 衬线展示标题：400 字重 + 负字距，绝不加粗 */
+.font-editorial {
+  font-family: var(--font-display);
+  font-weight: 400;
+  letter-spacing: -0.025em;
+}
+
+.font-code {
+  font-family: var(--font-mono);
+}
+
+/* 覆盖 HeroUI 默认大圆角、重阴影与浮夸动画 */
+button,
+input,
+textarea,
+select {
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.claude-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  box-shadow: none;
+}
+
+.claude-terminal {
+  background-color: #181715;
+  color: #faf9f5;
+  border: 1px solid #2b2926;
+  border-radius: 12px;
+  font-family: var(--font-mono);
+}
+
+.claude-terminal-bar {
+  background-color: #252320;
+  border-bottom: 1px solid #302d29;
+  color: #a09d96;
+}
+
+.claude-terminal-inner {
+  background-color: #1f1e1b;
+}
+
+.btn-coral {
+  background-color: #cc785c;
+  color: #ffffff;
+  border-radius: 8px;
+  font-weight: 500;
+  border: none;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.btn-coral:hover:not(:disabled) {
+  background-color: #b8664b;
+}
+
+.btn-coral:active:not(:disabled) {
+  background-color: #a9583e;
+}
+
+.btn-coral:disabled {
+  background-color: #e6dfd8;
+  color: #6c6a64;
+  cursor: not-allowed;
+}
+
+.btn-hairline {
+  background-color: transparent;
+  color: var(--text-ink);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.btn-hairline:hover:not(:disabled) {
+  background-color: var(--bg-soft);
+}

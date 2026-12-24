@@ -71,8 +71,21 @@ func NewServer(cfg Config) *Server {
 		staticFS: cfg.StaticFS,
 		mux:      http.NewServeMux(),
 	}
+	if s.agents != nil && s.exec != nil {
+		s.agents.SetOnPlanApproved(s.startApprovedPlan)
+	}
 	s.routes()
 	return s
+}
+
+// startApprovedPlan 是看板批准与对话批准共用的「批准 → 异步启动纯 Go 执行器」路径。
+func (s *Server) startApprovedPlan(planID string) {
+	if s.exec == nil || s.exec.IsShuttingDown() {
+		return
+	}
+	go func(id string) {
+		_ = s.exec.Execute(context.Background(), id)
+	}(planID)
 }
 
 // Handler 返回实现 http.Handler 的路由入口。
@@ -316,6 +329,10 @@ func (s *Server) handleResetKnownHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
+	if s.exec != nil && s.exec.IsShuttingDown() {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordinator is shutting down; new approvals are rejected"})
+		return
+	}
 	id := r.PathValue("id")
 	var body struct {
 		Hash string `json:"hash"`
@@ -323,6 +340,17 @@ func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 		return
+	}
+	existing, err := s.plans.Get(r.Context(), id)
+	if err != nil {
+		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.exec != nil {
+		if busy, err := s.exec.IsProjectBusy(r.Context(), existing.Project); err == nil && busy {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "项目正忙，已有计划正在执行，请等待当前执行完成"})
+			return
+		}
 	}
 	if err := s.plans.ApprovePlan(r.Context(), id, body.Hash); err != nil {
 		status := http.StatusConflict
@@ -337,12 +365,8 @@ func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	// 异步触发纯 Go 执行器（使用独立后台 context，不随 HTTP 请求结束而取消）
-	if s.exec != nil {
-		go func(planID string) {
-			_ = s.exec.Execute(context.Background(), planID)
-		}(id)
-	}
+	// 异步触发纯 Go 执行器（与对话批准共用同一条启动路径）
+	s.startApprovedPlan(id)
 	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
 }
 

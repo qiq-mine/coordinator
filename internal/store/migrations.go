@@ -128,6 +128,17 @@ CREATE INDEX IF NOT EXISTS idx_suggestions_status_updated ON suggestions(status,
 CREATE INDEX IF NOT EXISTS idx_suggestions_dedupe_key ON suggestions(dedupe_key);
 `,
 	},
+	{
+		version: 3,
+		name:    "add_project_locks_table",
+		sql: `
+CREATE TABLE IF NOT EXISTS project_locks (
+	project TEXT PRIMARY KEY,
+	plan_id TEXT NOT NULL,
+	acquired_at TEXT NOT NULL
+);
+`,
+	},
 }
 
 // Migrate 按版本号顺序执行未应用的 SQLite 迁移。

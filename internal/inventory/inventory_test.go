@@ -97,6 +97,31 @@ deployments:
 			yaml:    validYAML + "    observed:\n      version: v1\n",
 			wantErr: "观测数据不在清单里",
 		},
+		{
+			name:    "versionCmd semicolon injection rejected",
+			yaml:    strings.ReplaceAll(validYAML, "rollback: 切回上一版本目录", "rollback: 切回上一版本目录\n    probe:\n      versionCmd: \"cat VERSION; rm -rf /\""),
+			wantErr: "versionCmd",
+		},
+		{
+			name:    "versionCmd command substitution rejected",
+			yaml:    strings.ReplaceAll(validYAML, "rollback: 切回上一版本目录", "rollback: 切回上一版本目录\n    probe:\n      versionCmd: \"echo $(id)\""),
+			wantErr: "versionCmd",
+		},
+		{
+			name:    "versionCmd backtick rejected",
+			yaml:    strings.ReplaceAll(validYAML, "rollback: 切回上一版本目录", "rollback: 切回上一版本目录\n    probe:\n      versionCmd: \"echo `id`\""),
+			wantErr: "versionCmd",
+		},
+		{
+			name:    "versionCmd pipe rejected",
+			yaml:    strings.ReplaceAll(validYAML, "rollback: 切回上一版本目录", "rollback: 切回上一版本目录\n    probe:\n      versionCmd: \"cat VERSION | sh\""),
+			wantErr: "versionCmd",
+		},
+		{
+			name:    "versionCmd redirect rejected",
+			yaml:    strings.ReplaceAll(validYAML, "rollback: 切回上一版本目录", "rollback: 切回上一版本目录\n    probe:\n      versionCmd: \"echo x > /tmp/pwn\""),
+			wantErr: "versionCmd",
+		},
 	}
 
 	for _, tc := range cases {
@@ -109,6 +134,14 @@ deployments:
 				t.Errorf("error %q should contain %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+
+	// 合法的只读 versionCmd 应通过校验
+	for _, validCmd := range []string{"cat VERSION", "git describe --tags --always", "./app --version", "Get-Content VERSION"} {
+		y := strings.ReplaceAll(validYAML, "rollback: 切回上一版本目录", "rollback: 切回上一版本目录\n    probe:\n      versionCmd: \""+validCmd+"\"")
+		if _, err := ParseYAMLStrict([]byte(y)); err != nil {
+			t.Errorf("expected valid versionCmd %q to pass, got: %v", validCmd, err)
+		}
 	}
 }
 

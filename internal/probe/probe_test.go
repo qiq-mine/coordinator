@@ -92,4 +92,42 @@ PORT_UP
 			t.Fatalf("expected unreachable, got %s", r.Status)
 		}
 	})
+
+	t.Run("malicious versionCmd blocked before exec", func(t *testing.T) {
+		called := false
+		p := NewProber(fakeProvider{ch: funcChannel(func(context.Context, string, time.Duration) (channel.ExecResult, error) {
+			called = true
+			return channel.ExecResult{ExitCode: 0}, nil
+		})}, 5*time.Second)
+		badCmds := []string{
+			"cat VERSION; rm -rf /",
+			"cat VERSION && whoami",
+			"cat VERSION || id",
+			"cat VERSION | sh",
+			"echo $(id)",
+			"echo `whoami`",
+			"echo hi > /tmp/pwn",
+			"cat VERSION\nwhoami",
+		}
+		for _, cmd := range badCmds {
+			cell := inventory.CellView{
+				Key:     inventory.CellKey{Project: "portal", Server: "gz-1"},
+				Project: inventory.Project{Name: "portal", Probe: inventory.ProbeSpec{VersionCmd: cmd}},
+				Server:  inventory.Server{Name: "gz-1", OS: "linux"},
+			}
+			r := p.ProbeCell(context.Background(), cell)
+			if r.Status != StatusUnknown || r.Error == "" {
+				t.Errorf("versionCmd %q: expected StatusUnknown with error, got %+v", cmd, r)
+			}
+			if called {
+				t.Fatalf("versionCmd %q should not have executed channel.Exec", cmd)
+			}
+		}
+	})
+}
+
+type funcChannel func(context.Context, string, time.Duration) (channel.ExecResult, error)
+
+func (f funcChannel) Exec(ctx context.Context, cmd string, timeout time.Duration) (channel.ExecResult, error) {
+	return f(ctx, cmd, timeout)
 }

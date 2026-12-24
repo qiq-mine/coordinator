@@ -47,6 +47,9 @@ type Engine struct {
 
 	mu             sync.Mutex
 	activeProjects map[string]bool
+	runningCancels map[string]context.CancelFunc
+	shuttingDown   bool
+	wg             sync.WaitGroup
 	hooks          Hooks
 }
 
@@ -79,7 +82,7 @@ func NewEngine(
 		events = NewEventBus()
 	}
 	if verifier == nil {
-		verifier = PassThroughVerifier{}
+		verifier = DoubtVerifier{}
 	}
 	return &Engine{
 		db:             db,
@@ -93,6 +96,52 @@ func NewEngine(
 		events:         events,
 		cfg:            cfg,
 		activeProjects: make(map[string]bool),
+		runningCancels: make(map[string]context.CancelFunc),
+	}
+}
+
+// IsShuttingDown 返回协调端是否已进入优雅停机状态。
+func (e *Engine) IsShuttingDown() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.shuttingDown
+}
+
+// Shutdown 触发优雅停机：停止接收新执行，取消所有运行中执行器，并等待落库为 halted。
+// 若等待超时，则兜底将仍处于 running 的计划直接置为 halted(shutdown)。
+func (e *Engine) Shutdown(ctx context.Context) error {
+	e.mu.Lock()
+	e.shuttingDown = true
+	cancels := make([]context.CancelFunc, 0, len(e.runningCancels))
+	for _, cancel := range e.runningCancels {
+		cancels = append(cancels, cancel)
+	}
+	e.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		_, _ = e.db.ExecContext(context.Background(),
+			`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
+			string(plan.StatusHalted), now, string(plan.StatusRunning),
+		)
+		_, _ = e.db.ExecContext(context.Background(),
+			`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
+			string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
+		)
+		return ctx.Err()
 	}
 }
 
@@ -119,6 +168,43 @@ func (e *Engine) ActiveProjects() map[string]bool {
 		}
 	}
 	return out
+}
+
+// IsProjectBusy 检查项目是否正被执行器占用（同时检查本进程内存与数据库 project_locks 表）。
+func (e *Engine) IsProjectBusy(ctx context.Context, project string) (bool, error) {
+	e.mu.Lock()
+	if e.activeProjects[project] {
+		e.mu.Unlock()
+		return true, nil
+	}
+	e.mu.Unlock()
+
+	var count int
+	err := e.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM project_locks WHERE project = ?`, project).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func (e *Engine) acquireProjectLockDB(ctx context.Context, project, planID string) bool {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := e.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		project, planID, now,
+	)
+	if err != nil {
+		return false
+	}
+	n, err := res.RowsAffected()
+	return err == nil && n == 1
+}
+
+func (e *Engine) releaseProjectLockDB(project, planID string) {
+	_, _ = e.db.ExecContext(context.Background(),
+		`DELETE FROM project_locks WHERE project = ? AND plan_id = ?`,
+		project, planID,
+	)
 }
 
 func (e *Engine) acquireProject(project string) bool {
@@ -148,6 +234,9 @@ func (e *Engine) watchdogDuration(p *plan.Plan) time.Duration {
 // Execute 运行一份已批准的计划。
 func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 	start := time.Now()
+	if e.IsShuttingDown() {
+		return ErrShuttingDown
+	}
 	p, err := e.plans.Get(parentCtx, planID)
 	if err != nil {
 		return err
@@ -165,14 +254,38 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 		return fmt.Errorf("%w: plan %s hash mismatch", plan.ErrHashMismatch, planID)
 	}
 
-	if !e.acquireProject(p.Project) {
+	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return ErrShuttingDown
+	}
+	if e.activeProjects[p.Project] {
+		e.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
 	}
-	defer e.releaseProject(p.Project)
+	if !e.acquireProjectLockDB(parentCtx, p.Project, p.ID) {
+		e.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
+	}
+	execCtx, execCancel := context.WithCancel(parentCtx)
+	e.activeProjects[p.Project] = true
+	e.runningCancels[p.ID] = execCancel
+	e.wg.Add(1)
+	e.mu.Unlock()
+
+	defer func() {
+		execCancel()
+		e.releaseProjectLockDB(p.Project, p.ID)
+		e.mu.Lock()
+		delete(e.runningCancels, p.ID)
+		delete(e.activeProjects, p.Project)
+		e.mu.Unlock()
+		e.wg.Done()
+	}()
 
 	runID := "run-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	nowStr := start.UTC().Format(time.RFC3339Nano)
-	if _, err := e.db.ExecContext(parentCtx, `
+	if _, err := e.db.ExecContext(execCtx, `
 INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
 VALUES(?, ?, ?, ?, ?, ?)`,
 		runID, p.ID, p.Project, string(plan.StatusRunning), "preflight", nowStr,
@@ -182,14 +295,14 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 
 	// 1. 执行前复核现状（若与 Basis 不一致，直接 halted phase=preflight，不回滚）
 	if e.prober != nil {
-		if mismatch := e.preflightCheck(parentCtx, p); mismatch != "" {
+		if mismatch := e.preflightCheck(execCtx, p); mismatch != "" {
 			e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", mismatch, start)
 			return fmt.Errorf("preflight mismatch: %s", mismatch)
 		}
 	}
 
 	// 2. 原子置为 running
-	if err := e.plans.SetStatus(parentCtx, p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
+	if err := e.plans.SetStatus(execCtx, p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
 		e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", err.Error(), start)
 		return err
 	}
@@ -203,7 +316,7 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	})
 
 	// 3. 启动整体看门狗 ctx（回滚绝不复用此 ctx）
-	watchCtx, watchCancel := context.WithTimeout(parentCtx, e.watchdogDuration(p))
+	watchCtx, watchCancel := context.WithTimeout(execCtx, e.watchdogDuration(p))
 	defer watchCancel()
 
 	// 4. 逐波次、波次内逐台执行
@@ -215,6 +328,11 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 			srv, ok := e.lookupServer(target.Server)
 			if !ok {
 				reason := fmt.Sprintf("服务器 %s 不在当前清单中", target.Server)
+				e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "connect", reason, start)
+				return fmt.Errorf("%s", reason)
+			}
+			if mismatch := checkTargetConnectionSnapshot(target, srv); mismatch != "" {
+				reason := fmt.Sprintf("服务器 %s 连接信息与批准快照不一致，已中止且未开始 deploy: %s", target.Server, mismatch)
 				e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "connect", reason, start)
 				return fmt.Errorf("%s", reason)
 			}
@@ -431,6 +549,11 @@ func (e *Engine) haltAndRollback(
 	phase, reason string,
 	start time.Time,
 ) {
+	if e.IsShuttingDown() {
+		phase = "shutdown"
+		reason = "协调端优雅停机，已中止执行: " + reason
+	}
+
 	rbCtx, rbCancel := context.WithTimeout(context.Background(), e.cfg.RollbackTimeout)
 	defer rbCancel()
 
@@ -457,6 +580,11 @@ func (e *Engine) haltAndRollback(
 		if !ok {
 			rollbackFailed = true
 			rbErrors = append(rbErrors, target.Server+": server missing")
+			continue
+		}
+		if mismatch := checkTargetConnectionSnapshot(target, srv); mismatch != "" {
+			rollbackFailed = true
+			rbErrors = append(rbErrors, target.Server+": connection snapshot mismatch: "+mismatch)
 			continue
 		}
 		ch, err := e.channels.ForServer(srv)
@@ -546,6 +674,32 @@ func (e *Engine) publishStep(p *plan.Plan, runID string, waveIdx int, server, ph
 		Output:    redact.TailLines(output, 40, 4096),
 		Message:   msg,
 	})
+}
+
+func checkTargetConnectionSnapshot(target plan.TargetSnapshot, srv inventory.Server) string {
+	var diffs []string
+	if target.Address != "" && target.Address != srv.Address {
+		diffs = append(diffs, fmt.Sprintf("address %q -> %q", target.Address, srv.Address))
+	}
+	if target.OS != "" && target.OS != srv.OS {
+		diffs = append(diffs, fmt.Sprintf("os %q -> %q", target.OS, srv.OS))
+	}
+	if target.AccessType != "" && target.AccessType != srv.Access.Type {
+		diffs = append(diffs, fmt.Sprintf("access.type %q -> %q", target.AccessType, srv.Access.Type))
+	}
+	if target.AccessURL != "" && target.AccessURL != srv.Access.URL {
+		diffs = append(diffs, fmt.Sprintf("access.url %q -> %q", target.AccessURL, srv.Access.URL))
+	}
+	if target.AccessUser != "" && target.AccessUser != srv.Access.User {
+		diffs = append(diffs, fmt.Sprintf("access.user %q -> %q", target.AccessUser, srv.Access.User))
+	}
+	if target.AccessPort != 0 && target.AccessPort != srv.Access.Port {
+		diffs = append(diffs, fmt.Sprintf("access.port %d -> %d", target.AccessPort, srv.Access.Port))
+	}
+	if target.Credential != "" && target.Credential != srv.Access.Credential {
+		diffs = append(diffs, fmt.Sprintf("access.credential %q -> %q", target.Credential, srv.Access.Credential))
+	}
+	return strings.Join(diffs, ", ")
 }
 
 func (e *Engine) lookupServer(name string) (inventory.Server, bool) {

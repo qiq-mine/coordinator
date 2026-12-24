@@ -281,6 +281,9 @@ func Validate(inv *Inventory) error {
 		default:
 			return fmt.Errorf("%s.verify: invalid value %q (want pre-release-e2e|canary-then-prod|smoke)", prefix, p.Verify)
 		}
+		if err := ValidateVersionCmd(p.Probe.VersionCmd); err != nil {
+			return fmt.Errorf("%s.probe.versionCmd: %w", prefix, err)
+		}
 		projects[p.Name] = p
 	}
 
@@ -306,6 +309,21 @@ func Validate(inv *Inventory) error {
 		seenCells[key] = struct{}{}
 	}
 
+	return nil
+}
+
+// ValidateVersionCmd 校验 probe.versionCmd 仅包含只读安全命令，拒绝任何 shell 元字符、重定向、命令替换与换行。
+func ValidateVersionCmd(cmd string) error {
+	trimmed := strings.TrimSpace(cmd)
+	if trimmed == "" {
+		return nil
+	}
+	forbidden := []string{";", "&&", "||", "|", "&", ">", "<", "`", "$(", "${", "\n", "\r", "\x00"}
+	for _, tok := range forbidden {
+		if strings.Contains(cmd, tok) {
+			return fmt.Errorf("forbidden shell token %q in versionCmd", tok)
+		}
+	}
 	return nil
 }
 

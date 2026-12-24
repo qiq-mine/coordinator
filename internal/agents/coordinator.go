@@ -11,6 +11,7 @@ import (
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/plan"
+	"github.com/qiq-mine/coordinator/internal/probe"
 	"github.com/qiq-mine/coordinator/internal/redact"
 	"github.com/qiq-mine/coordinator/internal/runbook"
 	"github.com/qiq-mine/coordinator/internal/tools"
@@ -43,14 +44,20 @@ type DiagnosisReport struct {
 
 // Runtime 汇总总管、规划、验证判定与诊断智能体运行时。
 type Runtime struct {
-	model    ChatModel
-	readOnly *tools.ReadOnlyToolset
-	actions  *tools.ActionToolset
-	inv      *inventory.Manager
-	rb       *runbook.Store
-	plans    *plan.Store
-	know     *knowledge.Store
-	scrubber *redact.Scrubber
+	model          ChatModel
+	readOnly       *tools.ReadOnlyToolset
+	actions        *tools.ActionToolset
+	inv            *inventory.Manager
+	rb             *runbook.Store
+	plans          *plan.Store
+	know           *knowledge.Store
+	scrubber       *redact.Scrubber
+	onPlanApproved func(planID string)
+}
+
+// SetOnPlanApproved 注册对话批准计划后的执行启动回调，使对话批准与看板批准共用同一条执行路径。
+func (r *Runtime) SetOnPlanApproved(fn func(planID string)) {
+	r.onPlanApproved = fn
 }
 
 // SetKnowledge 注入经验沉淀 Store（用于规划、诊断与验证判定注入最近经验及沉淀诊断结论）。
@@ -118,10 +125,43 @@ func (r *Runtime) PlanWithRetry(
 	}
 	probes := cache.Snapshot()
 
+	// 探测 dependsOn 依赖项目，避免校验阶段因 depReports == nil 一律失败
+	depReports := make(map[string][]probe.CellReport)
+	if r.readOnly != nil {
+		for _, proj := range inv.Projects {
+			if proj.Name != project {
+				continue
+			}
+			for _, depName := range proj.DependsOn {
+				if reps, err := r.readOnly.ProbeCells(ctx, depName, nil); err == nil && len(reps) > 0 {
+					depReports[depName] = reps
+				}
+			}
+			break
+		}
+	}
+
 	rev := 1
 	if parentID != "" && r.plans != nil {
 		if prev, err := r.plans.Get(ctx, parentID); err == nil {
 			rev = prev.Revision + 1
+		}
+	}
+
+	// 若未显式传入产物元数据且项目使用构建产物（build.where != "target"），自动解析产物元数据（url/sha256/size）
+	if artifactMeta == nil && r.readOnly != nil && version != "" {
+		for _, proj := range inv.Projects {
+			if proj.Name != project {
+				continue
+			}
+			if proj.Build.Where != "" && proj.Build.Where != "target" {
+				meta, err := r.readOnly.ResolveArtifact(ctx, project, version)
+				if err != nil {
+					return nil, []plan.ValidationError{{Field: "artifact", Message: "解析产物元数据失败: " + r.scrubber.Scrub(err.Error())}}, err
+				}
+				artifactMeta = &meta
+			}
+			break
 		}
 	}
 
@@ -145,8 +185,7 @@ func (r *Runtime) PlanWithRetry(
 			continue
 		}
 
-		// TODO: 如需探测 dependsOn 项目，在此扩展
-		errs := plan.Validate(p, inv, nil, time.Now().UTC())
+		errs := plan.Validate(p, inv, depReports, time.Now().UTC())
 		if len(errs) == 0 {
 			if r.plans != nil {
 				if err := r.plans.CreateDraft(ctx, p); err != nil {
@@ -156,6 +195,9 @@ func (r *Runtime) PlanWithRetry(
 					return nil, nil, err
 				}
 				p.Status = plan.StatusPendingApproval
+				if parentID != "" {
+					_ = r.plans.Supersede(ctx, parentID)
+				}
 			}
 			return p, nil, nil
 		}
@@ -247,22 +289,92 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 			emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(err.Error())})
 			return err
 		}
+		if r.onPlanApproved != nil {
+			r.onPlanApproved(p.ID)
+		}
 		emit(StreamEvent{Type: "plan_card", PlanCard: p})
-		emit(StreamEvent{Type: "text", Text: fmt.Sprintf("计划 %s 已通过锁定快照校验并批准（操作者：%s）。", p.ID, p.ApprovedBy)})
+		emit(StreamEvent{Type: "text", Text: fmt.Sprintf("计划 %s 已通过锁定快照校验并批准（操作者：%s），正在启动执行器。", p.ID, p.ApprovedBy)})
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}
 
-	// 3. 若配置了真实模型，调用模型生成回复；否则输出清晰的离线降级说明
+	// 3. 若配置了真实模型，调用模型生成回复或结构化规划意图；否则输出清晰的离线降级说明
 	if r.model != nil {
-		sysPrompt := "你是 coordinator 总管智能体。你只能调用只读工具查看清单、探测、日志；改动机器只能由人批准锁定计划后由纯 Go 执行器完成。"
-		reply, err := r.model.Complete(ctx, sysPrompt, r.scrubber.Scrub(message))
-		if err == nil {
-			emit(StreamEvent{Type: "text", Text: r.scrubber.Scrub(reply)})
+		sysPrompt := `你是 coordinator 总管智能体。你只能调用只读工具查看清单、探测、日志；改动机器只能由人批准锁定计划后由纯 Go 执行器完成。
+若用户在请求出发布计划、修改已有计划（例如"别动某台机器"）或首次接入起草部署手册，请仅输出 JSON：
+{"action":"plan","project":"项目名","version":"版本","parentId":"可选，修改旧计划时填写","intent":{"title":"...","request":"...","project":"...","ref":"...","version":"...","waves":[{"name":"...","servers":["..."],"criteria":"..."}],"untouched":[{"cell":{"project":"...","server":"..."},"reason":"..."}],"failurePlan":{"stopAt":"...","rollbackTo":"..."},"risks":["..."],"uncertainties":["..."],"impact":{"estimatedDuration":60000000000,"downtime":false,"downtimeNote":"无"},"runbookDraft":"可选"}}
+若是普通问答，请直接用简洁中文回复。`
+
+		var promptBuf strings.Builder
+		promptBuf.WriteString("用户消息：")
+		promptBuf.WriteString(r.scrubber.Scrub(message))
+		if r.plans != nil {
+			if list, err := r.plans.List(ctx, 10); err == nil && len(list) > 0 {
+				promptBuf.WriteString("\n\n最近计划（供修改计划时引用 parentId）：\n")
+				for _, p := range list {
+					if p.Status == plan.StatusPendingApproval || p.Status == plan.StatusBlocked {
+						fmt.Fprintf(&promptBuf, "- id=%s rev=%d project=%s version=%s status=%s\n",
+							p.ID, p.Revision, p.Project, p.Version, p.Status)
+					}
+				}
+			}
+		}
+
+		reply, err := r.model.Complete(ctx, sysPrompt, promptBuf.String())
+		if err != nil {
+			emit(StreamEvent{Type: "text", Text: "模型调用不可用，已切换为只读降级模式：" + r.scrubber.Scrub(err.Error())})
 			emit(StreamEvent{Type: "done"})
 			return nil
 		}
-		emit(StreamEvent{Type: "text", Text: "模型调用不可用，已切换为只读降级模式：" + r.scrubber.Scrub(err.Error())})
+
+		if action, ok := parseChatPlanAction(reply); ok {
+			tPlan := time.Now()
+			p, valErrs, planErr := r.PlanWithRetry(ctx, action.Project, action.Version, action.ParentID, nil,
+				func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error) {
+					if attempt == 0 {
+						return action.Intent, nil
+					}
+					errRaw, _ := json.Marshal(prevErrs)
+					retryReply, err := r.model.Complete(ctx, sysPrompt,
+						fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw)))
+					if err != nil {
+						return plan.Intent{}, err
+					}
+					if next, ok := parseChatPlanAction(retryReply); ok {
+						return next.Intent, nil
+					}
+					return action.Intent, fmt.Errorf("model did not return valid plan intent on retry")
+				},
+			)
+			if planErr != nil {
+				emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(planErr.Error())})
+				emit(StreamEvent{Type: "done"})
+				return planErr
+			}
+			emit(StreamEvent{
+				Type: "tool_trace",
+				Trace: &ToolTraceEvent{
+					ToolName:   "plan_with_retry",
+					Summary:    fmt.Sprintf("生成并校验计划 %s (rev %d)", p.ID, p.Revision),
+					Output:     fmt.Sprintf("status=%s validationErrors=%d", p.Status, len(valErrs)),
+					DurationMs: time.Since(tPlan).Milliseconds(),
+				},
+			})
+			emit(StreamEvent{Type: "plan_card", PlanCard: p})
+			if p.Status == plan.StatusPendingApproval {
+				emit(StreamEvent{Type: "text", Text: fmt.Sprintf("已生成待批准计划 %s（v%d），请检查计划卡片后点击批准或回复「批准 %s」。", p.ID, p.Revision, p.ID)})
+			} else {
+				var msgs []string
+				for _, ve := range valErrs {
+					msgs = append(msgs, ve.Error())
+				}
+				emit(StreamEvent{Type: "text", Text: fmt.Sprintf("计划 %s 校验未通过，已阻断：%s", p.ID, strings.Join(msgs, "；"))})
+			}
+			emit(StreamEvent{Type: "done"})
+			return nil
+		}
+
+		emit(StreamEvent{Type: "text", Text: r.scrubber.Scrub(reply)})
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}
@@ -287,4 +399,36 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 	})
 	emit(StreamEvent{Type: "done"})
 	return nil
+}
+
+type chatPlanAction struct {
+	Action   string      `json:"action"`
+	Project  string      `json:"project"`
+	Version  string      `json:"version"`
+	ParentID string      `json:"parentId,omitempty"`
+	Intent   plan.Intent `json:"intent"`
+}
+
+func parseChatPlanAction(raw string) (chatPlanAction, bool) {
+	candidate := extractJSONObject(raw)
+	if !strings.HasPrefix(strings.TrimSpace(candidate), "{") {
+		return chatPlanAction{}, false
+	}
+	var act chatPlanAction
+	if err := json.Unmarshal([]byte(candidate), &act); err != nil {
+		return chatPlanAction{}, false
+	}
+	if act.Action != "plan" && act.Action != "revise" {
+		return chatPlanAction{}, false
+	}
+	if act.Project == "" {
+		act.Project = act.Intent.Project
+	}
+	if act.Version == "" {
+		act.Version = act.Intent.Version
+	}
+	if act.Project == "" {
+		return chatPlanAction{}, false
+	}
+	return act, true
 }

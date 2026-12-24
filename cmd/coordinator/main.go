@@ -100,11 +100,8 @@ func main() {
 	agentRT := agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
 	agentRT.SetKnowledge(knowStore)
 
-	// 执行器：未配置模型时仍确保硬门控与回滚有效；若配置了模型则使用防注入 Verifier
-	var verifier executor.Verifier = agentRT.Verifier()
-	if chatModel == nil {
-		verifier = executor.PassThroughVerifier{}
-	}
+	// 执行器：始终使用带围栏的 Verifier；未配置模型或调用异常时一律兜底为 doubt 并停下回滚
+	verifier := agentRT.Verifier()
 	execEngine := executor.NewEngine(
 		mainDB, planStore, invMgr, chReg, prober, obsStore, verifier, scrubber, executor.NewEventBus(),
 		executor.Config{
@@ -113,12 +110,46 @@ func main() {
 			RollbackTimeout:      cfg.RollbackTimeout,
 		},
 	)
-	execEngine.SetHooks(knowStore.ExecutorHooks())
-	// 回填 executor 引用给只读工具集 read_run_log
+	// 回填 executor 引用给只读工具集 read_run_log 与项目互斥检查
 	readOnly = tools.NewReadOnlyToolset(invMgr, rbStore, prober, obsStore, chReg, planStore, execEngine, scrubber)
 	readOnly.SetKnowledge(knowStore)
+	actions.SetProjectBusyChecker(execEngine.IsProjectBusy)
 	agentRT = agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
 	agentRT.SetKnowledge(knowStore)
+
+	// 串联经验沉淀钩子与停下/失败后自动诊断闭环
+	knowHooks := knowStore.ExecutorHooks()
+	runDiagnosis := func(ctx context.Context, p *plan.Plan, phase, reason string) {
+		diag, err := agentRT.Diagnose(ctx, p.ID)
+		if err != nil {
+			log.Printf("diagnosis failed for plan %s (%s): %s", p.ID, phase, scrubber.Scrub(err.Error()))
+			return
+		}
+		log.Printf("diagnosis for plan %s (%s): %s", p.ID, phase, diag.Summary)
+		execEngine.Events().Publish(executor.Event{
+			Type:    "diagnosis",
+			PlanID:  p.ID,
+			Project: p.Project,
+			Phase:   phase,
+			Status:  string(p.Status),
+			Message: diag.Summary,
+		})
+	}
+	execEngine.SetHooks(executor.Hooks{
+		OnSucceeded: knowHooks.OnSucceeded,
+		OnHalted: func(ctx context.Context, p *plan.Plan, phase, reason string) {
+			if knowHooks.OnHalted != nil {
+				knowHooks.OnHalted(ctx, p, phase, reason)
+			}
+			runDiagnosis(ctx, p, phase, reason)
+		},
+		OnFailed: func(ctx context.Context, p *plan.Plan, phase, reason string) {
+			if knowHooks.OnFailed != nil {
+				knowHooks.OnFailed(ctx, p, phase, reason)
+			}
+			runDiagnosis(ctx, p, phase, reason)
+		},
+	})
 
 	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑
 	if recovered, err := execEngine.RecoverOnStartup(context.Background()); err != nil {
@@ -191,4 +222,7 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	if err := execEngine.Shutdown(shutdownCtx); err != nil {
+		log.Printf("executor shutdown timed out: %v", err)
+	}
 }

@@ -69,6 +69,12 @@ func (p *Prober) ProbeCell(ctx context.Context, cell inventory.CellView) CellRep
 		CheckedAt: time.Now().UTC(),
 	}
 
+	if err := inventory.ValidateVersionCmd(cell.Project.Probe.VersionCmd); err != nil {
+		report.Status = StatusUnknown
+		report.Error = "invalid probe.versionCmd: " + err.Error()
+		return report
+	}
+
 	ch, err := p.channels.ForServer(cell.Server)
 	if err != nil {
 		report.Status = StatusUnreachable

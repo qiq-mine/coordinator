@@ -11,6 +11,9 @@ import (
 // ErrProjectBusy 表示同一项目已有正在运行的执行。
 var ErrProjectBusy = errors.New("project already has a running execution")
 
+// ErrShuttingDown 表示协调端正在优雅停机，不再接收新的执行。
+var ErrShuttingDown = errors.New("coordinator is shutting down")
+
 const (
 	VerdictPass  = "pass"
 	VerdictFail  = "fail"
@@ -40,7 +43,14 @@ type Verifier interface {
 	Judge(ctx context.Context, req VerifyRequest) (Verdict, error)
 }
 
-// PassThroughVerifier 在无模型配置时对已通过硬门控的步骤返回 pass（仅用于离线测试/明确配置）。
+// DoubtVerifier 在未配置判定模型时一律返回 doubt，触发停下与回滚（生产默认安全兜底）。
+type DoubtVerifier struct{}
+
+func (DoubtVerifier) Judge(context.Context, VerifyRequest) (Verdict, error) {
+	return Verdict{Status: VerdictDoubt, Reason: "验证判定模型未配置，按安全策略兜底为 doubt"}, nil
+}
+
+// PassThroughVerifier 在无模型配置时对已通过硬门控的步骤返回 pass（仅用于显式测试替身，严禁作为生产默认）。
 type PassThroughVerifier struct{}
 
 func (PassThroughVerifier) Judge(context.Context, VerifyRequest) (Verdict, error) {

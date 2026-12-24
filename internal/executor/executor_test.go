@@ -343,6 +343,39 @@ func TestEngine_RollbackOnSHA256Fail_TimeoutIndependentCtx_AndVerifierFault(t *t
 		}
 	})
 
+	t.Run("nil verifier defaults to doubt and rolls back", func(t *testing.T) {
+		var rolledBack bool
+		eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+			if strings.Contains(cmd, "---VERSION---") {
+				return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+			}
+			if strings.Contains(cmd, "rollback") {
+				rolledBack = true
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		}, nil)
+
+		p := makeApprovedPlan(t, ps, "plan-nil-verifier", []plan.Wave{
+			{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+				Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+				Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			}}},
+		}, nil)
+
+		if err := eng.Execute(context.Background(), p.ID); err == nil {
+			t.Fatal("expected error when verifier is nil (doubt)")
+		}
+		if !rolledBack {
+			t.Fatal("expected rollback when verifier is nil")
+		}
+		got, _ := ps.Get(context.Background(), p.ID)
+		if got.Status != plan.StatusHalted {
+			t.Fatalf("status = %s, want halted", got.Status)
+		}
+	})
+
 	t.Run("first deploy rollback failure enters failed status", func(t *testing.T) {
 		eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
 			if strings.Contains(cmd, "---VERSION---") {
@@ -410,5 +443,203 @@ func TestEngine_RecoverOnStartup(t *testing.T) {
 	got, _ := ps.Get(context.Background(), p.ID)
 	if got.Status != plan.StatusHalted {
 		t.Fatalf("status = %s, want halted", got.Status)
+	}
+}
+
+func TestEngine_HaltsWhenConnectionSnapshotChangedAfterApproval(t *testing.T) {
+	cases := []struct {
+		name   string
+		target plan.TargetSnapshot
+		want   string
+	}{
+		{
+			name: "address changed",
+			target: plan.TargetSnapshot{
+				Server:     "gz-1",
+				Address:    "10.0.0.99",
+				OS:         "linux",
+				AccessType: "opencode",
+				AccessURL:  "http://10.0.0.99:4096",
+				Credential: "env:OC1",
+				Dir:        "/srv/portal",
+				Deploy:     []runbook.Step{{Name: "d", Run: "echo deploy"}},
+				Verify:     []runbook.Step{{Name: "v", Run: "echo verify"}},
+				Rollback:   []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			},
+			want: "address",
+		},
+		{
+			name: "access type changed",
+			target: plan.TargetSnapshot{
+				Server:     "gz-1",
+				Address:    "10.0.0.1",
+				OS:         "linux",
+				AccessType: "ssh",
+				AccessUser: "deploy",
+				Credential: "env:OC1",
+				Dir:        "/srv/portal",
+				Deploy:     []runbook.Step{{Name: "d", Run: "echo deploy"}},
+				Verify:     []runbook.Step{{Name: "v", Run: "echo verify"}},
+				Rollback:   []runbook.Step{{Name: "r", Run: "echo rollback"}},
+			},
+			want: "access.type",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			deployRan := false
+			eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+				if strings.Contains(cmd, "---VERSION---") {
+					return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+				}
+				if strings.Contains(cmd, "deploy") {
+					deployRan = true
+				}
+				return channel.ExecResult{ExitCode: 0}, nil
+			}, PassThroughVerifier{})
+
+			p := makeApprovedPlan(t, ps, "plan-conn-"+strings.ReplaceAll(tc.name, " ", "-"), []plan.Wave{
+				{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{tc.target}},
+			}, nil)
+
+			err := eng.Execute(context.Background(), p.ID)
+			if err == nil {
+				t.Fatalf("expected connection snapshot mismatch error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q should mention %q", err.Error(), tc.want)
+			}
+			if deployRan {
+				t.Fatalf("deploy must NOT run when connection snapshot disagrees with inventory")
+			}
+			got, _ := ps.Get(context.Background(), p.ID)
+			if got.Status != plan.StatusHalted {
+				t.Fatalf("status = %s, want halted", got.Status)
+			}
+			runs, err := eng.ListRuns(context.Background(), p.ID)
+			if err != nil || len(runs) == 0 {
+				t.Fatalf("expected run record with diagnostic reason, got runs=%v err=%v", runs, err)
+			}
+			if !strings.Contains(runs[0].Error, "快照不一致") {
+				t.Errorf("expected diagnostic reason in run error, got %q", runs[0].Error)
+			}
+		})
+	}
+}
+
+func TestEngine_ShutdownHaltsRunningPlanAndRejectsNew(t *testing.T) {
+	started := make(chan struct{})
+	eng, ps, _, _ := setupTestEnv(t, func(ctx context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "deploy-block") {
+			close(started)
+			<-ctx.Done()
+			return channel.ExecResult{ExitCode: -1, TimedOut: true}, ctx.Err()
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-shutdown", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "block", Run: "deploy-block"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	execDone := make(chan error, 1)
+	go func() {
+		execDone <- eng.Execute(context.Background(), p.ID)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for deploy to start")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := eng.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	<-execDone
+
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("status after shutdown = %s, want halted", got.Status)
+	}
+
+	// 停机后新执行必须被拒绝
+	if err := eng.Execute(context.Background(), p.ID); !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("expected ErrShuttingDown, got %v", err)
+	}
+}
+
+func TestEngine_DBProjectLockAcrossInstancesAndRecoveryProbe(t *testing.T) {
+	eng, ps, invMgr, cp := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	// 模拟另一个进程/实例已通过数据库持有 portal 的锁
+	if !eng.acquireProjectLockDB(context.Background(), "portal", "plan-other-instance") {
+		t.Fatal("failed to seed project lock")
+	}
+
+	eng2 := NewEngine(eng.db, ps, invMgr, cp, eng.prober, eng.obs, PassThroughVerifier{}, redact.NewScrubber(), NewEventBus(), Config{
+		StepDefaultTimeout:   2 * time.Second,
+		MinWatchdogThreshold: 1 * time.Second,
+		RollbackTimeout:      2 * time.Second,
+	})
+
+	busy, err := eng2.IsProjectBusy(context.Background(), "portal")
+	if err != nil || !busy {
+		t.Fatalf("expected eng2 to see portal as busy via DB lock, got busy=%v err=%v", busy, err)
+	}
+
+	p := makeApprovedPlan(t, ps, "plan-busy-db", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+		}}},
+	}, nil)
+
+	if err := eng2.Execute(context.Background(), p.ID); !errors.Is(err, ErrProjectBusy) {
+		t.Fatalf("expected ErrProjectBusy from DB lock, got %v", err)
+	}
+
+	// 将 plan-busy-db 置为 running 并模拟其持有锁，然后执行重启恢复
+	eng.releaseProjectLockDB("portal", "plan-other-instance")
+	eng.acquireProjectLockDB(context.Background(), "portal", p.ID)
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+
+	var diagCalled bool
+	eng2.SetHooks(Hooks{
+		OnHalted: func(_ context.Context, _ *plan.Plan, phase, _ string) {
+			if phase == "process_restarted" {
+				diagCalled = true
+			}
+		},
+	})
+	if _, err := eng2.RecoverOnStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !diagCalled {
+		t.Fatal("expected OnHalted (diagnosis hook) to be called on recovery")
+	}
+	busy, err = eng2.IsProjectBusy(context.Background(), "portal")
+	if err != nil || busy {
+		t.Fatalf("expected stale DB lock cleared after recovery, got busy=%v err=%v", busy, err)
 	}
 }

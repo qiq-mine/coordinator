@@ -71,7 +71,7 @@ export function subscribeEvents(onEvent: (ev: ExecutorEvent) => void): () => voi
       // ignore
     }
   };
-  for (const name of ['step', 'run_started', 'plan_succeeded', 'plan_halted', 'plan_failed']) {
+  for (const name of ['step', 'run_started', 'plan_succeeded', 'plan_halted', 'plan_failed', 'patrol_updated']) {
     es.addEventListener(name, handle);
   }
   return () => es.close();

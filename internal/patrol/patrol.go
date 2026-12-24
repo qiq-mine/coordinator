@@ -39,6 +39,7 @@ type Config struct {
 	Suggest        *suggest.Store
 	ActiveProjects func() map[string]bool
 	Enrich         EnrichFunc
+	OnUpdated      func(Summary)
 	Scrubber       *redact.Scrubber
 }
 
@@ -290,6 +291,9 @@ func (p *Patrol) RunOnce(ctx context.Context) (Summary, error) {
 		return sum, fmt.Errorf("patrol auto resolve: %w", err)
 	}
 	sum.Resolved = resolved
+	if p.cfg.OnUpdated != nil {
+		p.cfg.OnUpdated(sum)
+	}
 	return sum, nil
 }
 

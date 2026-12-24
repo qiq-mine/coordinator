@@ -166,6 +166,12 @@ func main() {
 		Suggest:        suggestStore,
 		ActiveProjects: execEngine.ActiveProjects,
 		Scrubber:       scrubber,
+		OnUpdated: func(sum patrol.Summary) {
+			execEngine.Events().Publish(executor.Event{
+				Type:    "patrol_updated",
+				Message: "巡检已完成并更新维护建议",
+			})
+		},
 		Enrich: func(ctx context.Context, cell inventory.CellView, rep probe.CellReport) []string {
 			inv, err := chReg.InvestigatorForServer(cell.Server)
 			if err != nil {

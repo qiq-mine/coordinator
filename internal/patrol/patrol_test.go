@@ -409,3 +409,38 @@ func TestPatrol_LogsErrorOnFailure(t *testing.T) {
 		t.Fatalf("expected patrol failure to be logged, got %q", buf.String())
 	}
 }
+
+func TestPatrol_InvokesOnUpdatedAfterSuggestPass(t *testing.T) {
+	inv := &inventory.Inventory{
+		Servers: []inventory.Server{
+			{Name: "srv-1", Address: "10.0.0.1", OS: "linux", Access: inventory.AccessSpec{Type: "ssh", User: "deploy", Credential: "env:K"}, Tags: []string{"正式"}},
+		},
+		Projects: []inventory.Project{
+			{Name: "portal", Type: "web", Repo: "r/portal", Branch: "main", Build: inventory.BuildSpec{Where: "ci", Artifact: "https://a/{{version}}"}, Verify: "smoke", HealthURL: "http://127.0.0.1:8080/healthz"},
+		},
+		Deployments: []inventory.Deployment{
+			{Project: "portal", Server: "srv-1", Dir: "/srv/portal", Port: 8080, Service: "portal", KeepReleases: 3},
+		},
+	}
+	ch := &fakeChannel{output: unhealthyOutput("v1.0.0", 20, "v1.0.0")}
+	mgr, prober, obs, sug := setupTestEnv(t, inv, &fakeChannelProvider{byServer: map[string]*fakeChannel{"srv-1": ch}})
+
+	var gotSum Summary
+	var called atomic.Int32
+	p := New(Config{
+		Inventory: mgr,
+		Prober:    prober,
+		Observe:   obs,
+		Suggest:   sug,
+		OnUpdated: func(sum Summary) {
+			gotSum = sum
+			called.Add(1)
+		},
+	})
+	if _, err := p.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if called.Load() != 1 || gotSum.Created != 1 {
+		t.Fatalf("expected OnUpdated called once with Created=1, got calls=%d sum=%+v", called.Load(), gotSum)
+	}
+}

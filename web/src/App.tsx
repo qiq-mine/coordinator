@@ -64,7 +64,7 @@ export function App() {
           return { ...prev, [ev.planId]: [...list, next] };
         });
       }
-      if (ev.type.startsWith('plan_') || ev.type === 'run_started') {
+      if (ev.type.startsWith('plan_') || ev.type === 'run_started' || ev.type === 'patrol_updated') {
         void refresh();
       }
     });

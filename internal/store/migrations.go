@@ -99,6 +99,35 @@ CREATE TABLE IF NOT EXISTS observations (
 CREATE INDEX IF NOT EXISTS idx_observations_cell_time ON observations(project, server, checked_at DESC);
 `,
 	},
+	{
+		version: 2,
+		name:    "add_suggestions_table",
+		sql: `
+CREATE TABLE IF NOT EXISTS suggestions (
+	id TEXT PRIMARY KEY,
+	dedupe_key TEXT NOT NULL UNIQUE,
+	kind TEXT NOT NULL,
+	project TEXT NOT NULL,
+	server TEXT NOT NULL DEFAULT '',
+	severity TEXT NOT NULL DEFAULT 'warning',
+	title TEXT NOT NULL,
+	detail TEXT NOT NULL DEFAULT '',
+	evidence_json TEXT NOT NULL DEFAULT '[]',
+	status TEXT NOT NULL,
+	count INTEGER NOT NULL DEFAULT 1,
+	consecutive_ok INTEGER NOT NULL DEFAULT 0,
+	plan_id TEXT NOT NULL DEFAULT '',
+	first_seen_at TEXT NOT NULL,
+	last_seen_at TEXT NOT NULL,
+	resolved_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_suggestions_status_updated ON suggestions(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_suggestions_dedupe_key ON suggestions(dedupe_key);
+`,
+	},
 }
 
 // Migrate 按版本号顺序执行未应用的 SQLite 迁移。

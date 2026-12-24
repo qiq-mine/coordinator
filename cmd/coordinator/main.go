@@ -16,12 +16,15 @@ import (
 	"github.com/qiq-mine/coordinator/internal/config"
 	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/observe"
+	"github.com/qiq-mine/coordinator/internal/patrol"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/probe"
 	"github.com/qiq-mine/coordinator/internal/redact"
 	"github.com/qiq-mine/coordinator/internal/runbook"
 	"github.com/qiq-mine/coordinator/internal/store"
+	"github.com/qiq-mine/coordinator/internal/suggest"
 	"github.com/qiq-mine/coordinator/internal/tools"
 	"github.com/qiq-mine/coordinator/internal/web"
 	webassets "github.com/qiq-mine/coordinator/web"
@@ -74,6 +77,8 @@ func main() {
 	chReg := channel.NewRegistry(creds, kh, scrubber, cfg.InvestigateMode)
 	prober := probe.NewProber(chReg, 30*time.Second)
 	obsStore := observe.NewStore(mainDB)
+	suggestStore := suggest.NewStore(mainDB)
+	knowStore := knowledge.NewStore(gitRepo, scrubber)
 	rbStore := runbook.NewStore(gitRepo)
 	planStore := plan.NewStore(mainDB)
 
@@ -89,8 +94,11 @@ func main() {
 	}
 
 	readOnly := tools.NewReadOnlyToolset(invMgr, rbStore, prober, obsStore, chReg, planStore, nil, scrubber)
+	readOnly.SetKnowledge(knowStore)
 	actions := tools.NewActionToolset(planStore)
+	actions.SetKnowledge(knowStore)
 	agentRT := agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
+	agentRT.SetKnowledge(knowStore)
 
 	// 执行器：未配置模型时仍确保硬门控与回滚有效；若配置了模型则使用防注入 Verifier
 	var verifier executor.Verifier = agentRT.Verifier()
@@ -105,9 +113,12 @@ func main() {
 			RollbackTimeout:      cfg.RollbackTimeout,
 		},
 	)
+	execEngine.SetHooks(knowStore.ExecutorHooks())
 	// 回填 executor 引用给只读工具集 read_run_log
 	readOnly = tools.NewReadOnlyToolset(invMgr, rbStore, prober, obsStore, chReg, planStore, execEngine, scrubber)
+	readOnly.SetKnowledge(knowStore)
 	agentRT = agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
+	agentRT.SetKnowledge(knowStore)
 
 	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑
 	if recovered, err := execEngine.RecoverOnStartup(context.Background()); err != nil {
@@ -115,6 +126,27 @@ func main() {
 	} else if len(recovered) > 0 {
 		log.Printf("recovered %d interrupted plans to halted(process_restarted): %v", len(recovered), recovered)
 	}
+
+	patrolScheduler := patrol.New(patrol.Config{
+		Interval:       cfg.PatrolInterval,
+		Inventory:      invMgr,
+		Prober:         prober,
+		Observe:        obsStore,
+		Suggest:        suggestStore,
+		ActiveProjects: execEngine.ActiveProjects,
+		Scrubber:       scrubber,
+		Enrich: func(ctx context.Context, cell inventory.CellView, rep probe.CellReport) []string {
+			inv, err := chReg.InvestigatorForServer(cell.Server)
+			if err != nil {
+				return nil
+			}
+			report, err := inv.Investigate(ctx, "巡检发现不健康："+rep.ServiceStatus)
+			if err != nil {
+				return nil
+			}
+			return report.Evidence
+		},
+	})
 
 	// 内嵌前端静态资源
 	staticFS, err := webassets.DistFS()
@@ -131,6 +163,8 @@ func main() {
 		Plans:         planStore,
 		Executor:      execEngine,
 		Agents:        agentRT,
+		Suggestions:   suggestStore,
+		Patrol:        patrolScheduler,
 		StaticFS:      staticFS,
 	})
 
@@ -142,6 +176,8 @@ func main() {
 	// 优雅停机
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+
+	go patrolScheduler.Start(sigCtx)
 
 	go func() {
 		log.Printf("coordinator listening on http://%s (investigate=%s)", cfg.ListenAddr, cfg.InvestigateMode)

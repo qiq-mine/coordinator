@@ -1,0 +1,171 @@
+package channel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/redact"
+)
+
+func TestOpencodeInvestigator_RequiresReadOnlyAccount(t *testing.T) {
+	srv := inventory.Server{
+		Name:   "gz-int-1",
+		OS:     "linux",
+		Access: inventory.AccessSpec{Type: "opencode", URL: "http://127.0.0.1:4096", Credential: "env:OC"},
+	}
+	if _, err := NewOpencodeInvestigator(srv, "pw", nil, redact.NewScrubber()); !errors.Is(err, ErrReadOnlyAccountRequired) {
+		t.Fatalf("expected ErrReadOnlyAccountRequired when readOnlyAccount=false, got %v", err)
+	}
+}
+
+func TestOpencodeInvestigator_AutoDeniesPermission_CleansSession_ScrubsReport(t *testing.T) {
+	var mu sync.Mutex
+	var deniedIDs []string
+	var deletedIDs []string
+	var receivedDenyBody string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/session":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"sess-ro-1"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-ro-1/message":
+			w.Header().Set("Content-Type", "application/json")
+			longText := strings.Repeat("log line ok\n", 150) + "leaked=sk-1234567890abcdef"
+			resp, _ := json.Marshal(map[string]any{
+				"parts": []map[string]string{{"type": "text", "text": longText}},
+				"permissions": []map[string]string{
+					{"id": "perm-1", "permission": "edit", "resource": "/etc/passwd"},
+				},
+			})
+			_, _ = w.Write(resp)
+		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-ro-1/permissions/perm-1":
+			var body struct {
+				Response string `json:"response"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			deniedIDs = append(deniedIDs, "perm-1")
+			receivedDenyBody = body.Response
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && r.URL.Path == "/session/sess-ro-1":
+			mu.Lock()
+			deletedIDs = append(deletedIDs, "sess-ro-1")
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	srv := inventory.Server{
+		Name: "gz-int-1",
+		OS:   "linux",
+		Access: inventory.AccessSpec{
+			Type:            "opencode",
+			URL:             ts.URL,
+			Credential:      "env:OC",
+			ReadOnlyAccount: true,
+		},
+	}
+
+	inv, err := NewOpencodeInvestigator(srv, "secret-oc-pw", ts.Client(), redact.NewScrubber())
+	if err != nil {
+		t.Fatalf("NewOpencodeInvestigator: %v", err)
+	}
+
+	rep, err := inv.Investigate(context.Background(), "查看 portal 为何 502")
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+	if rep.Mode != "opencode" {
+		t.Fatalf("mode = %q, want opencode", rep.Mode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deniedIDs) != 1 || deniedIDs[0] != "perm-1" || receivedDenyBody != "deny" {
+		t.Fatalf("expected auto-deny of perm-1 with response=deny, got ids=%v body=%q", deniedIDs, receivedDenyBody)
+	}
+	if len(deletedIDs) != 1 || deletedIDs[0] != "sess-ro-1" {
+		t.Fatalf("expected session cleanup DELETE /session/sess-ro-1, got %v", deletedIDs)
+	}
+
+	if strings.Contains(rep.Summary, "sk-1234567890abcdef") {
+		t.Fatalf("expected secret scrubbed from summary")
+	}
+	if !strings.Contains(rep.Summary, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in summary, got tail: %q", rep.Summary[max(0, len(rep.Summary)-80):])
+	}
+	if lines := strings.Count(rep.Summary, "\n") + 1; lines > maxInvestigateReportLines {
+		t.Fatalf("expected summary truncated to <= %d lines, got %d", maxInvestigateReportLines, lines)
+	}
+	if len(rep.Evidence) < 2 || !strings.Contains(rep.Evidence[0], "auto-denied permission id=perm-1") {
+		t.Fatalf("expected auto-denied permission recorded in evidence, got %+v", rep.Evidence)
+	}
+}
+
+func TestRegistry_InvestigatorSelection(t *testing.T) {
+	scrubber := redact.NewScrubber()
+	creds := NewCredentialResolver(scrubber)
+	t.Setenv("OC_PW", "pw-123456")
+
+	roSrv := inventory.Server{
+		Name: "gz-ro",
+		OS:   "linux",
+		Access: inventory.AccessSpec{
+			Type:            "opencode",
+			URL:             "http://127.0.0.1:4096",
+			Credential:      "env:OC_PW",
+			ReadOnlyAccount: true,
+		},
+	}
+	noROSrv := inventory.Server{
+		Name: "gz-norotag",
+		OS:   "linux",
+		Access: inventory.AccessSpec{
+			Type:            "opencode",
+			URL:             "http://127.0.0.1:4096",
+			Credential:      "env:OC_PW",
+			ReadOnlyAccount: false,
+		},
+	}
+
+	// allowlist 模式始终返回 AllowlistInvestigator
+	regAllow := NewRegistry(creds, nil, scrubber, "allowlist")
+	got, err := regAllow.InvestigatorForServer(roSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.(*AllowlistInvestigator); !ok {
+		t.Fatalf("allowlist mode should return AllowlistInvestigator, got %T", got)
+	}
+
+	// opencode 模式 + readOnlyAccount=true -> OpencodeInvestigator
+	regOC := NewRegistry(creds, nil, scrubber, "opencode")
+	got, err = regOC.InvestigatorForServer(roSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.(*OpencodeInvestigator); !ok {
+		t.Fatalf("opencode mode with readOnlyAccount=true should return OpencodeInvestigator, got %T", got)
+	}
+
+	// opencode 模式 + readOnlyAccount=false -> 保持 AllowlistInvestigator
+	got, err = regOC.InvestigatorForServer(noROSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.(*AllowlistInvestigator); !ok {
+		t.Fatalf("opencode mode without readOnlyAccount should fall back to AllowlistInvestigator, got %T", got)
+	}
+}

@@ -52,8 +52,21 @@ func (r *Registry) InvestigatorForServer(srv inventory.Server) (Investigator, er
 	switch r.investigateMode {
 	case "disabled":
 		return DisabledInvestigator{}, nil
-	case "allowlist", "opencode":
-		// A 段默认走协调端硬校验的只读命令白名单；opencode 智能体模式在 B 段按 V4 结论启用。
+	case "opencode":
+		// 仅当显式配置 COORDINATOR_INVESTIGATE_MODE=opencode 且目标机满足只读账号前置条件时切换为 OpencodeInvestigator。
+		if srv.Access.Type == "opencode" && srv.Access.ReadOnlyAccount {
+			secret, err := r.creds.Resolve(srv.Access.Credential)
+			if err != nil {
+				return nil, err
+			}
+			return NewOpencodeInvestigator(srv, secret, r.httpClient, r.scrubber)
+		}
+		ch, err := r.ForServer(srv)
+		if err != nil {
+			return nil, err
+		}
+		return NewAllowlistInvestigator(ch, srv.OS, r.scrubber, nil), nil
+	case "allowlist":
 		ch, err := r.ForServer(srv)
 		if err != nil {
 			return nil, err

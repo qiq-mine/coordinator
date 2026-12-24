@@ -194,3 +194,26 @@ export interface ExecutorEvent {
   message?: string;
   timestamp: string;
 }
+
+export type SuggestionStatus = 'open' | 'dismissed' | 'planned' | 'resolved';
+
+export interface Suggestion {
+  id: string;
+  dedupeKey: string;
+  kind: 'unreachable' | 'unhealthy' | 'disk_high' | 'version_drift' | 'old_releases' | string;
+  project: string;
+  server?: string;
+  severity: 'error' | 'warning' | 'info' | string;
+  title: string;
+  detail: string;
+  evidence: string[];
+  status: SuggestionStatus;
+  count: number;
+  consecutiveOk: number;
+  planId?: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  resolvedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}

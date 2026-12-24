@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/qiq-mine/coordinator/internal/executor"
+	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/redact"
 )
 
@@ -14,6 +15,12 @@ import (
 type ModelVerifier struct {
 	model    ChatModel
 	scrubber *redact.Scrubber
+	know     *knowledge.Store
+}
+
+// SetKnowledge 注入经验沉淀 Store，判定时按上限注入项目 15 条 + 机器 10 条历史经验。
+func (v *ModelVerifier) SetKnowledge(k *knowledge.Store) {
+	v.know = k
 }
 
 // NewModelVerifier 创建验证判定智能体适配器。
@@ -51,6 +58,11 @@ func (v *ModelVerifier) Judge(ctx context.Context, req executor.VerifyRequest) (
 		req.Project, req.WaveName, req.Server, req.Criteria, req.ExitCode,
 		WrapUntrustedObservation(req.Output, v.scrubber),
 	)
+	if v.know != nil {
+		if kctx := v.know.FormatContext(req.Project, []string{req.Server}); kctx != "" {
+			userPrompt += "\n\n历史经验：\n" + kctx
+		}
+	}
 
 	resp, err := v.model.Complete(ctx, sysPrompt, userPrompt)
 	if err != nil {

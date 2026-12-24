@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/qiq-mine/coordinator/internal/auth"
+	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/plan"
 )
 
@@ -16,11 +17,28 @@ var ErrAmbiguousPendingPlan = errors.New("multiple pending plans exist; please s
 // 所有方法均只从 context.Context 校验 auth.Principal，严禁接收口令或自由填写的 hash 参数。
 type ActionToolset struct {
 	plans *plan.Store
+	know  *knowledge.Store
 }
 
 // NewActionToolset 创建受鉴权动作工具集。
 func NewActionToolset(plans *plan.Store) *ActionToolset {
 	return &ActionToolset{plans: plans}
+}
+
+// SetKnowledge 注入经验沉淀 Store（用于受鉴权的「记一下」note 工具）。
+func (a *ActionToolset) SetKnowledge(k *knowledge.Store) {
+	a.know = k
+}
+
+// Note 记录一条人工经验（"记一下"），强制要求 ctx 携带已认证 auth.Principal。
+func (a *ActionToolset) Note(ctx context.Context, scope, name, text string) error {
+	if _, err := auth.RequireAuthenticated(ctx); err != nil {
+		return err
+	}
+	if a.know == nil {
+		return fmt.Errorf("knowledge store not configured")
+	}
+	return a.know.Append(ctx, scope, name, text, "manual")
 }
 
 // ApprovePlan 从数据库锁定快照读取 hash 并批准计划。

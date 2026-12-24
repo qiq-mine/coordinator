@@ -10,6 +10,7 @@ import (
 	"github.com/qiq-mine/coordinator/internal/channel"
 	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/observe"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/probe"
@@ -28,8 +29,22 @@ type ReadOnlyToolset struct {
 	channels *channel.Registry
 	plans    *plan.Store
 	exec     *executor.Engine
+	know     *knowledge.Store
 	scrubber *redact.Scrubber
 	client   *http.Client
+}
+
+// SetKnowledge 注入经验沉淀 Store（用于 read_knowledge 只读查询）。
+func (t *ReadOnlyToolset) SetKnowledge(k *knowledge.Store) {
+	t.know = k
+}
+
+// ReadKnowledge 读取项目或机器最近 limit 条经验（默认项目 15 条、机器 10 条）。
+func (t *ReadOnlyToolset) ReadKnowledge(scope, name string, limit int) ([]knowledge.Entry, error) {
+	if t.know == nil {
+		return []knowledge.Entry{}, nil
+	}
+	return t.know.ReadRecent(scope, name, limit)
 }
 
 // NewReadOnlyToolset 创建只读工具集。

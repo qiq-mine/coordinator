@@ -55,6 +55,9 @@ func TestActionToolset_AuthAndAmbiguity(t *testing.T) {
 	if err := actions.RejectPlan(ctx, "plan-a", "no"); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized on reject, got %v", err)
 	}
+	if err := actions.Note(ctx, "projects", "portal", "记一条"); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on note, got %v", err)
+	}
 
 	// 多份待批计划未指定 ID 报歧义
 	if _, err := actions.ApprovePlan(authCtx, ""); !errors.Is(err, ErrAmbiguousPendingPlan) {

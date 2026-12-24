@@ -13,9 +13,11 @@ import (
 	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/observe"
+	"github.com/qiq-mine/coordinator/internal/patrol"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/probe"
 	"github.com/qiq-mine/coordinator/internal/redact"
+	"github.com/qiq-mine/coordinator/internal/suggest"
 )
 
 // Server 提供 coordinator HTTP API、SSE 与静态前端托管。
@@ -28,6 +30,8 @@ type Server struct {
 	plans    *plan.Store
 	exec     *executor.Engine
 	agents   *agents.Runtime
+	suggest  *suggest.Store
+	patrol   *patrol.Patrol
 	staticFS fs.FS
 	mux      *http.ServeMux
 }
@@ -42,6 +46,8 @@ type Config struct {
 	Plans         *plan.Store
 	Executor      *executor.Engine
 	Agents        *agents.Runtime
+	Suggestions   *suggest.Store
+	Patrol        *patrol.Patrol
 	StaticFS      fs.FS
 }
 
@@ -60,6 +66,8 @@ func NewServer(cfg Config) *Server {
 		plans:    cfg.Plans,
 		exec:     cfg.Executor,
 		agents:   cfg.Agents,
+		suggest:  cfg.Suggestions,
+		patrol:   cfg.Patrol,
 		staticFS: cfg.StaticFS,
 		mux:      http.NewServeMux(),
 	}
@@ -81,6 +89,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/plans/{id}/runs", s.handlePlanRuns)
 	s.mux.HandleFunc("GET /api/runs/{runID}/steps", s.handleRunSteps)
 	s.mux.HandleFunc("GET /api/known-hosts", s.handleListKnownHosts)
+	s.mux.HandleFunc("GET /api/suggestions", s.handleListSuggestions)
 	s.mux.HandleFunc("GET /api/events", s.handleEventsSSE)
 
 	// 写接口（统一 RequireToken 中间件）
@@ -89,6 +98,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/plans/{id}/reject", s.guard.RequireToken(s.handleRejectPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/cancel", s.guard.RequireToken(s.handleCancelPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/resolve", s.guard.RequireToken(s.handleResolvePlan))
+	s.mux.HandleFunc("POST /api/suggestions/{id}/dismiss", s.guard.RequireToken(s.handleDismissSuggestion))
+	s.mux.HandleFunc("POST /api/suggestions/{id}/plan", s.guard.RequireToken(s.handlePlanSuggestion))
 	s.mux.HandleFunc("DELETE /api/known-hosts/{host}", s.guard.RequireToken(s.handleResetKnownHost))
 
 	// 静态前端托管（SPA 回退到 index.html）
@@ -127,12 +138,18 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	if s.exec != nil {
 		active = s.exec.ActiveProjects()
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"status":          "ok",
 		"inventoryLoaded": invLoaded,
 		"activeProjects":  active,
 		"timestamp":       time.Now().UTC(),
-	})
+	}
+	if s.patrol != nil {
+		if lr := s.patrol.LastRun(); !lr.IsZero() {
+			payload["lastPatrolAt"] = lr.Format(time.RFC3339)
+		}
+	}
+	s.writeJSON(w, http.StatusOK, payload)
 }
 
 type matrixCellDTO struct {
@@ -365,6 +382,75 @@ func (s *Server) handleResolvePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _ := s.plans.Get(r.Context(), id)
 	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
+}
+
+func (s *Server) handleListSuggestions(w http.ResponseWriter, r *http.Request) {
+	if s.suggest == nil {
+		s.writeJSON(w, http.StatusOK, map[string]any{"suggestions": []suggest.Suggestion{}})
+		return
+	}
+	status := suggest.Status(strings.TrimSpace(r.URL.Query().Get("status")))
+	list, err := s.suggest.List(r.Context(), status, 100)
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"suggestions": list})
+}
+
+func (s *Server) handleDismissSuggestion(w http.ResponseWriter, r *http.Request) {
+	if s.suggest == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "suggestions store not configured"})
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.suggest.Transition(r.Context(), id, suggest.StatusDismissed, ""); err != nil {
+		status := http.StatusInternalServerError
+		if err == suggest.ErrNotFound {
+			status = http.StatusNotFound
+		}
+		s.writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	item, err := s.suggest.Get(r.Context(), id)
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) handlePlanSuggestion(w http.ResponseWriter, r *http.Request) {
+	if s.suggest == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "suggestions store not configured"})
+		return
+	}
+	id := r.PathValue("id")
+	var body struct {
+		PlanID string `json:"planId"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := s.suggest.Transition(r.Context(), id, suggest.StatusPlanned, body.PlanID); err != nil {
+		status := http.StatusInternalServerError
+		if err == suggest.ErrNotFound {
+			status = http.StatusNotFound
+		}
+		s.writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	item, err := s.suggest.Get(r.Context(), id)
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	prompt := "请根据维护建议出计划：" + item.Title
+	if item.Detail != "" {
+		prompt += "（" + item.Detail + "）"
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"suggestion": item,
+		"prompt":     prompt,
+	})
 }
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {

@@ -55,7 +55,7 @@ export const api = {
       method: 'POST',
     }, true),
   planSuggestion: (id: string, planId?: string) =>
-    request<{ suggestion: Suggestion; prompt: string }>(`/api/suggestions/${encodeURIComponent(id)}/plan`, {
+    request<{ suggestion: Suggestion; plan?: PlanCardView; prompt: string }>(`/api/suggestions/${encodeURIComponent(id)}/plan`, {
       method: 'POST',
       body: JSON.stringify(planId ? { planId } : {}),
     }, true),

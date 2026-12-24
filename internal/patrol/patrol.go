@@ -3,6 +3,7 @@ package patrol
 import (
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"strings"
@@ -38,12 +39,14 @@ type Config struct {
 	Suggest        *suggest.Store
 	ActiveProjects func() map[string]bool
 	Enrich         EnrichFunc
+	OnUpdated      func(Summary)
 	Scrubber       *redact.Scrubber
 }
 
 // Patrol 负责定时只读巡检与维护建议生成（严禁执行任何修改目标机器的操作）。
 type Patrol struct {
 	cfg     Config
+	runMu   sync.Mutex
 	mu      sync.Mutex
 	lastRun time.Time
 }
@@ -66,8 +69,14 @@ func (p *Patrol) LastRun() time.Time {
 	return p.lastRun
 }
 
-// Start 按 Interval 定时运行巡检，直到 ctx 取消。
+// Start 启动后立即执行一次巡检，然后按 Interval 定时运行，直到 ctx 取消。
+// 同一时刻仅允许一轮巡检执行，单轮失败会记录脱敏日志而不会静默丢弃。
 func (p *Patrol) Start(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	p.runAndLog(ctx)
+
 	ticker := time.NewTicker(p.cfg.Interval)
 	defer ticker.Stop()
 	for {
@@ -75,8 +84,14 @@ func (p *Patrol) Start(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = p.RunOnce(ctx)
+			p.runAndLog(ctx)
 		}
+	}
+}
+
+func (p *Patrol) runAndLog(ctx context.Context) {
+	if _, err := p.RunOnce(ctx); err != nil {
+		log.Printf("patrol run failed: %s", p.cfg.Scrubber.Scrub(err.Error()))
 	}
 }
 
@@ -86,6 +101,9 @@ func (p *Patrol) Start(ctx context.Context) {
 // 3. 检测 unreachable、unhealthy、disk_high(>90%)、非灰度多机 version_drift、old_releases(>keepReleases)；
 // 4. 对连续 2 次巡检恢复正常的建议自动置 resolved。
 func (p *Patrol) RunOnce(ctx context.Context) (Summary, error) {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+
 	sum := Summary{StartedAt: time.Now().UTC()}
 	defer func() {
 		sum.FinishedAt = time.Now().UTC()
@@ -273,6 +291,9 @@ func (p *Patrol) RunOnce(ctx context.Context) (Summary, error) {
 		return sum, fmt.Errorf("patrol auto resolve: %w", err)
 	}
 	sum.Resolved = resolved
+	if p.cfg.OnUpdated != nil {
+		p.cfg.OnUpdated(sum)
+	}
 	return sum, nil
 }
 

@@ -3,9 +3,11 @@ package agents
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/qiq-mine/coordinator/internal/channel"
 	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/probe"
 	"github.com/qiq-mine/coordinator/internal/redact"
@@ -410,5 +413,276 @@ deployments:
 	}
 	if card.Artifact.URL != ts.URL+"/artifacts/portal-v2.0.0.tar.gz" || card.Artifact.SHA256 != sha || card.Artifact.Size != 4096 || card.Artifact.Source != "ci" {
 		t.Fatalf("unexpected resolved artifact: %+v", card.Artifact)
+	}
+}
+
+func setupAgentsGitRepo(t *testing.T) (string, *inventory.GitRepo) {
+	t.Helper()
+	root := t.TempDir()
+	bare := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	run(root, "init", "--bare", bare)
+	run(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+	run(root, "clone", bare, work)
+	run(work, "checkout", "-b", "main")
+	run(work, "config", "user.name", "Test")
+	run(work, "config", "user.email", "test@example.com")
+	run(work, "commit", "--allow-empty", "-m", "init")
+	run(work, "push", "-u", "origin", "main")
+	return work, inventory.NewGitRepo(work, bare, "main", "", redact.NewScrubber())
+}
+
+func TestChatStream_NoteRequiresAuthAndWritesKnowledge(t *testing.T) {
+	dir, repo := setupAgentsGitRepo(t)
+
+	db, err := store.Open(filepath.Join(dir, "agents.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-prod-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments: []
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	knowStore := knowledge.NewStore(repo, redact.NewScrubber())
+	ps := plan.NewStore(db)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
+	ac := tools.NewActionToolset(ps)
+	ac.SetKnowledge(knowStore)
+	rt := NewRuntime(nil, ro, ac, invMgr, nil, ps, redact.NewScrubber())
+	rt.SetKnowledge(knowStore)
+
+	// 1. 未认证发送「记一下」必须拒绝且不落盘
+	if err := rt.ChatStream(context.Background(), "记一下 项目 portal 未授权写入", nil); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "knowledge", "projects", "portal.md")); !os.IsNotExist(err) {
+		t.Fatalf("unauthorized note must not create knowledge file")
+	}
+
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.1", Authenticated: true})
+
+	// 2. 已认证写入项目经验
+	if err := rt.ChatStream(authCtx, "记一下 项目 portal 发布前先预热缓存", nil); err != nil {
+		t.Fatalf("authenticated project note failed: %v", err)
+	}
+	projData, err := os.ReadFile(filepath.Join(dir, "knowledge", "projects", "portal.md"))
+	if err != nil {
+		t.Fatalf("expected project knowledge file: %v", err)
+	}
+	if !strings.Contains(string(projData), "发布前先预热缓存") {
+		t.Fatalf("project knowledge content missing note: %s", string(projData))
+	}
+
+	// 3. 已认证写入机器经验（支持直接识别已知机器名）
+	if err := rt.ChatStream(authCtx, "记一下 gz-prod-1：磁盘根分区空间偏紧", nil); err != nil {
+		t.Fatalf("authenticated server note failed: %v", err)
+	}
+	srvData, err := os.ReadFile(filepath.Join(dir, "knowledge", "servers", "gz-prod-1.md"))
+	if err != nil {
+		t.Fatalf("expected server knowledge file: %v", err)
+	}
+	if !strings.Contains(string(srvData), "磁盘根分区空间偏紧") {
+		t.Fatalf("server knowledge content missing note: %s", string(srvData))
+	}
+}
+
+func TestDiagnose_WritesProjectAndServerKnowledge(t *testing.T) {
+	dir, repo := setupAgentsGitRepo(t)
+	db, err := store.Open(filepath.Join(dir, "diag.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-prod-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-prod-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	knowStore := knowledge.NewStore(repo, redact.NewScrubber())
+	ps := plan.NewStore(db)
+	p := &plan.Plan{
+		ID:      "plan-diag-1",
+		Project: "portal",
+		Ref:     "v1",
+		Version: "v1",
+		Impact:  plan.Impact{EstimatedDuration: time.Minute},
+	}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv1.0.0\n---DISK---\n95\n---SERVICE---\nactive\n---HEALTH---\n500\n---RELEASES---\nv1.0.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, prober, nil, nil, ps, nil, redact.NewScrubber())
+	ro.SetKnowledge(knowStore)
+	ac := tools.NewActionToolset(ps)
+	rt := NewRuntime(&fakeModel{reply: "磁盘使用率 95% 导致服务异常"}, ro, ac, invMgr, nil, ps, redact.NewScrubber())
+	rt.SetKnowledge(knowStore)
+
+	rep, err := rt.Diagnose(context.Background(), p.ID)
+	if err != nil {
+		t.Fatalf("Diagnose failed: %v", err)
+	}
+	if !strings.Contains(rep.Summary, "磁盘使用率 95%") {
+		t.Fatalf("unexpected diagnosis summary: %s", rep.Summary)
+	}
+
+	projData, err := os.ReadFile(filepath.Join(dir, "knowledge", "projects", "portal.md"))
+	if err != nil {
+		t.Fatalf("expected project knowledge file: %v", err)
+	}
+	if !strings.Contains(string(projData), "诊断结论：磁盘使用率 95%") {
+		t.Fatalf("project knowledge missing diagnosis: %s", string(projData))
+	}
+
+	srvData, err := os.ReadFile(filepath.Join(dir, "knowledge", "servers", "gz-prod-1.md"))
+	if err != nil {
+		t.Fatalf("expected server knowledge file: %v", err)
+	}
+	if !strings.Contains(string(srvData), "诊断结论：磁盘使用率 95%") {
+		t.Fatalf("server knowledge missing diagnosis: %s", string(srvData))
+	}
+}
+
+func TestPlanning_InjectsBoundedKnowledgeContext(t *testing.T) {
+	dir, repo := setupAgentsGitRepo(t)
+	db, err := store.Open(filepath.Join(dir, "kctx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-prod-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-prod-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	knowStore := knowledge.NewStore(repo, redact.NewScrubber())
+
+	// 写入超过上限的项目经验（20 条，上限 15）与机器经验（14 条，上限 10）
+	var projLines, srvLines strings.Builder
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&projLines, "2026-12-25 [manual] proj-note-%02d\n", i)
+	}
+	for i := 1; i <= 14; i++ {
+		fmt.Fprintf(&srvLines, "2026-12-25 [manual] srv-note-%02d\n", i)
+	}
+	if err := repo.WriteFile("knowledge/projects/portal.md", []byte(projLines.String())); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.WriteFile("knowledge/servers/gz-prod-1.md", []byte(srvLines.String())); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &fakeModel{reply: "好的，已了解历史经验"}
+	ps := plan.NewStore(db)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
+	ac := tools.NewActionToolset(ps)
+	rt := NewRuntime(m, ro, ac, invMgr, nil, ps, redact.NewScrubber())
+	rt.SetKnowledge(knowStore)
+
+	if err := rt.ChatStream(context.Background(), "发一下 portal 新版本", nil); err != nil {
+		t.Fatalf("ChatStream failed: %v", err)
+	}
+	if strings.Contains(m.got, "proj-note-05") || !strings.Contains(m.got, "proj-note-06") || !strings.Contains(m.got, "proj-note-20") {
+		t.Fatalf("expected project knowledge capped to last 15 entries (06..20), got:\n%s", m.got)
+	}
+	if strings.Contains(m.got, "srv-note-04") || !strings.Contains(m.got, "srv-note-05") || !strings.Contains(m.got, "srv-note-14") {
+		t.Fatalf("expected server knowledge capped to last 10 entries (05..14), got:\n%s", m.got)
 	}
 }

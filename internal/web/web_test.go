@@ -15,10 +15,13 @@ import (
 	"time"
 
 	"github.com/qiq-mine/coordinator/internal/agents"
+	"github.com/qiq-mine/coordinator/internal/channel"
 	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/plan"
+	"github.com/qiq-mine/coordinator/internal/probe"
 	"github.com/qiq-mine/coordinator/internal/redact"
+	"github.com/qiq-mine/coordinator/internal/runbook"
 	"github.com/qiq-mine/coordinator/internal/store"
 	"github.com/qiq-mine/coordinator/internal/suggest"
 	"github.com/qiq-mine/coordinator/internal/tools"
@@ -275,24 +278,30 @@ func TestSuggestionsAPI_PublicReadAndProtectedWrites(t *testing.T) {
 		t.Fatalf("expected 401 for unauthenticated dismiss, got %d", rec.Code)
 	}
 
-	// 带口令 plan -> 200 并返回 prompt
+	// 未带口令 plan -> 401
+	req = httptest.NewRequest(http.MethodPost, "/api/suggestions/"+id+"/plan", bytes.NewReader([]byte(`{}`)))
+	req.RemoteAddr = "10.0.0.21:1111"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated plan, got %d", rec.Code)
+	}
+
+	// 未配置模型时带口令 plan -> 422，且建议必须保持 open
 	req = httptest.NewRequest(http.MethodPost, "/api/suggestions/"+id+"/plan", bytes.NewReader([]byte(`{}`)))
 	req.RemoteAddr = "10.0.0.21:1111"
 	req.Header.Set("Authorization", "Bearer secret-operator-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("plan suggestion = %d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 when model not configured, got %d body=%s", rec.Code, rec.Body.String())
 	}
-	var planned struct {
-		Suggestion suggest.Suggestion `json:"suggestion"`
-		Prompt     string             `json:"prompt"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &planned); err != nil {
+	stillOpen, err := ss.Get(context.Background(), id)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if planned.Suggestion.Status != suggest.StatusPlanned || planned.Prompt == "" {
-		t.Fatalf("unexpected planned response: %+v", planned)
+	if stillOpen.Status != suggest.StatusOpen || stillOpen.PlanID != "" {
+		t.Fatalf("suggestion must remain open on planning failure, got %+v", stillOpen)
 	}
 
 	// 带口令 dismiss -> 200
@@ -303,5 +312,143 @@ func TestSuggestionsAPI_PublicReadAndProtectedWrites(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("dismiss suggestion = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+type stubChatModel struct {
+	reply string
+	err   error
+}
+
+func (m *stubChatModel) Complete(_ context.Context, _, _ string) (string, error) {
+	return m.reply, m.err
+}
+
+type fakeWebProbeChannel struct{ out string }
+
+func (f fakeWebProbeChannel) Exec(context.Context, string, time.Duration) (channel.ExecResult, error) {
+	return channel.ExecResult{Output: f.out, ExitCode: 0}, nil
+}
+
+type fakeWebProbeProvider struct{ ch channel.Channel }
+
+func (f fakeWebProbeProvider) ForServer(inventory.Server) (channel.Channel, error) { return f.ch, nil }
+
+func TestPlanSuggestion_GeneratesPlanOrKeepsOpen(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "sug_plan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+
+	invYAML := `servers:
+  - name: gz-prod-1
+    os: linux
+    address: 10.0.0.1
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:SSH_KEY
+    tags: [正式]
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-prod-1
+    dir: /opt/portal
+    port: 8080
+    service: portal
+    keepReleases: 3
+`
+	rbMD := "# portal\n\n```yaml coordinator-runbook\nos:\n  linux:\n    deploy:\n      - name: switch\n        run: \"echo deploy {{version}}\"\n    verify:\n      - name: health\n        run: \"echo ok\"\n    rollback:\n      - name: restore\n        run: \"echo rollback\"\n```\n"
+	if err := os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(rbMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rbStore := runbook.NewStore(repo)
+	ps := plan.NewStore(db)
+	ss := suggest.NewStore(db)
+	prober := probe.NewProber(fakeWebProbeProvider{ch: fakeWebProbeChannel{
+		out: "---VERSION---\nv1.0.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.0.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, prober, nil, nil, ps, nil, redact.NewScrubber())
+	ac := tools.NewActionToolset(ps)
+
+	validReply := `{"action":"plan","project":"portal","version":"v1.2.3","intent":{"title":"修复 portal 健康检查","request":"据此出计划","project":"portal","ref":"v1.2.3","version":"v1.2.3","waves":[{"name":"波次1","servers":["gz-prod-1"],"criteria":"健康检查通过"}],"failurePlan":{"stopAt":"波次1失败即停","rollbackTo":"上一版"},"risks":["在正式机现场构建（build.where=target）"],"uncertainties":["无"],"impact":{"estimatedDuration":60000000000,"downtime":false,"downtimeNote":"无"}}}`
+	model := &stubChatModel{reply: validReply}
+	rt := agents.NewRuntime(model, ro, ac, invMgr, rbStore, ps, redact.NewScrubber())
+
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Inventory:     invMgr,
+		Plans:         ps,
+		Suggestions:   ss,
+		Agents:        rt,
+	})
+	h := srv.Handler()
+
+	_, err = ss.Upsert(context.Background(), suggest.Input{
+		Kind:     suggest.KindUnhealthy,
+		Project:  "portal",
+		Server:   "gz-prod-1",
+		Severity: "error",
+		Title:    "portal 健康检查异常",
+		Detail:   "HTTP 502",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := ss.List(context.Background(), suggest.StatusOpen, 10)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("expected 1 open suggestion, err=%v len=%d", err, len(list))
+	}
+	sugID := list[0].ID
+
+	// 1. 规划成功 -> 生成 pending_approval 计划，建议变为 planned 且写入对应 planId
+	req := httptest.NewRequest(http.MethodPost, "/api/suggestions/"+sugID+"/plan", bytes.NewReader([]byte(`{}`)))
+	req.RemoteAddr = "10.0.0.30:1111"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on successful plan suggestion, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Suggestion suggest.Suggestion `json:"suggestion"`
+		Plan       PlanCardView       `json:"plan"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Suggestion.Status != suggest.StatusPlanned {
+		t.Fatalf("expected suggestion planned, got %s", resp.Suggestion.Status)
+	}
+	if resp.Plan.ID == "" || resp.Suggestion.PlanID != resp.Plan.ID {
+		t.Fatalf("expected suggestion.planId=%q to match generated plan id", resp.Plan.ID)
+	}
+	if resp.Plan.Status != plan.StatusPendingApproval {
+		t.Fatalf("expected generated plan pending_approval, got %s", resp.Plan.Status)
 	}
 }

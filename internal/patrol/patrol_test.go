@@ -1,10 +1,13 @@
 package patrol
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -273,5 +276,171 @@ func TestPatrol_DetectsProdVersionDrift(t *testing.T) {
 	list, _ := sug.List(context.Background(), suggest.StatusOpen, 10)
 	if len(list) != 1 || list[0].Kind != suggest.KindVersionDrift {
 		t.Fatalf("expected 1 version_drift suggestion, got %+v", list)
+	}
+}
+
+type slowChannel struct {
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+	delay       time.Duration
+}
+
+func (s *slowChannel) Exec(context.Context, string, time.Duration) (channel.ExecResult, error) {
+	cur := s.inFlight.Add(1)
+	for {
+		prev := s.maxInFlight.Load()
+		if cur <= prev || s.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer s.inFlight.Add(-1)
+	time.Sleep(s.delay)
+	return channel.ExecResult{Output: healthyOutput("v1.0.0", 20, "v1.0.0"), ExitCode: 0}, nil
+}
+
+type slowProvider struct{ ch *slowChannel }
+
+func (p *slowProvider) ForServer(inventory.Server) (channel.Channel, error) { return p.ch, nil }
+
+func TestPatrol_StartRunsImmediatelyAndSerializesRuns(t *testing.T) {
+	inv := &inventory.Inventory{
+		Servers: []inventory.Server{
+			{Name: "srv-1", Address: "10.0.0.1", OS: "linux", Access: inventory.AccessSpec{Type: "ssh", User: "deploy", Credential: "env:K"}, Tags: []string{"正式"}},
+		},
+		Projects: []inventory.Project{
+			{Name: "portal", Type: "web", Repo: "r/portal", Branch: "main", Build: inventory.BuildSpec{Where: "ci", Artifact: "https://a/{{version}}"}, Verify: "smoke", HealthURL: "http://127.0.0.1:8080/healthz"},
+		},
+		Deployments: []inventory.Deployment{
+			{Project: "portal", Server: "srv-1", Dir: "/srv/portal", Port: 8080, Service: "portal", KeepReleases: 3},
+		},
+	}
+
+	// 1. Start 启动后不等满一个间隔（这里设为 1 小时）就立即跑第一次
+	mgr, prober, obs, sug := setupTestEnv(t, inv, &fakeChannelProvider{})
+	p := New(Config{
+		Interval:  time.Hour,
+		Inventory: mgr,
+		Prober:    prober,
+		Observe:   obs,
+		Suggest:   sug,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.Start(ctx)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !p.LastRun().IsZero() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if p.LastRun().IsZero() {
+		t.Fatal("expected Start to execute first patrol immediately before interval elapsed")
+	}
+
+	// 2. 并发调用 RunOnce 不会重叠执行
+	slow := &slowChannel{delay: 50 * time.Millisecond}
+	mgr2, _, obs2, sug2 := setupTestEnv(t, inv, &fakeChannelProvider{})
+	p2 := New(Config{
+		Interval:  time.Hour,
+		Inventory: mgr2,
+		Prober:    probe.NewProber(&slowProvider{ch: slow}, 5*time.Second),
+		Observe:   obs2,
+		Suggest:   sug2,
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = p2.RunOnce(context.Background())
+		}()
+	}
+	wg.Wait()
+	if got := slow.maxInFlight.Load(); got > 1 {
+		t.Fatalf("expected serialized patrol runs (maxInFlight=1), got %d", got)
+	}
+}
+
+func TestPatrol_LogsErrorOnFailure(t *testing.T) {
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origOut)
+
+	inv := &inventory.Inventory{
+		Servers: []inventory.Server{
+			{Name: "srv-1", Address: "10.0.0.1", OS: "linux", Access: inventory.AccessSpec{Type: "ssh", User: "deploy", Credential: "env:K"}, Tags: []string{"正式"}},
+		},
+		Projects: []inventory.Project{
+			{Name: "portal", Type: "web", Repo: "r/portal", Branch: "main", Build: inventory.BuildSpec{Where: "ci", Artifact: "https://a/{{version}}"}, Verify: "smoke", HealthURL: "http://127.0.0.1:8080/healthz"},
+		},
+		Deployments: []inventory.Deployment{
+			{Project: "portal", Server: "srv-1", Dir: "/srv/portal", Port: 8080, Service: "portal", KeepReleases: 3},
+		},
+	}
+	// 关闭 DB 制造观测写入失败
+	db, err := store.Open(filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Migrate(context.Background(), db)
+	_ = db.Close()
+
+	repo := inventory.NewGitRepo(t.TempDir(), "", "main", "", nil)
+	raw, _ := yaml.Marshal(inv)
+	_ = repo.WriteFile("inventory.yaml", raw)
+	mgr := inventory.NewManager(repo)
+	_, _ = mgr.Load(context.Background())
+
+	p := New(Config{
+		Interval:  time.Hour,
+		Inventory: mgr,
+		Prober:    probe.NewProber(&fakeChannelProvider{}, 5*time.Second),
+		Observe:   observe.NewStore(db),
+	})
+	p.runAndLog(context.Background())
+	if !strings.Contains(buf.String(), "patrol run failed") {
+		t.Fatalf("expected patrol failure to be logged, got %q", buf.String())
+	}
+}
+
+func TestPatrol_InvokesOnUpdatedAfterSuggestPass(t *testing.T) {
+	inv := &inventory.Inventory{
+		Servers: []inventory.Server{
+			{Name: "srv-1", Address: "10.0.0.1", OS: "linux", Access: inventory.AccessSpec{Type: "ssh", User: "deploy", Credential: "env:K"}, Tags: []string{"正式"}},
+		},
+		Projects: []inventory.Project{
+			{Name: "portal", Type: "web", Repo: "r/portal", Branch: "main", Build: inventory.BuildSpec{Where: "ci", Artifact: "https://a/{{version}}"}, Verify: "smoke", HealthURL: "http://127.0.0.1:8080/healthz"},
+		},
+		Deployments: []inventory.Deployment{
+			{Project: "portal", Server: "srv-1", Dir: "/srv/portal", Port: 8080, Service: "portal", KeepReleases: 3},
+		},
+	}
+	ch := &fakeChannel{output: unhealthyOutput("v1.0.0", 20, "v1.0.0")}
+	mgr, prober, obs, sug := setupTestEnv(t, inv, &fakeChannelProvider{byServer: map[string]*fakeChannel{"srv-1": ch}})
+
+	var gotSum Summary
+	var called atomic.Int32
+	p := New(Config{
+		Inventory: mgr,
+		Prober:    prober,
+		Observe:   obs,
+		Suggest:   sug,
+		OnUpdated: func(sum Summary) {
+			gotSum = sum
+			called.Add(1)
+		},
+	})
+	if _, err := p.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if called.Load() != 1 || gotSum.Created != 1 {
+		t.Fatalf("expected OnUpdated called once with Created=1, got calls=%d sum=%+v", called.Load(), gotSum)
 	}
 }

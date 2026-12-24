@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/qiq-mine/coordinator/internal/artifact"
+	"github.com/qiq-mine/coordinator/internal/auth"
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/plan"
@@ -71,6 +72,42 @@ func (r *Runtime) KnowledgeContext(project string, servers []string) string {
 		return ""
 	}
 	return r.know.FormatContext(project, servers)
+}
+
+// KnowledgeContextForProject 从当前清单收集该项目部署的全部机器，返回受限经验上下文（项目 15 条，每台机器 10 条）。
+func (r *Runtime) KnowledgeContextForProject(project string) string {
+	if r.know == nil || project == "" {
+		return ""
+	}
+	var servers []string
+	if r.inv != nil {
+		if inv := r.inv.Current(); inv != nil {
+			for _, d := range inv.Deployments {
+				if d.Project == project {
+					servers = append(servers, d.Server)
+				}
+			}
+		}
+	}
+	return r.KnowledgeContext(project, servers)
+}
+
+func (r *Runtime) knowledgeContextForMessage(message string) string {
+	if r.know == nil || r.inv == nil || r.inv.Current() == nil {
+		return ""
+	}
+	inv := r.inv.Current()
+	var parts []string
+	seen := map[string]bool{}
+	for _, proj := range inv.Projects {
+		if proj.Name != "" && strings.Contains(message, proj.Name) && !seen[proj.Name] {
+			seen[proj.Name] = true
+			if kctx := r.KnowledgeContextForProject(proj.Name); kctx != "" {
+				parts = append(parts, kctx)
+			}
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // NewRuntime 创建智能体运行时。
@@ -247,13 +284,79 @@ func (r *Runtime) Diagnose(ctx context.Context, planID string) (DiagnosisReport,
 				if conclusion, err := r.model.Complete(ctx, sysPrompt, userPrompt); err == nil && strings.TrimSpace(conclusion) != "" {
 					rep.Summary = r.scrubber.Scrub(strings.TrimSpace(conclusion))
 					if r.know != nil {
-						_ = r.know.Append(ctx, knowledge.ScopeProjects, p.Project, "诊断结论："+rep.Summary, p.ID)
+						entryText := "诊断结论：" + rep.Summary
+						if err := r.know.Append(ctx, knowledge.ScopeProjects, p.Project, entryText, p.ID); err != nil {
+							rep.Evidence = append(rep.Evidence, "knowledge project write failed: "+r.scrubber.Scrub(err.Error()))
+						}
+						seenServers := map[string]bool{}
+						for _, srv := range servers {
+							if srv == "" || seenServers[srv] {
+								continue
+							}
+							seenServers[srv] = true
+							if err := r.know.Append(ctx, knowledge.ScopeServers, srv, entryText, p.ID); err != nil {
+								rep.Evidence = append(rep.Evidence, "knowledge server write failed: "+r.scrubber.Scrub(err.Error()))
+							}
+						}
 					}
 				}
 			}
 		}
 	}
 	return rep, nil
+}
+
+const chatPlanSysPrompt = `你是 coordinator 总管智能体。你只能调用只读工具查看清单、探测、日志；改动机器只能由人批准锁定计划后由纯 Go 执行器完成。
+若用户在请求出发布计划、修改已有计划（例如"别动某台机器"）或首次接入起草部署手册，请仅输出 JSON：
+{"action":"plan","project":"项目名","version":"版本","parentId":"可选，修改旧计划时填写","intent":{"title":"...","request":"...","project":"...","ref":"...","version":"...","waves":[{"name":"...","servers":["..."],"criteria":"..."}],"untouched":[{"cell":{"project":"...","server":"..."},"reason":"..."}],"failurePlan":{"stopAt":"...","rollbackTo":"..."},"risks":["..."],"uncertainties":["..."],"impact":{"estimatedDuration":60000000000,"downtime":false,"downtimeNote":"无"},"runbookDraft":"可选"}}
+若是普通问答，请直接用简洁中文回复。`
+
+// PlanFromPrompt 根据自然语言提示（如维护建议「据此出计划」）直接调用规划模型并运行 PlanWithRetry，
+// 仅在校验通过并落库为 pending_approval 时返回该计划。
+func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*plan.Plan, []plan.ValidationError, error) {
+	if r.model == nil {
+		return nil, nil, ErrModelNotConfigured
+	}
+	userPrompt := "用户消息：" + r.scrubber.Scrub(prompt)
+	if kctx := r.KnowledgeContextForProject(project); kctx != "" {
+		userPrompt += "\n\n历史经验：\n" + kctx
+	}
+	reply, err := r.model.Complete(ctx, chatPlanSysPrompt, userPrompt)
+	if err != nil {
+		return nil, nil, err
+	}
+	action, ok := parseChatPlanAction(reply)
+	if !ok {
+		return nil, nil, fmt.Errorf("model did not return a valid plan intent")
+	}
+	targetProject := action.Project
+	if targetProject == "" {
+		targetProject = project
+	}
+	p, valErrs, planErr := r.PlanWithRetry(ctx, targetProject, action.Version, action.ParentID, nil,
+		func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error) {
+			if attempt == 0 {
+				return action.Intent, nil
+			}
+			errRaw, _ := json.Marshal(prevErrs)
+			retryPrompt := fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw))
+			if kctx := r.KnowledgeContextForProject(targetProject); kctx != "" {
+				retryPrompt += "\n\n历史经验：\n" + kctx
+			}
+			retryReply, err := r.model.Complete(ctx, chatPlanSysPrompt, retryPrompt)
+			if err != nil {
+				return plan.Intent{}, err
+			}
+			if next, ok := parseChatPlanAction(retryReply); ok {
+				return next.Intent, nil
+			}
+			return action.Intent, fmt.Errorf("model did not return valid plan intent on retry")
+		},
+	)
+	if planErr != nil {
+		return p, valErrs, planErr
+	}
+	return p, valErrs, nil
 }
 
 // ChatStream 处理总管对话请求，流式输出只读工具调用轨迹、文字回复与确定性计划卡片。
@@ -298,12 +401,33 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 		return nil
 	}
 
+	// 2b. 若指令意图是「记一下」，走受鉴权 ActionToolset.Note（从 ctx 校验 Principal）
+	if strings.HasPrefix(trimmed, "记一下") {
+		if _, err := auth.RequireAuthenticated(ctx); err != nil {
+			emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(err.Error())})
+			return err
+		}
+		var inv *inventory.Inventory
+		if r.inv != nil {
+			inv = r.inv.Current()
+		}
+		scope, name, text, err := parseNoteCommand(trimmed, inv)
+		if err != nil {
+			emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(err.Error())})
+			return err
+		}
+		if err := r.actions.Note(ctx, scope, name, text); err != nil {
+			emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(err.Error())})
+			return err
+		}
+		emit(StreamEvent{Type: "text", Text: fmt.Sprintf("已记录到 knowledge/%s/%s.md：%s", scope, name, r.scrubber.Scrub(text))})
+		emit(StreamEvent{Type: "done"})
+		return nil
+	}
+
 	// 3. 若配置了真实模型，调用模型生成回复或结构化规划意图；否则输出清晰的离线降级说明
 	if r.model != nil {
-		sysPrompt := `你是 coordinator 总管智能体。你只能调用只读工具查看清单、探测、日志；改动机器只能由人批准锁定计划后由纯 Go 执行器完成。
-若用户在请求出发布计划、修改已有计划（例如"别动某台机器"）或首次接入起草部署手册，请仅输出 JSON：
-{"action":"plan","project":"项目名","version":"版本","parentId":"可选，修改旧计划时填写","intent":{"title":"...","request":"...","project":"...","ref":"...","version":"...","waves":[{"name":"...","servers":["..."],"criteria":"..."}],"untouched":[{"cell":{"project":"...","server":"..."},"reason":"..."}],"failurePlan":{"stopAt":"...","rollbackTo":"..."},"risks":["..."],"uncertainties":["..."],"impact":{"estimatedDuration":60000000000,"downtime":false,"downtimeNote":"无"},"runbookDraft":"可选"}}
-若是普通问答，请直接用简洁中文回复。`
+		sysPrompt := chatPlanSysPrompt
 
 		var promptBuf strings.Builder
 		promptBuf.WriteString("用户消息：")
@@ -318,6 +442,10 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 					}
 				}
 			}
+		}
+		if kctx := r.knowledgeContextForMessage(message); kctx != "" {
+			promptBuf.WriteString("\n\n历史经验：\n")
+			promptBuf.WriteString(kctx)
 		}
 
 		reply, err := r.model.Complete(ctx, sysPrompt, promptBuf.String())
@@ -335,8 +463,11 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 						return action.Intent, nil
 					}
 					errRaw, _ := json.Marshal(prevErrs)
-					retryReply, err := r.model.Complete(ctx, sysPrompt,
-						fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw)))
+					retryPrompt := fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw))
+					if kctx := r.KnowledgeContextForProject(action.Project); kctx != "" {
+						retryPrompt += "\n\n历史经验：\n" + kctx
+					}
+					retryReply, err := r.model.Complete(ctx, sysPrompt, retryPrompt)
 					if err != nil {
 						return plan.Intent{}, err
 					}
@@ -399,6 +530,89 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 	})
 	emit(StreamEvent{Type: "done"})
 	return nil
+}
+
+// parseNoteCommand 解析对话中的「记一下」指令，支持：
+// - 记一下 projects/<name> <内容>
+// - 记一下 servers/<name> <内容>
+// - 记一下 项目 <name> <内容> / 记一下 机器 <name> <内容>
+// - 记一下 <已知项目名或机器名>[:：] <内容>
+func parseNoteCommand(message string, inv *inventory.Inventory) (scope, name, text string, err error) {
+	rest := strings.TrimSpace(strings.TrimPrefix(message, "记一下"))
+	rest = strings.TrimLeft(rest, ":：,， ")
+	if rest == "" {
+		return "", "", "", fmt.Errorf("请说明要记录的对象和内容，例如：记一下 项目 portal 发布前先预热")
+	}
+
+	fields := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ':' || r == '：' || r == ',' || r == '，'
+	})
+	if len(fields) == 0 {
+		return "", "", "", fmt.Errorf("请说明要记录的对象和内容，例如：记一下 项目 portal 发布前先预热")
+	}
+	first := fields[0]
+	afterFirst := strings.TrimLeft(strings.TrimSpace(strings.TrimPrefix(rest, first)), ":：,， ")
+
+	// 1. projects/<name> 或 servers/<name>
+	for _, prefix := range []struct {
+		p     string
+		scope string
+	}{
+		{"projects/", knowledge.ScopeProjects},
+		{"project/", knowledge.ScopeProjects},
+		{"servers/", knowledge.ScopeServers},
+		{"server/", knowledge.ScopeServers},
+	} {
+		if strings.HasPrefix(first, prefix.p) {
+			name = strings.TrimSpace(strings.TrimPrefix(first, prefix.p))
+			if name == "" || afterFirst == "" {
+				return "", "", "", fmt.Errorf("记一下格式无效：请提供名称与经验内容")
+			}
+			return prefix.scope, name, afterFirst, nil
+		}
+	}
+
+	// 2. 项目 <name> <内容> / 机器 <name> <内容> / 服务器 <name> <内容>
+	switch first {
+	case "项目", "project":
+		if len(fields) < 3 {
+			return "", "", "", fmt.Errorf("记一下格式无效：例如 记一下 项目 portal 内容")
+		}
+		name = strings.TrimRight(fields[1], ":：,，")
+		idx := strings.Index(afterFirst, fields[1])
+		body := strings.TrimLeft(strings.TrimSpace(afterFirst[idx+len(fields[1]):]), ":：,， ")
+		if name == "" || body == "" {
+			return "", "", "", fmt.Errorf("记一下格式无效：请提供项目名与经验内容")
+		}
+		return knowledge.ScopeProjects, name, body, nil
+	case "机器", "服务器", "server":
+		if len(fields) < 3 {
+			return "", "", "", fmt.Errorf("记一下格式无效：例如 记一下 机器 gz-prod-1 内容")
+		}
+		name = strings.TrimRight(fields[1], ":：,，")
+		idx := strings.Index(afterFirst, fields[1])
+		body := strings.TrimLeft(strings.TrimSpace(afterFirst[idx+len(fields[1]):]), ":：,， ")
+		if name == "" || body == "" {
+			return "", "", "", fmt.Errorf("记一下格式无效：请提供机器名与经验内容")
+		}
+		return knowledge.ScopeServers, name, body, nil
+	}
+
+	// 3. 按当前清单中已知的项目名或机器名匹配
+	if inv != nil && afterFirst != "" {
+		for _, p := range inv.Projects {
+			if p.Name == first {
+				return knowledge.ScopeProjects, p.Name, afterFirst, nil
+			}
+		}
+		for _, s := range inv.Servers {
+			if s.Name == first {
+				return knowledge.ScopeServers, s.Name, afterFirst, nil
+			}
+		}
+	}
+
+	return "", "", "", fmt.Errorf("无法识别要记录的项目或机器 %q，请使用：记一下 项目 <名称> <内容> 或 记一下 机器 <名称> <内容>", first)
 }
 
 type chatPlanAction struct {

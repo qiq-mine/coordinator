@@ -293,10 +293,13 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 		return err
 	}
 
-	// 1. 执行前复核现状（若与 Basis 不一致，直接 halted phase=preflight，不回滚）
+	// 1. 执行前复核现状（若与 Basis 不一致，直接 halted phase=preflight，不回滚，但仍触发经验沉淀与诊断钩子）
 	if e.prober != nil {
 		if mismatch := e.preflightCheck(execCtx, p); mismatch != "" {
 			e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", mismatch, start)
+			if e.hooks.OnHalted != nil {
+				e.hooks.OnHalted(context.Background(), p, "preflight", mismatch)
+			}
 			return fmt.Errorf("preflight mismatch: %s", mismatch)
 		}
 	}
@@ -304,6 +307,9 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	// 2. 原子置为 running
 	if err := e.plans.SetStatus(execCtx, p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
 		e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", err.Error(), start)
+		if e.hooks.OnHalted != nil {
+			e.hooks.OnHalted(context.Background(), p, "preflight", err.Error())
+		}
 		return err
 	}
 	e.events.Publish(Event{

@@ -149,6 +149,17 @@ func main() {
 			}
 			runDiagnosis(ctx, p, phase, reason)
 		},
+		OnRestartRecovered: func(ctx context.Context, plans []*plan.Plan) {
+			if knowHooks.OnRestartRecovered != nil {
+				knowHooks.OnRestartRecovered(ctx, plans)
+			}
+			for _, p := range plans {
+				if p == nil {
+					continue
+				}
+				runDiagnosis(ctx, p, "process_restarted", "协调端进程重启，未自动续跑")
+			}
+		},
 	})
 
 	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑
@@ -166,6 +177,12 @@ func main() {
 		Suggest:        suggestStore,
 		ActiveProjects: execEngine.ActiveProjects,
 		Scrubber:       scrubber,
+		OnUpdated: func(sum patrol.Summary) {
+			execEngine.Events().Publish(executor.Event{
+				Type:    "patrol_updated",
+				Message: "巡检已完成并更新维护建议",
+			})
+		},
 		Enrich: func(ctx context.Context, cell inventory.CellView, rep probe.CellReport) []string {
 			inv, err := chReg.InvestigatorForServer(cell.Server)
 			if err != nil {

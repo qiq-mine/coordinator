@@ -93,7 +93,8 @@ type StepRecord struct {
 
 // Hooks 允许 B 段（经验沉淀、诊断等）订阅执行生命周期而无需反向依赖。
 type Hooks struct {
-	OnHalted    func(ctx context.Context, p *plan.Plan, phase, reason string)
-	OnSucceeded func(ctx context.Context, p *plan.Plan, duration time.Duration)
-	OnFailed    func(ctx context.Context, p *plan.Plan, phase, reason string)
+	OnHalted           func(ctx context.Context, p *plan.Plan, phase, reason string)
+	OnSucceeded        func(ctx context.Context, p *plan.Plan, duration time.Duration)
+	OnFailed           func(ctx context.Context, p *plan.Plan, phase, reason string)
+	OnRestartRecovered func(ctx context.Context, plans []*plan.Plan)
 }

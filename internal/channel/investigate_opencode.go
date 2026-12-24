@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/qiq-mine/coordinator/internal/inventory"
@@ -129,8 +131,106 @@ func (o *OpencodeInvestigator) denyPermission(sessionID, permID string) error {
 
 type opencodePermissionReq struct {
 	ID         string `json:"id"`
+	SessionID  string `json:"sessionID,omitempty"`
 	Permission string `json:"permission"`
+	Type       string `json:"type,omitempty"`
 	Resource   string `json:"resource,omitempty"`
+}
+
+func (o *OpencodeInvestigator) watchPermissionEvents(ctx context.Context, sessionID string, ready chan<- struct{}, onPerm func(opencodePermissionReq)) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.baseURL()+"/event", nil)
+	if err != nil {
+		close(ready)
+		return
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	o.applyAuth(req)
+
+	// 复用 Transport，但不继承固定 Timeout，改为由 ctx 取消控制 SSE 生命周期。
+	streamClient := &http.Client{Transport: o.client.Transport}
+	resp, err := streamClient.Do(req)
+	close(ready)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if raw == "" || raw == "[DONE]" {
+			continue
+		}
+		for _, perm := range extractPermissionsFromEvent([]byte(raw), sessionID) {
+			onPerm(perm)
+		}
+	}
+}
+
+func extractPermissionsFromEvent(raw []byte, targetSessionID string) []opencodePermissionReq {
+	var ev struct {
+		Type        string                  `json:"type"`
+		ID          string                  `json:"id"`
+		SessionID   string                  `json:"sessionID"`
+		Permission  string                  `json:"permission"`
+		Resource    string                  `json:"resource"`
+		Permissions []opencodePermissionReq `json:"permissions"`
+		Properties  struct {
+			ID         string `json:"id"`
+			SessionID  string `json:"sessionID"`
+			Type       string `json:"type"`
+			Permission string `json:"permission"`
+			Resource   string `json:"resource"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return nil
+	}
+
+	var out []opencodePermissionReq
+	add := func(p opencodePermissionReq) {
+		if p.ID == "" {
+			return
+		}
+		if p.SessionID != "" && targetSessionID != "" && p.SessionID != targetSessionID {
+			return
+		}
+		if p.Permission == "" {
+			p.Permission = p.Type
+		}
+		out = append(out, p)
+	}
+
+	if ev.Type == "permission.updated" || ev.Type == "permission.asked" || strings.HasPrefix(ev.Type, "permission.") {
+		if ev.Properties.ID != "" {
+			add(opencodePermissionReq{
+				ID:         ev.Properties.ID,
+				SessionID:  ev.Properties.SessionID,
+				Permission: ev.Properties.Permission,
+				Type:       ev.Properties.Type,
+				Resource:   ev.Properties.Resource,
+			})
+		} else if ev.ID != "" {
+			add(opencodePermissionReq{
+				ID:         ev.ID,
+				SessionID:  ev.SessionID,
+				Permission: ev.Permission,
+				Resource:   ev.Resource,
+			})
+		}
+	}
+	for _, p := range ev.Permissions {
+		add(p)
+	}
+	return out
 }
 
 func (o *OpencodeInvestigator) Investigate(ctx context.Context, question string) (Report, error) {
@@ -139,6 +239,54 @@ func (o *OpencodeInvestigator) Investigate(ctx context.Context, question string)
 		return Report{Mode: "opencode"}, err
 	}
 	defer o.deleteSession(sessionID)
+
+	var evMu sync.Mutex
+	denied := make(map[string]bool)
+	var evidence []string
+
+	recordAndDeny := func(perm opencodePermissionReq) {
+		if perm.ID == "" {
+			return
+		}
+		evMu.Lock()
+		if denied[perm.ID] {
+			evMu.Unlock()
+			return
+		}
+		denied[perm.ID] = true
+		evMu.Unlock()
+
+		_ = o.denyPermission(sessionID, perm.ID)
+		permType := perm.Permission
+		if permType == "" {
+			permType = perm.Type
+		}
+		desc := fmt.Sprintf("auto-denied permission id=%s type=%s", perm.ID, permType)
+		if perm.Resource != "" {
+			desc += " resource=" + perm.Resource
+		}
+		evMu.Lock()
+		evidence = append(evidence, o.scrubber.Scrub(desc))
+		evMu.Unlock()
+	}
+
+	// 在发送排查请求前订阅 /event，确保排查期间后续到达的 permission 询问也会被自动 deny。
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	ready := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		o.watchPermissionEvents(streamCtx, sessionID, ready, recordAndDeny)
+	}()
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+	}
+	defer func() {
+		streamCancel()
+		wg.Wait()
+	}()
 
 	payload, _ := json.Marshal(map[string]any{
 		"agent": "plan",
@@ -172,16 +320,13 @@ func (o *OpencodeInvestigator) Investigate(ctx context.Context, question string)
 	}
 	_ = json.Unmarshal(body, &parsed)
 
-	var evidence []string
-	// 未预期的 permission 询问一律自动 deny 并记录
+	// 响应首包里附带的 permission 询问同样自动 deny（按 ID 去重）
 	for _, perm := range parsed.Permissions {
-		_ = o.denyPermission(sessionID, perm.ID)
-		desc := fmt.Sprintf("auto-denied permission id=%s type=%s", perm.ID, perm.Permission)
-		if perm.Resource != "" {
-			desc += " resource=" + perm.Resource
-		}
-		evidence = append(evidence, o.scrubber.Scrub(desc))
+		recordAndDeny(perm)
 	}
+
+	streamCancel()
+	wg.Wait()
 
 	rawSummary := parsed.Summary
 	if rawSummary == "" {
@@ -198,11 +343,14 @@ func (o *OpencodeInvestigator) Investigate(ctx context.Context, question string)
 		rawSummary = string(body)
 	}
 	cleanSummary := redact.TailLines(o.scrubber.Scrub(rawSummary), maxInvestigateReportLines, maxInvestigateReportBytes)
+	evMu.Lock()
 	evidence = append(evidence, cleanSummary)
+	finalEvidence := append([]string(nil), evidence...)
+	evMu.Unlock()
 
 	return Report{
 		Mode:     "opencode",
 		Summary:  cleanSummary,
-		Evidence: evidence,
+		Evidence: finalEvidence,
 	}, nil
 }

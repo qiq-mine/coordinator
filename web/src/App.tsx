@@ -64,7 +64,7 @@ export function App() {
           return { ...prev, [ev.planId]: [...list, next] };
         });
       }
-      if (ev.type.startsWith('plan_') || ev.type === 'run_started') {
+      if (ev.type.startsWith('plan_') || ev.type === 'run_started' || ev.type === 'patrol_updated') {
         void refresh();
       }
     });
@@ -181,11 +181,12 @@ export function App() {
     try {
       const res = await api.planSuggestion(id);
       await refresh();
-      if (res.prompt) {
-        void handleSend(res.prompt);
+      if (res.plan) {
+        setToast(`已生成待批准计划 ${res.plan.id}（建议已标记为 planned）`);
       }
     } catch (err) {
       handleActionError(err);
+      await refresh();
     } finally {
       setBusy(false);
     }

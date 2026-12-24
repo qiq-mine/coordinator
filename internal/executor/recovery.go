@@ -24,6 +24,7 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) ([]string, error) {
 	}
 	_ = rows.Close()
 
+	var recoveredPlans []*plan.Plan
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, id := range ids {
 		tx, err := e.db.BeginTx(ctx, nil)
@@ -81,7 +82,8 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) ([]string, error) {
 				Status:  string(plan.StatusHalted),
 				Message: "协调端进程重启，计划已置为 halted，请人工排查或重新出计划",
 			})
-			if e.hooks.OnHalted != nil {
+			recoveredPlans = append(recoveredPlans, p)
+			if e.hooks.OnRestartRecovered == nil && e.hooks.OnHalted != nil {
 				e.hooks.OnHalted(ctx, p, "process_restarted", "协调端进程重启，未自动续跑")
 			}
 		} else {
@@ -93,6 +95,9 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) ([]string, error) {
 				Message: "协调端进程重启，计划已置为 halted，请人工排查或重新出计划",
 			})
 		}
+	}
+	if len(recoveredPlans) > 0 && e.hooks.OnRestartRecovered != nil {
+		e.hooks.OnRestartRecovered(ctx, recoveredPlans)
 	}
 	return ids, nil
 }

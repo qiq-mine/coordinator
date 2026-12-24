@@ -3,9 +3,11 @@ package knowledge
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -187,10 +189,73 @@ func ShouldRecordDurationAnomaly(actual, estimated time.Duration) bool {
 	return diff > 60*time.Second && float64(diff)/float64(estimated) > 0.30
 }
 
+// RecordRestartRecovery 将同一轮进程重启恢复的多个遗留 running 计划按项目汇总，
+// 仅发起一次 Git 提交与推送，避免反复刷提交；失败会记录脱敏日志并返回错误。
+func (s *Store) RecordRestartRecovery(ctx context.Context, plans []*plan.Plan) error {
+	if s.repo == nil {
+		err := fmt.Errorf("inventory git repo not configured")
+		log.Printf("knowledge restart recovery failed: %s", s.scrubber.Scrub(err.Error()))
+		return err
+	}
+	byProject := make(map[string][]string)
+	for _, p := range plans {
+		if p == nil || p.Project == "" {
+			continue
+		}
+		byProject[p.Project] = append(byProject[p.Project], p.ID)
+	}
+	if len(byProject) == 0 {
+		return nil
+	}
+
+	projects := make([]string, 0, len(byProject))
+	for proj := range byProject {
+		projects = append(projects, proj)
+	}
+	sort.Strings(projects)
+
+	dateStr := s.now().UTC().Format("2006-01-02")
+	files := make(map[string][]byte, len(projects))
+	total := 0
+	for _, proj := range projects {
+		rel, err := validateTarget(ScopeProjects, proj)
+		if err != nil {
+			log.Printf("knowledge restart recovery skipped invalid project %q: %s", proj, s.scrubber.Scrub(err.Error()))
+			continue
+		}
+		planIDs := byProject[proj]
+		total += len(planIDs)
+		existing, err := s.repo.ReadFile(rel)
+		if err != nil && !os.IsNotExist(err) {
+			log.Printf("knowledge restart recovery read failed (%s): %s", rel, s.scrubber.Scrub(err.Error()))
+			return err
+		}
+		var updated strings.Builder
+		updated.Write(existing)
+		if len(existing) > 0 && existing[len(existing)-1] != '\n' {
+			updated.WriteByte('\n')
+		}
+		note := s.scrubber.Scrub(fmt.Sprintf("协调端进程重启，%d 个计划未自动续跑并置 halted(process_restarted)：%s", len(planIDs), strings.Join(planIDs, ", ")))
+		fmt.Fprintf(&updated, "%s [process_restarted] %s\n", dateStr, note)
+		files[rel] = []byte(updated.String())
+	}
+	if len(files) == 0 {
+		return nil
+	}
+
+	msg := fmt.Sprintf("chore(knowledge): record restart recovery (%d plans across %d projects)", total, len(files))
+	if err := s.repo.CommitAndPush(ctx, files, msg); err != nil {
+		log.Printf("knowledge restart recovery commit failed: %s", s.scrubber.Scrub(err.Error()))
+		return err
+	}
+	return nil
+}
+
 // ExecutorHooks 返回接入 executor.Engine.SetHooks 的经验自动沉淀钩子：
 // - 常规无异常成功绝不产生 Git 提交；
 // - 成功但耗时偏差 > 30% 且 > 60 秒时记录一条；
-// - 停下 / 回滚 / 失败时记录原因与阶段。
+// - 停下 / 回滚 / 失败时记录原因与阶段；
+// - 重启恢复同一轮合并为一次汇总提交。
 func (s *Store) ExecutorHooks() executor.Hooks {
 	return executor.Hooks{
 		OnSucceeded: func(ctx context.Context, p *plan.Plan, duration time.Duration) {
@@ -199,21 +264,30 @@ func (s *Store) ExecutorHooks() executor.Hooks {
 			}
 			note := fmt.Sprintf("执行成功但耗时偏差显著：预估 %s，实际 %s",
 				p.Impact.EstimatedDuration.Round(time.Second), duration.Round(time.Second))
-			_ = s.Append(ctx, ScopeProjects, p.Project, note, p.ID)
+			if err := s.Append(ctx, ScopeProjects, p.Project, note, p.ID); err != nil {
+				log.Printf("knowledge append failed (projects/%s): %s", p.Project, s.scrubber.Scrub(err.Error()))
+			}
 		},
 		OnHalted: func(ctx context.Context, p *plan.Plan, phase, reason string) {
 			if p == nil {
 				return
 			}
 			note := fmt.Sprintf("执行停下（阶段 %s）：%s", phase, reason)
-			_ = s.Append(ctx, ScopeProjects, p.Project, note, p.ID)
+			if err := s.Append(ctx, ScopeProjects, p.Project, note, p.ID); err != nil {
+				log.Printf("knowledge append failed (projects/%s): %s", p.Project, s.scrubber.Scrub(err.Error()))
+			}
 		},
 		OnFailed: func(ctx context.Context, p *plan.Plan, phase, reason string) {
 			if p == nil {
 				return
 			}
 			note := fmt.Sprintf("执行失败/回滚失败（阶段 %s）：%s", phase, reason)
-			_ = s.Append(ctx, ScopeProjects, p.Project, note, p.ID)
+			if err := s.Append(ctx, ScopeProjects, p.Project, note, p.ID); err != nil {
+				log.Printf("knowledge append failed (projects/%s): %s", p.Project, s.scrubber.Scrub(err.Error()))
+			}
+		},
+		OnRestartRecovered: func(ctx context.Context, plans []*plan.Plan) {
+			_ = s.RecordRestartRecovery(ctx, plans)
 		},
 	}
 }

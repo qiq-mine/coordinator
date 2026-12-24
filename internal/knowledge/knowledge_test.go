@@ -1,7 +1,9 @@
 package knowledge
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -146,5 +148,52 @@ func TestKnowledge_FormatContext_EnforcesCaps(t *testing.T) {
 	}
 	if srvCount != MaxServerEntries {
 		t.Fatalf("expected server cap %d, got %d", MaxServerEntries, srvCount)
+	}
+}
+
+func TestKnowledge_RecordRestartRecovery_SingleCommitAndLogsFailure(t *testing.T) {
+	repo, bare := setupGitRepo(t)
+	st := NewStore(repo, redact.NewScrubber())
+	ctx := context.Background()
+
+	before := commitCount(t, bare)
+	if before != "1" {
+		t.Fatalf("expected initial commit count 1, got %s", before)
+	}
+
+	plans := []*plan.Plan{
+		{ID: "plan-a", Project: "portal"},
+		{ID: "plan-b", Project: "portal"},
+		{ID: "plan-c", Project: "api"},
+	}
+	if err := st.RecordRestartRecovery(ctx, plans); err != nil {
+		t.Fatalf("RecordRestartRecovery failed: %v", err)
+	}
+	// 3 个遗留计划跨 2 个项目，仅产生 1 条汇总 Git 提交
+	if got := commitCount(t, bare); got != "2" {
+		t.Fatalf("expected single summary commit (count=2), got %s", got)
+	}
+
+	portalEntries, err := st.ReadRecent(ScopeProjects, "portal", 10)
+	if err != nil || len(portalEntries) != 1 || !strings.Contains(portalEntries[0].Raw, "plan-a, plan-b") {
+		t.Fatalf("unexpected portal entries: err=%v entries=%+v", err, portalEntries)
+	}
+	apiEntries, err := st.ReadRecent(ScopeProjects, "api", 10)
+	if err != nil || len(apiEntries) != 1 || !strings.Contains(apiEntries[0].Raw, "plan-c") {
+		t.Fatalf("unexpected api entries: err=%v entries=%+v", err, apiEntries)
+	}
+
+	// 提交失败必须打日志
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origOut)
+
+	badStore := NewStore(nil, redact.NewScrubber())
+	if err := badStore.RecordRestartRecovery(ctx, plans); err == nil {
+		t.Fatal("expected error when repo is nil")
+	}
+	if !strings.Contains(buf.String(), "knowledge restart recovery failed") {
+		t.Fatalf("expected failure log, got %q", buf.String())
 	}
 }

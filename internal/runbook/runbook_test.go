@@ -1,0 +1,130 @@
+package runbook
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func sampleVars(osName string) Vars {
+	dir := "/srv/portal"
+	if osName == "windows" {
+		dir = `C:\srv\portal`
+	}
+	return Vars{
+		Dir:             dir,
+		Port:            "8080",
+		Service:         "portal",
+		Ref:             "v1.2.3",
+		Version:         "v1.2.3",
+		HealthURL:       "http://127.0.0.1:8080/healthz",
+		PreviousVersion: "v1.2.2",
+		PlanID:          "plan-001",
+		ArtifactURL:     "https://artifacts.internal/portal/v1.2.3.tar.gz",
+		ArtifactSHA256:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}
+}
+
+func TestParse_GoldenSamplesAndIrreversible(t *testing.T) {
+	linuxMD, err := os.ReadFile(filepath.Join("testdata", "release_dir_linux.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := Parse(string(linuxMD), "linux")
+	if err != nil {
+		t.Fatalf("Parse linux failed: %v", err)
+	}
+	if len(doc.Spec.Deploy) != 4 || len(doc.Spec.Rollback) != 1 {
+		t.Fatalf("unexpected step counts: deploy=%d rollback=%d", len(doc.Spec.Deploy), len(doc.Spec.Rollback))
+	}
+	rendered, err := RenderSpec(doc.Spec, sampleVars("linux"), "linux")
+	if err != nil {
+		t.Fatalf("RenderSpec linux failed: %v", err)
+	}
+	if issues := LintSafety(doc.Spec, "linux"); HasErrors(issues) {
+		t.Fatalf("unexpected linux lint errors: %+v", issues)
+	}
+	// 使用 bash -n 校验渲染后的 Linux 脚本语法合法
+	if bash, err := exec.LookPath("bash"); err == nil {
+		for _, st := range append(append(rendered.Precheck, rendered.Deploy...), rendered.Rollback...) {
+			cmd := exec.Command(bash, "-n")
+			cmd.Stdin = strings.NewReader(st.Run)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("bash -n failed for step %q: %v\n%s\nscript:\n%s", st.Name, err, string(out), st.Run)
+			}
+		}
+	}
+
+	winMD, err := os.ReadFile(filepath.Join("testdata", "release_dir_windows.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wdoc, err := Parse(string(winMD), "windows")
+	if err != nil {
+		t.Fatalf("Parse windows failed: %v", err)
+	}
+	if _, err := RenderSpec(wdoc.Spec, sampleVars("windows"), "windows"); err != nil {
+		t.Fatalf("RenderSpec windows failed: %v", err)
+	}
+	if issues := LintSafety(wdoc.Spec, "windows"); HasErrors(issues) {
+		t.Fatalf("unexpected windows lint errors: %+v", issues)
+	}
+
+	// Test irreversible parsing
+	irrMD := "# irr\n```yaml coordinator-runbook\ndeploy:\n  - name: db migrate\n    irreversible: true\n    run: echo migrate\nverify:\n  - name: ok\n    run: echo ok\nrollback:\n  - name: noop\n    run: echo noop\n```\n"
+	idoc, err := Parse(irrMD, "linux")
+	if err != nil {
+		t.Fatalf("Parse irreversible failed: %v", err)
+	}
+	if !idoc.Spec.Deploy[0].Irreversible {
+		t.Fatal("expected deploy[0].Irreversible to be true")
+	}
+}
+
+func TestRenderSpec_InjectionRejected(t *testing.T) {
+	cases := []struct {
+		name   string
+		tmpl   string
+		mutate func(*Vars)
+	}{
+		{"ref semicolon", "echo {{ref}}", func(v *Vars) { v.Ref = "v1.0; rm -rf /" }},
+		{"ref dash prefix", "echo {{ref}}", func(v *Vars) { v.Ref = "--upload-pack=evil" }},
+		{"version slash", "echo {{version}}", func(v *Vars) { v.Version = "a/b" }},
+		{"dir root", "cd {{dir}}", func(v *Vars) { v.Dir = "/" }},
+		{"dir traversal", "cd {{dir}}", func(v *Vars) { v.Dir = "/srv/../etc" }},
+		{"healthUrl file scheme", "curl {{healthUrl}}", func(v *Vars) { v.HealthURL = "file:///etc/passwd" }},
+		{"artifactUrl newline", "curl {{artifactUrl}}", func(v *Vars) { v.ArtifactURL = "https://a.internal/x\nwhoami" }},
+		{"artifactSha256 invalid", "echo {{artifactSha256}}", func(v *Vars) { v.ArtifactSHA256 = "not-a-sha" }},
+		{"port injection", "echo {{port}}", func(v *Vars) { v.Port = "8080; id" }},
+		{"unknown placeholder", "echo {{unknownVar}}", func(v *Vars) {}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := sampleVars("linux")
+			tc.mutate(&v)
+			spec := Spec{
+				Deploy:   []Step{{Name: "d", Run: tc.tmpl}},
+				Verify:   []Step{{Name: "v", Run: "echo ok"}},
+				Rollback: []Step{{Name: "r", Run: "echo ok"}},
+			}
+			if _, err := RenderSpec(spec, v, "linux"); err == nil {
+				t.Fatalf("expected injection/validation error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestLintSafety_RejectsDangerousRollback(t *testing.T) {
+	spec := Spec{
+		Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+		Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+		Rollback: []Step{{Name: "wipe", Run: "rm -rf {{dir}}"}},
+	}
+	issues := LintSafety(spec, "linux")
+	if !HasErrors(issues) {
+		t.Fatalf("expected error lint issue for rm -rf {{dir}}, got %+v", issues)
+	}
+}

@@ -80,7 +80,7 @@ func NewServer(cfg Config) *Server {
 
 // startApprovedPlan 是看板批准与对话批准共用的「批准 → 异步启动纯 Go 执行器」路径。
 func (s *Server) startApprovedPlan(planID string) {
-	if s.exec == nil {
+	if s.exec == nil || s.exec.IsShuttingDown() {
 		return
 	}
 	go func(id string) {
@@ -329,6 +329,10 @@ func (s *Server) handleResetKnownHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
+	if s.exec != nil && s.exec.IsShuttingDown() {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordinator is shutting down; new approvals are rejected"})
+		return
+	}
 	id := r.PathValue("id")
 	var body struct {
 		Hash string `json:"hash"`

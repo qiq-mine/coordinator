@@ -188,4 +188,7 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	if err := execEngine.Shutdown(shutdownCtx); err != nil {
+		log.Printf("executor shutdown timed out: %v", err)
+	}
 }

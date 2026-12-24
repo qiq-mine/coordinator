@@ -527,3 +527,55 @@ func TestEngine_HaltsWhenConnectionSnapshotChangedAfterApproval(t *testing.T) {
 		})
 	}
 }
+
+func TestEngine_ShutdownHaltsRunningPlanAndRejectsNew(t *testing.T) {
+	started := make(chan struct{})
+	eng, ps, _, _ := setupTestEnv(t, func(ctx context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "deploy-block") {
+			close(started)
+			<-ctx.Done()
+			return channel.ExecResult{ExitCode: -1, TimedOut: true}, ctx.Err()
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-shutdown", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "block", Run: "deploy-block"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	execDone := make(chan error, 1)
+	go func() {
+		execDone <- eng.Execute(context.Background(), p.ID)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for deploy to start")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := eng.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	<-execDone
+
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("status after shutdown = %s, want halted", got.Status)
+	}
+
+	// 停机后新执行必须被拒绝
+	if err := eng.Execute(context.Background(), p.ID); !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("expected ErrShuttingDown, got %v", err)
+	}
+}

@@ -47,6 +47,9 @@ type Engine struct {
 
 	mu             sync.Mutex
 	activeProjects map[string]bool
+	runningCancels map[string]context.CancelFunc
+	shuttingDown   bool
+	wg             sync.WaitGroup
 	hooks          Hooks
 }
 
@@ -93,6 +96,52 @@ func NewEngine(
 		events:         events,
 		cfg:            cfg,
 		activeProjects: make(map[string]bool),
+		runningCancels: make(map[string]context.CancelFunc),
+	}
+}
+
+// IsShuttingDown 返回协调端是否已进入优雅停机状态。
+func (e *Engine) IsShuttingDown() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.shuttingDown
+}
+
+// Shutdown 触发优雅停机：停止接收新执行，取消所有运行中执行器，并等待落库为 halted。
+// 若等待超时，则兜底将仍处于 running 的计划直接置为 halted(shutdown)。
+func (e *Engine) Shutdown(ctx context.Context) error {
+	e.mu.Lock()
+	e.shuttingDown = true
+	cancels := make([]context.CancelFunc, 0, len(e.runningCancels))
+	for _, cancel := range e.runningCancels {
+		cancels = append(cancels, cancel)
+	}
+	e.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		_, _ = e.db.ExecContext(context.Background(),
+			`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
+			string(plan.StatusHalted), now, string(plan.StatusRunning),
+		)
+		_, _ = e.db.ExecContext(context.Background(),
+			`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
+			string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
+		)
+		return ctx.Err()
 	}
 }
 
@@ -148,6 +197,9 @@ func (e *Engine) watchdogDuration(p *plan.Plan) time.Duration {
 // Execute 运行一份已批准的计划。
 func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 	start := time.Now()
+	if e.IsShuttingDown() {
+		return ErrShuttingDown
+	}
 	p, err := e.plans.Get(parentCtx, planID)
 	if err != nil {
 		return err
@@ -165,14 +217,33 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 		return fmt.Errorf("%w: plan %s hash mismatch", plan.ErrHashMismatch, planID)
 	}
 
-	if !e.acquireProject(p.Project) {
+	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return ErrShuttingDown
+	}
+	if e.activeProjects[p.Project] {
+		e.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
 	}
-	defer e.releaseProject(p.Project)
+	execCtx, execCancel := context.WithCancel(parentCtx)
+	e.activeProjects[p.Project] = true
+	e.runningCancels[p.ID] = execCancel
+	e.wg.Add(1)
+	e.mu.Unlock()
+
+	defer func() {
+		execCancel()
+		e.mu.Lock()
+		delete(e.runningCancels, p.ID)
+		delete(e.activeProjects, p.Project)
+		e.mu.Unlock()
+		e.wg.Done()
+	}()
 
 	runID := "run-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	nowStr := start.UTC().Format(time.RFC3339Nano)
-	if _, err := e.db.ExecContext(parentCtx, `
+	if _, err := e.db.ExecContext(execCtx, `
 INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
 VALUES(?, ?, ?, ?, ?, ?)`,
 		runID, p.ID, p.Project, string(plan.StatusRunning), "preflight", nowStr,
@@ -182,14 +253,14 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 
 	// 1. 执行前复核现状（若与 Basis 不一致，直接 halted phase=preflight，不回滚）
 	if e.prober != nil {
-		if mismatch := e.preflightCheck(parentCtx, p); mismatch != "" {
+		if mismatch := e.preflightCheck(execCtx, p); mismatch != "" {
 			e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", mismatch, start)
 			return fmt.Errorf("preflight mismatch: %s", mismatch)
 		}
 	}
 
 	// 2. 原子置为 running
-	if err := e.plans.SetStatus(parentCtx, p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
+	if err := e.plans.SetStatus(execCtx, p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
 		e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", err.Error(), start)
 		return err
 	}
@@ -203,7 +274,7 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	})
 
 	// 3. 启动整体看门狗 ctx（回滚绝不复用此 ctx）
-	watchCtx, watchCancel := context.WithTimeout(parentCtx, e.watchdogDuration(p))
+	watchCtx, watchCancel := context.WithTimeout(execCtx, e.watchdogDuration(p))
 	defer watchCancel()
 
 	// 4. 逐波次、波次内逐台执行
@@ -436,6 +507,11 @@ func (e *Engine) haltAndRollback(
 	phase, reason string,
 	start time.Time,
 ) {
+	if e.IsShuttingDown() {
+		phase = "shutdown"
+		reason = "协调端优雅停机，已中止执行: " + reason
+	}
+
 	rbCtx, rbCancel := context.WithTimeout(context.Background(), e.cfg.RollbackTimeout)
 	defer rbCancel()
 

@@ -11,6 +11,9 @@ import (
 // ErrProjectBusy 表示同一项目已有正在运行的执行。
 var ErrProjectBusy = errors.New("project already has a running execution")
 
+// ErrShuttingDown 表示协调端正在优雅停机，不再接收新的执行。
+var ErrShuttingDown = errors.New("coordinator is shutting down")
+
 const (
 	VerdictPass  = "pass"
 	VerdictFail  = "fail"

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/qiq-mine/coordinator/internal/artifact"
+	"github.com/qiq-mine/coordinator/internal/auth"
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/plan"
@@ -325,6 +326,30 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 		return nil
 	}
 
+	// 2b. 若指令意图是「记一下」，走受鉴权 ActionToolset.Note（从 ctx 校验 Principal）
+	if strings.HasPrefix(trimmed, "记一下") {
+		if _, err := auth.RequireAuthenticated(ctx); err != nil {
+			emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(err.Error())})
+			return err
+		}
+		var inv *inventory.Inventory
+		if r.inv != nil {
+			inv = r.inv.Current()
+		}
+		scope, name, text, err := parseNoteCommand(trimmed, inv)
+		if err != nil {
+			emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(err.Error())})
+			return err
+		}
+		if err := r.actions.Note(ctx, scope, name, text); err != nil {
+			emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(err.Error())})
+			return err
+		}
+		emit(StreamEvent{Type: "text", Text: fmt.Sprintf("已记录到 knowledge/%s/%s.md：%s", scope, name, r.scrubber.Scrub(text))})
+		emit(StreamEvent{Type: "done"})
+		return nil
+	}
+
 	// 3. 若配置了真实模型，调用模型生成回复或结构化规划意图；否则输出清晰的离线降级说明
 	if r.model != nil {
 		sysPrompt := chatPlanSysPrompt
@@ -423,6 +448,89 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 	})
 	emit(StreamEvent{Type: "done"})
 	return nil
+}
+
+// parseNoteCommand 解析对话中的「记一下」指令，支持：
+// - 记一下 projects/<name> <内容>
+// - 记一下 servers/<name> <内容>
+// - 记一下 项目 <name> <内容> / 记一下 机器 <name> <内容>
+// - 记一下 <已知项目名或机器名>[:：] <内容>
+func parseNoteCommand(message string, inv *inventory.Inventory) (scope, name, text string, err error) {
+	rest := strings.TrimSpace(strings.TrimPrefix(message, "记一下"))
+	rest = strings.TrimLeft(rest, ":：,， ")
+	if rest == "" {
+		return "", "", "", fmt.Errorf("请说明要记录的对象和内容，例如：记一下 项目 portal 发布前先预热")
+	}
+
+	fields := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ':' || r == '：' || r == ',' || r == '，'
+	})
+	if len(fields) == 0 {
+		return "", "", "", fmt.Errorf("请说明要记录的对象和内容，例如：记一下 项目 portal 发布前先预热")
+	}
+	first := fields[0]
+	afterFirst := strings.TrimLeft(strings.TrimSpace(strings.TrimPrefix(rest, first)), ":：,， ")
+
+	// 1. projects/<name> 或 servers/<name>
+	for _, prefix := range []struct {
+		p     string
+		scope string
+	}{
+		{"projects/", knowledge.ScopeProjects},
+		{"project/", knowledge.ScopeProjects},
+		{"servers/", knowledge.ScopeServers},
+		{"server/", knowledge.ScopeServers},
+	} {
+		if strings.HasPrefix(first, prefix.p) {
+			name = strings.TrimSpace(strings.TrimPrefix(first, prefix.p))
+			if name == "" || afterFirst == "" {
+				return "", "", "", fmt.Errorf("记一下格式无效：请提供名称与经验内容")
+			}
+			return prefix.scope, name, afterFirst, nil
+		}
+	}
+
+	// 2. 项目 <name> <内容> / 机器 <name> <内容> / 服务器 <name> <内容>
+	switch first {
+	case "项目", "project":
+		if len(fields) < 3 {
+			return "", "", "", fmt.Errorf("记一下格式无效：例如 记一下 项目 portal 内容")
+		}
+		name = strings.TrimRight(fields[1], ":：,，")
+		idx := strings.Index(afterFirst, fields[1])
+		body := strings.TrimLeft(strings.TrimSpace(afterFirst[idx+len(fields[1]):]), ":：,， ")
+		if name == "" || body == "" {
+			return "", "", "", fmt.Errorf("记一下格式无效：请提供项目名与经验内容")
+		}
+		return knowledge.ScopeProjects, name, body, nil
+	case "机器", "服务器", "server":
+		if len(fields) < 3 {
+			return "", "", "", fmt.Errorf("记一下格式无效：例如 记一下 机器 gz-prod-1 内容")
+		}
+		name = strings.TrimRight(fields[1], ":：,，")
+		idx := strings.Index(afterFirst, fields[1])
+		body := strings.TrimLeft(strings.TrimSpace(afterFirst[idx+len(fields[1]):]), ":：,， ")
+		if name == "" || body == "" {
+			return "", "", "", fmt.Errorf("记一下格式无效：请提供机器名与经验内容")
+		}
+		return knowledge.ScopeServers, name, body, nil
+	}
+
+	// 3. 按当前清单中已知的项目名或机器名匹配
+	if inv != nil && afterFirst != "" {
+		for _, p := range inv.Projects {
+			if p.Name == first {
+				return knowledge.ScopeProjects, p.Name, afterFirst, nil
+			}
+		}
+		for _, s := range inv.Servers {
+			if s.Name == first {
+				return knowledge.ScopeServers, s.Name, afterFirst, nil
+			}
+		}
+	}
+
+	return "", "", "", fmt.Errorf("无法识别要记录的项目或机器 %q，请使用：记一下 项目 <名称> <内容> 或 记一下 机器 <名称> <内容>", first)
 }
 
 type chatPlanAction struct {

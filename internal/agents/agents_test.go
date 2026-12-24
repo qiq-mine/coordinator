@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/qiq-mine/coordinator/internal/channel"
 	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/knowledge"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/probe"
 	"github.com/qiq-mine/coordinator/internal/redact"
@@ -306,5 +308,109 @@ os:
 	}
 	if card2 == nil || card2.Status != plan.StatusPendingApproval || card2.Revision != 2 || card2.ParentID != card1.ID {
 		t.Fatalf("expected rev 2 child of %s, got %+v", card1.ID, card2)
+	}
+}
+
+func setupAgentsGitRepo(t *testing.T) (string, *inventory.GitRepo) {
+	t.Helper()
+	root := t.TempDir()
+	bare := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	run(root, "init", "--bare", bare)
+	run(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+	run(root, "clone", bare, work)
+	run(work, "checkout", "-b", "main")
+	run(work, "config", "user.name", "Test")
+	run(work, "config", "user.email", "test@example.com")
+	run(work, "commit", "--allow-empty", "-m", "init")
+	run(work, "push", "-u", "origin", "main")
+	return work, inventory.NewGitRepo(work, bare, "main", "", redact.NewScrubber())
+}
+
+func TestChatStream_NoteRequiresAuthAndWritesKnowledge(t *testing.T) {
+	dir, repo := setupAgentsGitRepo(t)
+
+	db, err := store.Open(filepath.Join(dir, "agents.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-prod-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments: []
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	knowStore := knowledge.NewStore(repo, redact.NewScrubber())
+	ps := plan.NewStore(db)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
+	ac := tools.NewActionToolset(ps)
+	ac.SetKnowledge(knowStore)
+	rt := NewRuntime(nil, ro, ac, invMgr, nil, ps, redact.NewScrubber())
+	rt.SetKnowledge(knowStore)
+
+	// 1. 未认证发送「记一下」必须拒绝且不落盘
+	if err := rt.ChatStream(context.Background(), "记一下 项目 portal 未授权写入", nil); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "knowledge", "projects", "portal.md")); !os.IsNotExist(err) {
+		t.Fatalf("unauthorized note must not create knowledge file")
+	}
+
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.1", Authenticated: true})
+
+	// 2. 已认证写入项目经验
+	if err := rt.ChatStream(authCtx, "记一下 项目 portal 发布前先预热缓存", nil); err != nil {
+		t.Fatalf("authenticated project note failed: %v", err)
+	}
+	projData, err := os.ReadFile(filepath.Join(dir, "knowledge", "projects", "portal.md"))
+	if err != nil {
+		t.Fatalf("expected project knowledge file: %v", err)
+	}
+	if !strings.Contains(string(projData), "发布前先预热缓存") {
+		t.Fatalf("project knowledge content missing note: %s", string(projData))
+	}
+
+	// 3. 已认证写入机器经验（支持直接识别已知机器名）
+	if err := rt.ChatStream(authCtx, "记一下 gz-prod-1：磁盘根分区空间偏紧", nil); err != nil {
+		t.Fatalf("authenticated server note failed: %v", err)
+	}
+	srvData, err := os.ReadFile(filepath.Join(dir, "knowledge", "servers", "gz-prod-1.md"))
+	if err != nil {
+		t.Fatalf("expected server knowledge file: %v", err)
+	}
+	if !strings.Contains(string(srvData), "磁盘根分区空间偏紧") {
+		t.Fatalf("server knowledge content missing note: %s", string(srvData))
 	}
 }

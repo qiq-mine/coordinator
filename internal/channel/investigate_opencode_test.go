@@ -169,3 +169,79 @@ func TestRegistry_InvestigatorSelection(t *testing.T) {
 		t.Fatalf("opencode mode without readOnlyAccount should fall back to AllowlistInvestigator, got %T", got)
 	}
 }
+
+func TestOpencodeInvestigator_AutoDeniesSubsequentEventStreamPermissions(t *testing.T) {
+	var mu sync.Mutex
+	var deniedIDs []string
+	deniedCh := make(chan string, 2)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/session":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"sess-stream-1"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			// 后续事件里发出 permission.updated 询问
+			_, _ = w.Write([]byte("data: {\"type\":\"permission.updated\",\"properties\":{\"id\":\"perm-stream-1\",\"sessionID\":\"sess-stream-1\",\"type\":\"bash\",\"resource\":\"rm -rf /\"}}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-stream-1/message":
+			// 等待 SSE 中的权限询问被自动 deny 后再返回最终响应
+			<-deniedCh
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"summary":"done"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-stream-1/permissions/perm-stream-1":
+			mu.Lock()
+			deniedIDs = append(deniedIDs, "perm-stream-1")
+			mu.Unlock()
+			deniedCh <- "perm-stream-1"
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && r.URL.Path == "/session/sess-stream-1":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	srv := inventory.Server{
+		Name: "gz-int-1",
+		OS:   "linux",
+		Access: inventory.AccessSpec{
+			Type:            "opencode",
+			URL:             ts.URL,
+			Credential:      "env:OC",
+			ReadOnlyAccount: true,
+		},
+	}
+
+	inv, err := NewOpencodeInvestigator(srv, "secret-oc-pw", ts.Client(), redact.NewScrubber())
+	if err != nil {
+		t.Fatalf("NewOpencodeInvestigator: %v", err)
+	}
+
+	rep, err := inv.Investigate(context.Background(), "排查 502")
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deniedIDs) != 1 || deniedIDs[0] != "perm-stream-1" {
+		t.Fatalf("expected subsequent SSE permission perm-stream-1 to be denied, got %v", deniedIDs)
+	}
+	found := false
+	for _, ev := range rep.Evidence {
+		if strings.Contains(ev, "auto-denied permission id=perm-stream-1") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected denied SSE permission recorded in evidence, got %+v", rep.Evidence)
+	}
+}

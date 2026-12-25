@@ -14,6 +14,8 @@
 1. 连续 10 次稳定触发工具调用与 `ResponseSchema` 结构化输出；
 2. 给定一台机器的只读探测结果（目录、systemd/Windows 服务、监听端口、进程），能够起草可被 `runbook.Parse` 解析、通过 `runbook.LintSafety` 且符合版本目录结构的部署手册。
 
+脚本：`go run ./spikes/v6_model_check`。未配置上述三个环境变量时明确报错并非零退出，不会假装通过。假模型单测覆盖成功、未配置与非法 JSON，日志不含 API key。
+
 **待填实测环境变量**：
 ```bash
 export COORDINATOR_MODEL_BASE_URL="https://model.internal/v1"
@@ -21,6 +23,8 @@ export COORDINATOR_MODEL_API_KEY="..."
 export COORDINATOR_MODEL_NAME="..."
 go run ./spikes/v6_model_check
 ```
+
+当前开发环境仍未配置真实模型，**V6 真实模型实测尚未执行**，结论不得回填为通过。
 
 ## V3（内部机 opencode 执行接口）
 

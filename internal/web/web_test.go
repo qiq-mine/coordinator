@@ -111,6 +111,70 @@ func TestTokenGuard_RejectsQueryAndRateLimits(t *testing.T) {
 	}
 }
 
+type recordingChatModel struct {
+	reply string
+	got   string
+}
+
+func (m *recordingChatModel) Complete(_ context.Context, _, user string) (string, error) {
+	m.got = user
+	return m.reply, nil
+}
+
+func TestChatSSE_SessionIDOptionalAndContinuesAcrossRequests(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "web.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	_ = store.Migrate(context.Background(), db)
+	sdb, err := store.Open(filepath.Join(dir, "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sdb.Close() })
+	_ = store.MigrateSessions(context.Background(), sdb)
+
+	invYAML := "servers: []\nprojects: []\ndeployments: []\n"
+	_ = os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644)
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	_, _ = invMgr.Load(context.Background())
+	ps := plan.NewStore(db)
+	model := &recordingChatModel{reply: "记住了"}
+	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
+	rt := agents.NewRuntime(model, ro, tools.NewActionToolset(ps), invMgr, nil, ps, redact.NewScrubber())
+	rt.SetSessions(agents.NewSessionStore(sdb))
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Inventory:     invMgr,
+		Plans:         ps,
+		Agents:        rt,
+		StaticFS:      fstest.MapFS{"index.html": {Data: []byte("ok")}},
+	})
+	h := srv.Handler()
+
+	post := func(body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader([]byte(body)))
+		req.Header.Set("Authorization", "Bearer secret-operator-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/chat = %d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	post(`{"message":"看看状态"}`)
+	post(`{"message":"我叫小舟","sessionId":"sess-web-1"}`)
+	post(`{"message":"我叫什么","sessionId":"sess-web-1"}`)
+	if !strings.Contains(model.got, "我叫小舟") {
+		t.Fatalf("second request in same session missing history:\n%s", model.got)
+	}
+}
+
 func TestApproveAndChatSSE_DeterministicCard(t *testing.T) {
 	srv, ps, _ := setupTestServer(t)
 	h := srv.Handler()

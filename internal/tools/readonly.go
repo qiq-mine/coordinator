@@ -30,13 +30,19 @@ type ReadOnlyToolset struct {
 	plans    *plan.Store
 	exec     *executor.Engine
 	know     *knowledge.Store
-	scrubber *redact.Scrubber
-	client   *http.Client
+	scrubber     *redact.Scrubber
+	client       *http.Client
+	artifactAuth artifact.StoreAuth
 }
 
 // SetKnowledge 注入经验沉淀 Store（用于 read_knowledge 只读查询）。
 func (t *ReadOnlyToolset) SetKnowledge(k *knowledge.Store) {
 	t.know = k
+}
+
+// SetArtifactStore 接入产物存储地址与已解析凭据，供 resolve_artifact 读取私有存储元数据。
+func (t *ReadOnlyToolset) SetArtifactStore(storeURL, credential string) {
+	t.artifactAuth = artifact.StoreAuth{StoreURL: storeURL, Credential: credential}
 }
 
 // ReadKnowledge 读取项目或机器最近 limit 条经验（默认项目 15 条、机器 10 条）。
@@ -154,7 +160,7 @@ func (t *ReadOnlyToolset) ResolveArtifact(ctx context.Context, projectName, vers
 	}
 	for _, p := range t.inv.Current().Projects {
 		if p.Name == projectName {
-			return artifact.Resolve(ctx, p, version, t.client)
+			return artifact.ResolveWithStore(ctx, p, version, t.client, t.artifactAuth)
 		}
 	}
 	return artifact.Meta{}, fmt.Errorf("project %q not found", projectName)

@@ -53,6 +53,7 @@ type Runtime struct {
 	plans          *plan.Store
 	know           *knowledge.Store
 	scrubber       *redact.Scrubber
+	sessions       *SessionStore
 	onPlanApproved func(planID string)
 }
 
@@ -64,6 +65,11 @@ func (r *Runtime) SetOnPlanApproved(fn func(planID string)) {
 // SetKnowledge 注入经验沉淀 Store（用于规划、诊断与验证判定注入最近经验及沉淀诊断结论）。
 func (r *Runtime) SetKnowledge(k *knowledge.Store) {
 	r.know = k
+}
+
+// SetSessions 注入对话会话存储。未注入时对话仍可工作，只是没有跨请求记忆。
+func (r *Runtime) SetSessions(s *SessionStore) {
+	r.sessions = s
 }
 
 // KnowledgeContext 返回指定项目与相关机器的受限经验上下文（项目最近 15 条，机器各最近 10 条）。
@@ -150,17 +156,32 @@ func (r *Runtime) PlanWithRetry(
 	artifactMeta *artifact.Meta,
 	intentFn func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error),
 ) (*plan.Plan, []plan.ValidationError, error) {
+	return r.planWithCachedProbes(ctx, project, version, parentID, artifactMeta, nil, intentFn)
+}
+
+func (r *Runtime) planWithCachedProbes(
+	ctx context.Context,
+	project string,
+	version string,
+	parentID string,
+	artifactMeta *artifact.Meta,
+	cache *tools.ProbeCache,
+	intentFn func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error),
+) (*plan.Plan, []plan.ValidationError, error) {
 	if r.inv == nil || r.inv.Current() == nil {
 		return nil, nil, fmt.Errorf("inventory not loaded")
 	}
 	inv := r.inv.Current()
 
-	// 先做一次真实只读探测并写入本会话 ProbeCache
-	cache := tools.NewProbeCache()
-	if r.readOnly != nil {
+	// 规划会话只做一次真实只读探测；调用方已探测时复用缓存。
+	if cache == nil {
+		cache = tools.NewProbeCache()
+	}
+	if len(cache.Snapshot()) == 0 && r.readOnly != nil {
 		_, _ = r.readOnly.ProbeCells(ctx, project, cache)
 	}
 	probes := cache.Snapshot()
+	probeText := formatProbeReports(project, reportsForProject(probes, project))
 
 	// 探测 dependsOn 依赖项目，避免校验阶段因 depReports == nil 一律失败
 	depReports := make(map[string][]probe.CellReport)
@@ -203,10 +224,25 @@ func (r *Runtime) PlanWithRetry(
 	}
 
 	var lastErrs []plan.ValidationError
+	var keptDraft string
+	onboarded := false
 	for attempt := 0; attempt < 3; attempt++ {
 		intent, err := intentFn(ctx, attempt, lastErrs)
 		if err != nil {
 			return nil, lastErrs, err
+		}
+		if strings.TrimSpace(intent.Project) == "" {
+			intent.Project = project
+		}
+		if !onboarded {
+			intent, err = r.EnsureOnboardingDraft(ctx, intent, probeText)
+			if err != nil {
+				return nil, lastErrs, err
+			}
+			keptDraft = intent.RunbookDraft
+			onboarded = true
+		} else if strings.TrimSpace(intent.RunbookDraft) == "" {
+			intent.RunbookDraft = keptDraft
 		}
 		intent.Project = project
 		if version != "" {
@@ -318,6 +354,10 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 		return nil, nil, ErrModelNotConfigured
 	}
 	userPrompt := "用户消息：" + r.scrubber.Scrub(prompt)
+	userPrompt = r.appendInventoryContext(userPrompt)
+	cache := tools.NewProbeCache()
+	userPrompt = r.appendLiveProbeContext(ctx, userPrompt, project+" "+prompt, cache)
+	userPrompt = r.appendRunbookContext(userPrompt, project+" "+prompt)
 	if kctx := r.KnowledgeContextForProject(project); kctx != "" {
 		userPrompt += "\n\n历史经验：\n" + kctx
 	}
@@ -333,7 +373,7 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 	if targetProject == "" {
 		targetProject = project
 	}
-	p, valErrs, planErr := r.PlanWithRetry(ctx, targetProject, action.Version, action.ParentID, nil,
+	p, valErrs, planErr := r.planWithCachedProbes(ctx, targetProject, action.Version, action.ParentID, nil, cache,
 		func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error) {
 			if attempt == 0 {
 				return action.Intent, nil
@@ -360,12 +400,33 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 }
 
 // ChatStream 处理总管对话请求，流式输出只读工具调用轨迹、文字回复与确定性计划卡片。
+// 未传 sessionID 时使用 default，保持旧客户端只发 message 的兼容行为。
 func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(StreamEvent)) error {
+	return r.ChatStreamSession(ctx, "", message, onEvent)
+}
+
+// ChatStreamSession 在指定会话中处理对话，并把历史注入后续请求。
+func (r *Runtime) ChatStreamSession(ctx context.Context, sessionID, message string, onEvent func(StreamEvent)) error {
+	sessionID = normalizeSessionID(sessionID)
+	var assistantBuf []string
 	emit := func(ev StreamEvent) {
+		if ev.Type == "text" && strings.TrimSpace(ev.Text) != "" {
+			assistantBuf = append(assistantBuf, ev.Text)
+		}
 		if onEvent != nil {
 			onEvent(ev)
 		}
 	}
+	defer func() {
+		if r.sessions == nil {
+			return
+		}
+		persistCtx := context.Background()
+		_ = r.sessions.Append(persistCtx, sessionID, "user", r.scrubber.Scrub(message))
+		if reply := strings.TrimSpace(strings.Join(assistantBuf, "\n")); reply != "" {
+			_ = r.sessions.Append(persistCtx, sessionID, "assistant", r.scrubber.Scrub(reply))
+		}
+	}()
 
 	// 1. 输出只读清单查询轨迹
 	t0 := time.Now()
@@ -430,6 +491,10 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 		sysPrompt := chatPlanSysPrompt
 
 		var promptBuf strings.Builder
+		if hist := r.sessionHistoryPrompt(ctx, sessionID); hist != "" {
+			promptBuf.WriteString(hist)
+			promptBuf.WriteString("\n\n")
+		}
 		promptBuf.WriteString("用户消息：")
 		promptBuf.WriteString(r.scrubber.Scrub(message))
 		if r.plans != nil {
@@ -443,12 +508,24 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 				}
 			}
 		}
+		if sum := r.inventorySummaryForPrompt(); sum != "" {
+			promptBuf.WriteString("\n\n当前清单摘要：\n")
+			promptBuf.WriteString(sum)
+		}
+		if psum := r.cachedProbeSummaryForPrompt(ctx, message); strings.TrimSpace(psum) != "" {
+			promptBuf.WriteString("\n\n最近观测：\n")
+			promptBuf.WriteString(psum)
+		}
+		if rb := r.runbookSummaryForPrompt(message); strings.TrimSpace(rb) != "" {
+			promptBuf.WriteString("\n\n已有部署手册：\n")
+			promptBuf.WriteString(rb)
+		}
 		if kctx := r.knowledgeContextForMessage(message); kctx != "" {
 			promptBuf.WriteString("\n\n历史经验：\n")
 			promptBuf.WriteString(kctx)
 		}
 
-		reply, err := r.model.Complete(ctx, sysPrompt, promptBuf.String())
+		reply, streamedText, err := r.completeChatReply(ctx, sysPrompt, promptBuf.String(), emit)
 		if err != nil {
 			emit(StreamEvent{Type: "text", Text: "模型调用不可用，已切换为只读降级模式：" + r.scrubber.Scrub(err.Error())})
 			emit(StreamEvent{Type: "done"})
@@ -505,7 +582,9 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 			return nil
 		}
 
-		emit(StreamEvent{Type: "text", Text: r.scrubber.Scrub(reply)})
+		if !streamedText {
+			emit(StreamEvent{Type: "text", Text: r.scrubber.Scrub(reply)})
+		}
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}

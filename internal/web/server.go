@@ -563,7 +563,8 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleChatSSE(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Message string `json:"message"`
+		Message   string `json:"message"`
+		SessionID string `json:"sessionId"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
@@ -578,7 +579,7 @@ func (s *Server) handleChatSSE(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, flusher, "done", map[string]string{})
 		return
 	}
-	_ = s.agents.ChatStream(r.Context(), body.Message, func(ev agents.StreamEvent) {
+	_ = s.agents.ChatStreamSession(r.Context(), body.SessionID, body.Message, func(ev agents.StreamEvent) {
 		switch ev.Type {
 		case "plan_card":
 			if p, ok := ev.PlanCard.(*plan.Plan); ok {

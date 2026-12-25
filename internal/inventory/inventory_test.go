@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -266,5 +267,24 @@ func TestGitRepo_ConflictResetsClean(t *testing.T) {
 	}
 	if strings.TrimSpace(string(status)) != "" {
 		t.Errorf("expected clean working tree after conflict, got:\n%s", string(status))
+	}
+}
+
+func TestExampleInventoryYAML_Validates(t *testing.T) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	path := filepath.Join(filepath.Dir(file), "..", "..", "examples", "inventory.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := ParseYAMLStrict(raw)
+	if err != nil {
+		t.Fatalf("examples/inventory.yaml must pass inventory validation: %v", err)
+	}
+	if err := Validate(inv); err != nil {
+		t.Fatal(err)
 	}
 }

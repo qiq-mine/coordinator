@@ -62,7 +62,7 @@ flowchart LR
 | 项 | 选型 | 说明 |
 | --- | --- | --- |
 | 语言 | Go（跟随 ADK 要求，当前为 1.26） | 单个二进制，部署简单 |
-| 智能体框架 | `google.golang.org/adk/v2`（当前 v2.11.0） | 用 `llmagent`、`tool/functiontool`、`session/database`、`runner`；执行器不依赖实验性 `workflow` 编排 |
+| 智能体框架 | 第一阶段不引入 Google ADK | 手写 OpenAI 兼容 Chat Completions（含 SSE 流式）；会话落在 `adk_sessions.db` 的自有表。决定见 §6.4 |
 | 模型 | 待定；接入路径为 `model/openaimodel` 的 Chat Completions 模式 | 国内模型和 vLLM 都提供 OpenAI 兼容接口。该包是实验特性 |
 | 存储 | SQLite（`github.com/glebarez/sqlite`，纯 Go，ADK 自身也依赖它） | 分库：`coordinator.db`（业务数据）与 `adk_sessions.db`（ADK 会话），避免框架升级影响核心表；开启 `WAL` 与 `_busy_timeout=5000` |
 | SSH | `golang.org/x/crypto/ssh` | TOFU 主机指纹存于 `coordinator.db` 的 `known_hosts` 表 |
@@ -301,7 +301,7 @@ os:
 
 ## 6. 智能体设计
 
-所有智能体都用 `llmagent` 构建，严禁挂载任何修改目标机器的工具。
+智能体运行时不挂载任何修改目标机器的工具。第一阶段不使用 ADK `llmagent`，由 `internal/agents.Runtime` 编排总管、规划、判定与诊断。
 
 | 智能体 | 触发 | 工具 | 输出 |
 | --- | --- | --- | --- |
@@ -347,6 +347,10 @@ os:
 - `dependsOn` 依赖项目已探测；若依赖项目不健康，必须在 `Risks` 中明示或阻断。
 - `Impact.EstimatedDuration > 0`、停机说明、`Risks`、`Uncertainties` 均已填写（风险无异常时可显式写「无」）。
 - `FailurePlan` 与 `Waves` 的机器范围一致，并通过 `runbook.LintSafety` 检查（严重危险模式阻断）。
+
+### 6.4 智能体实现偏差（issue #25）
+
+需求原稿写 Google ADK Go。第一阶段实现选择不引入该依赖，原因与补齐范围见 [requirements.md](requirements.md)「智能体实现偏差」。设计上仍保持：智能体只读、计划由程序渲染锁定、会话库与 `coordinator.db` 分离。普通对话只注入最近观测，不在调模型前做真实探测；规划时再探测一次并复用缓存。规划提示词带上清单摘要、相关探测、已有手册和历史经验，并对清单条目、手册正文和会话原文做长度上限。无手册或缺少某一 OS 手册的项目走首次接入专用流程。
 
 ## 7. 计划
 

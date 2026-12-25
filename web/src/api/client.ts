@@ -2,12 +2,35 @@ import type { MatrixCell, PlanCardView, RunRecord, StepRecord, Suggestion } from
 
 let memoryToken = '';
 
+const chatSessionStorageKey = 'coordinator.chatSessionId';
+
 export function setOperatorToken(tok: string): void {
   memoryToken = tok.trim();
 }
 
 export function getOperatorToken(): string {
   return memoryToken;
+}
+
+export function getChatSessionId(): string {
+  try {
+    const existing = localStorage.getItem(chatSessionStorageKey)?.trim();
+    if (existing) {
+      return existing;
+    }
+  } catch {
+    // 隐私模式等场景下 localStorage 可能不可用
+  }
+  const id =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `sess-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  try {
+    localStorage.setItem(chatSessionStorageKey, id);
+  } catch {
+    // ignore
+  }
+  return id;
 }
 
 export class AuthRequiredError extends Error {

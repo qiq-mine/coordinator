@@ -25,6 +25,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 These files are adapted copies of Mose Live Status, Status Badges, Toast Stack,
-Filter Chip, Release Track, Search Field, and related motion patterns. Original
-click-to-cycle status switching, oversized controls, sample replay buttons, and
-embedded media were removed for the coordinator operations console.
+Filter Chip, and Release Track. Original click-to-cycle status switching,
+oversized controls, sample replay buttons, and embedded media were removed for
+the coordinator operations console.

@@ -1,4 +1,4 @@
-import { AuthRequiredError, getOperatorToken } from './client';
+import { AuthRequiredError, getChatSessionId, getOperatorToken } from './client';
 import type { ExecutorEvent, PlanCardView, ToolTraceEvent } from './types';
 
 export interface ChatSSEHandlers {
@@ -17,7 +17,7 @@ export async function streamChat(message: string, handlers: ChatSSEHandlers, sig
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ message, sessionId: getChatSessionId() }),
     signal,
   });
 

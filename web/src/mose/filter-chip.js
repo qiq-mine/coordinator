@@ -75,9 +75,9 @@
       </style>
       <div class="chip">
         <button class="main" type="button" aria-expanded="${this.open}" aria-haspopup="listbox">
-          <span>${label}</span><b>${selected.size}</b>
+          <span>${label}</span>${selected.size ? `<b>${selected.size}</b>` : ''}
         </button>
-        <button class="reset" type="button" aria-label="清空筛选">×</button>
+        ${selected.size ? '<button class="reset" type="button" aria-label="清空筛选">×</button>' : ''}
       </div>
       <div class="panel" ${this.open ? '' : 'hidden'} role="listbox"></div>`;
       const panel = this.shadowRoot.querySelector('.panel');
@@ -98,7 +98,7 @@
         this.open = !this.open;
         this.render();
       });
-      this.shadowRoot.querySelector('.reset').addEventListener('click', () => {
+      this.shadowRoot.querySelector('.reset')?.addEventListener('click', () => {
         this.setAttribute('selected', '');
         this.emit([]);
       });

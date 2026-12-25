@@ -47,6 +47,47 @@
   75%, 100% { transform: scale(2.2); opacity: 0; }
 }
 
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--badge-bd);
+  background: var(--badge-bg);
+  color: var(--badge-fg);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  vertical-align: middle;
+}
+
+.status-badge svg { width: 12px; height: 12px; flex: none; }
+.status-badge-spin { animation: status-badge-turn 1.4s linear infinite; }
+@keyframes status-badge-turn { to { transform: rotate(360deg); } }
+
+.status-badge-pending_approval { --badge-bg: #f6e6df; --badge-fg: #8a4330; --badge-bd: #e4c2b4; }
+.status-badge-blocked, .status-badge-failed, .status-badge-rejected { --badge-bg: #f8e8e6; --badge-fg: #9a2f2f; --badge-bd: #eccfcb; }
+.status-badge-running, .status-badge-approved { --badge-bg: #e4f3f0; --badge-fg: #1f6a5d; --badge-bd: #c5e2db; }
+.status-badge-succeeded, .status-badge-resolved { --badge-bg: #e7f4ea; --badge-fg: #1f6b38; --badge-bd: #cfe6d4; }
+.status-badge-halted { --badge-bg: #f8efd4; --badge-fg: #8a6808; --badge-bd: #ead9a4; }
+.status-badge-draft, .status-badge-superseded, .status-badge-cancelled { --badge-bg: #efe9de; --badge-fg: #6c6a64; --badge-bd: #e6dfd8; }
+
+[data-theme="dark"] .status-badge-pending_approval { --badge-bg: #3a2a24; --badge-fg: #f0c2b0; --badge-bd: #5a3d32; }
+[data-theme="dark"] .status-badge-blocked,
+[data-theme="dark"] .status-badge-failed,
+[data-theme="dark"] .status-badge-rejected { --badge-bg: #3a2220; --badge-fg: #f0b4ae; --badge-bd: #5a3330; }
+[data-theme="dark"] .status-badge-running,
+[data-theme="dark"] .status-badge-approved { --badge-bg: #1d3330; --badge-fg: #b7e0d6; --badge-bd: #2d4a44; }
+[data-theme="dark"] .status-badge-succeeded,
+[data-theme="dark"] .status-badge-resolved { --badge-bg: #1d3324; --badge-fg: #b7e0c2; --badge-bd: #2d4a36; }
+[data-theme="dark"] .status-badge-halted { --badge-bg: #3a3118; --badge-fg: #f0d48a; --badge-bd: #5a4a22; }
+[data-theme="dark"] .status-badge-draft,
+[data-theme="dark"] .status-badge-superseded,
+[data-theme="dark"] .status-badge-cancelled { --badge-bg: #252320; --badge-fg: #a09d96; --badge-bd: #34312d; }
+
 @media (prefers-reduced-motion: reduce) {
-  .live-status-healthy i::after { animation: none; }
+  .live-status-healthy i::after,
+  .status-badge-spin { animation: none; }
 }

@@ -63,8 +63,8 @@ func (r *Runtime) similarRunbooks(project string) string {
 	return strings.Join(parts, "\n\n")
 }
 
-// EnsureOnboardingDraft 在项目尚无部署手册时：只读探测目标机、参考同类手册、起草并通过 Parse/LintSafety。
-func (r *Runtime) EnsureOnboardingDraft(ctx context.Context, intent plan.Intent) (plan.Intent, error) {
+// EnsureOnboardingDraft 在项目缺少任一目标 OS 手册时：参考已有探测和同类手册、起草并通过 Parse/LintSafety。
+func (r *Runtime) EnsureOnboardingDraft(ctx context.Context, intent plan.Intent, probeText string) (plan.Intent, error) {
 	if intent.Project == "" || len(r.missingRunbookOS(intent.Project)) == 0 {
 		return intent, nil
 	}
@@ -78,7 +78,11 @@ func (r *Runtime) EnsureOnboardingDraft(ctx context.Context, intent plan.Intent)
 		return intent, fmt.Errorf("首次接入需要模型起草部署手册")
 	}
 
-	probeText := r.probeSummaryForPrompt(ctx, intent.Project)
+	if strings.TrimSpace(probeText) == "" && r.readOnly != nil {
+		if reps, err := r.readOnly.ProbeCells(ctx, intent.Project, nil); err == nil {
+			probeText = formatProbeReports(intent.Project, reps)
+		}
+	}
 	similar := r.similarRunbooks(intent.Project)
 	sys := "你是首次接入助手。根据只读探测和同类项目手册起草部署手册 Markdown。" +
 		"必须包含唯一的 coordinator-runbook YAML 代码块，含 deploy/verify/rollback。" +

@@ -156,17 +156,32 @@ func (r *Runtime) PlanWithRetry(
 	artifactMeta *artifact.Meta,
 	intentFn func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error),
 ) (*plan.Plan, []plan.ValidationError, error) {
+	return r.planWithCachedProbes(ctx, project, version, parentID, artifactMeta, nil, intentFn)
+}
+
+func (r *Runtime) planWithCachedProbes(
+	ctx context.Context,
+	project string,
+	version string,
+	parentID string,
+	artifactMeta *artifact.Meta,
+	cache *tools.ProbeCache,
+	intentFn func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error),
+) (*plan.Plan, []plan.ValidationError, error) {
 	if r.inv == nil || r.inv.Current() == nil {
 		return nil, nil, fmt.Errorf("inventory not loaded")
 	}
 	inv := r.inv.Current()
 
-	// 先做一次真实只读探测并写入本会话 ProbeCache
-	cache := tools.NewProbeCache()
-	if r.readOnly != nil {
+	// 规划会话只做一次真实只读探测；调用方已探测时复用缓存。
+	if cache == nil {
+		cache = tools.NewProbeCache()
+	}
+	if len(cache.Snapshot()) == 0 && r.readOnly != nil {
 		_, _ = r.readOnly.ProbeCells(ctx, project, cache)
 	}
 	probes := cache.Snapshot()
+	probeText := formatProbeReports(project, reportsForProject(probes, project))
 
 	// 探测 dependsOn 依赖项目，避免校验阶段因 depReports == nil 一律失败
 	depReports := make(map[string][]probe.CellReport)
@@ -209,6 +224,8 @@ func (r *Runtime) PlanWithRetry(
 	}
 
 	var lastErrs []plan.ValidationError
+	var keptDraft string
+	onboarded := false
 	for attempt := 0; attempt < 3; attempt++ {
 		intent, err := intentFn(ctx, attempt, lastErrs)
 		if err != nil {
@@ -217,9 +234,15 @@ func (r *Runtime) PlanWithRetry(
 		if strings.TrimSpace(intent.Project) == "" {
 			intent.Project = project
 		}
-		intent, err = r.EnsureOnboardingDraft(ctx, intent)
-		if err != nil {
-			return nil, lastErrs, err
+		if !onboarded {
+			intent, err = r.EnsureOnboardingDraft(ctx, intent, probeText)
+			if err != nil {
+				return nil, lastErrs, err
+			}
+			keptDraft = intent.RunbookDraft
+			onboarded = true
+		} else if strings.TrimSpace(intent.RunbookDraft) == "" {
+			intent.RunbookDraft = keptDraft
 		}
 		intent.Project = project
 		if version != "" {
@@ -332,7 +355,8 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 	}
 	userPrompt := "用户消息：" + r.scrubber.Scrub(prompt)
 	userPrompt = r.appendInventoryContext(userPrompt)
-	userPrompt = r.appendProbeContext(ctx, userPrompt, project+" "+prompt)
+	cache := tools.NewProbeCache()
+	userPrompt = r.appendLiveProbeContext(ctx, userPrompt, project+" "+prompt, cache)
 	userPrompt = r.appendRunbookContext(userPrompt, project+" "+prompt)
 	if kctx := r.KnowledgeContextForProject(project); kctx != "" {
 		userPrompt += "\n\n历史经验：\n" + kctx
@@ -349,7 +373,7 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 	if targetProject == "" {
 		targetProject = project
 	}
-	p, valErrs, planErr := r.PlanWithRetry(ctx, targetProject, action.Version, action.ParentID, nil,
+	p, valErrs, planErr := r.planWithCachedProbes(ctx, targetProject, action.Version, action.ParentID, nil, cache,
 		func(ctx context.Context, attempt int, prevErrs []plan.ValidationError) (plan.Intent, error) {
 			if attempt == 0 {
 				return action.Intent, nil
@@ -488,8 +512,8 @@ func (r *Runtime) ChatStreamSession(ctx context.Context, sessionID, message stri
 			promptBuf.WriteString("\n\n当前清单摘要：\n")
 			promptBuf.WriteString(sum)
 		}
-		if psum := r.probeSummaryForPrompt(ctx, message); strings.TrimSpace(psum) != "" {
-			promptBuf.WriteString("\n\n只读探测结果：\n")
+		if psum := r.cachedProbeSummaryForPrompt(ctx, message); strings.TrimSpace(psum) != "" {
+			promptBuf.WriteString("\n\n最近观测：\n")
 			promptBuf.WriteString(psum)
 		}
 		if rb := r.runbookSummaryForPrompt(message); strings.TrimSpace(rb) != "" {

@@ -17,8 +17,11 @@ import (
 	"github.com/qiq-mine/coordinator/internal/auth"
 	"github.com/qiq-mine/coordinator/internal/channel"
 	"github.com/qiq-mine/coordinator/internal/executor"
+	"sync/atomic"
+
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/knowledge"
+	"github.com/qiq-mine/coordinator/internal/observe"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/probe"
 	"github.com/qiq-mine/coordinator/internal/redact"
@@ -166,6 +169,18 @@ func TestChatStream_EmitsToolTraceAndTextAndChecksAuth(t *testing.T) {
 type fakeProbeChannel struct{ out string }
 
 func (f fakeProbeChannel) Exec(context.Context, string, time.Duration) (channel.ExecResult, error) {
+	return channel.ExecResult{Output: f.out, ExitCode: 0}, nil
+}
+
+type countingProbeChannel struct {
+	out string
+	n   *atomic.Int32
+}
+
+func (f countingProbeChannel) Exec(context.Context, string, time.Duration) (channel.ExecResult, error) {
+	if f.n != nil {
+		f.n.Add(1)
+	}
 	return channel.ExecResult{Output: f.out, ExitCode: 0}, nil
 }
 
@@ -436,18 +451,32 @@ deployments:
 	if _, err := invMgr.Load(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+	var probes atomic.Int32
+	prober := probe.NewProber(fakeProbeProvider{ch: countingProbeChannel{
 		out: "---VERSION---\nv1.2.2\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.2.2\n",
+		n:   &probes,
 	}}, 5*time.Second)
 	m := &fakeModel{reply: "收到"}
 	ps := plan.NewStore(db)
-	ro := tools.NewReadOnlyToolset(invMgr, nil, prober, nil, nil, ps, nil, redact.NewScrubber())
+	obs := observe.NewStore(db)
+	_ = obs.Upsert(context.Background(), []probe.CellReport{{
+		Cell:          inventory.CellKey{Project: "portal", Server: "gz-prod-1"},
+		Version:       "v1.2.2",
+		Status:        "healthy",
+		DiskUsedPct:   20,
+		ServiceStatus: "active",
+		CheckedAt:     time.Now().UTC(),
+	}})
+	ro := tools.NewReadOnlyToolset(invMgr, nil, prober, obs, nil, ps, nil, redact.NewScrubber())
 	rt := NewRuntime(m, ro, tools.NewActionToolset(ps), invMgr, nil, ps, redact.NewScrubber())
-	if err := rt.ChatStream(context.Background(), "发一下 portal", nil); err != nil {
+	if err := rt.ChatStream(context.Background(), "portal 现在什么情况", nil); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(m.got, "只读探测结果") || !strings.Contains(m.got, "v1.2.2") || !strings.Contains(m.got, "portal@gz-prod-1") {
-		t.Fatalf("probe results missing from prompt:\n%s", m.got)
+	if probes.Load() != 0 {
+		t.Fatalf("ordinary chat live-probed %d times", probes.Load())
+	}
+	if !strings.Contains(m.got, "最近观测") || !strings.Contains(m.got, "v1.2.2") || !strings.Contains(m.got, "portal@gz-prod-1") {
+		t.Fatalf("cached observations missing from prompt:\n%s", m.got)
 	}
 }
 
@@ -1289,6 +1318,171 @@ deployments:
 	}
 }
 
+func TestPlanFromPrompt_ReusesProbeCache(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "plan-probe-once.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+    tags: [正式]
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rb := "# portal\n\n```yaml coordinator-runbook\ndeploy:\n  - name: d\n    run: echo deploy {{version}}\nverify:\n  - name: v\n    run: echo ok\nrollback:\n  - name: r\n    run: echo rollback\n```\n"
+	if err := os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(rb), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var probes atomic.Int32
+	prober := probe.NewProber(fakeProbeProvider{ch: countingProbeChannel{
+		out: "---VERSION---\nv1.0.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.0.0\n",
+		n:   &probes,
+	}}, 5*time.Second)
+	ps := plan.NewStore(db)
+	rbStore := runbook.NewStore(repo)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, prober, nil, nil, ps, nil, redact.NewScrubber())
+	planJSON := `{"action":"plan","project":"portal","version":"v1.1.0","intent":{"title":"发布 portal","project":"portal","ref":"v1.1.0","version":"v1.1.0","waves":[{"name":"正式","servers":["gz-1"]}],"failurePlan":{"stopAt":"当前波次","rollbackTo":"v1.0.0"},"risks":["在正式机现场构建（build.where=target）"],"uncertainties":["无"],"impact":{"estimatedDuration":60000000000}}}`
+	rt := NewRuntime(&fakeModel{reply: planJSON}, ro, tools.NewActionToolset(ps), invMgr, rbStore, ps, redact.NewScrubber())
+	if _, err := ro.ProbeCells(context.Background(), "portal", nil); err != nil {
+		t.Fatal(err)
+	}
+	once := probes.Load()
+	if once == 0 {
+		t.Fatal("expected probe commands for one cell")
+	}
+	probes.Store(0)
+	if _, _, err := rt.PlanFromPrompt(context.Background(), "portal", "发布 portal 到 v1.1.0"); err != nil {
+		t.Fatalf("PlanFromPrompt: %v", err)
+	}
+	if probes.Load() != once {
+		t.Fatalf("planning probed %d times, want one ProbeCells (%d)", probes.Load(), once)
+	}
+}
+
+func TestPlanWithRetry_DoesNotRedraftOnRetry(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "redraft.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+    tags: [正式]
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rbStore := runbook.NewStore(repo)
+	ps := plan.NewStore(db)
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv0.9.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv0.9.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, prober, nil, nil, ps, nil, redact.NewScrubber())
+	model := &countingDraftModel{draft: linuxOnboardingDraft()}
+	rt := NewRuntime(model, ro, tools.NewActionToolset(ps), invMgr, rbStore, ps, redact.NewScrubber())
+
+	_, _, err = rt.PlanWithRetry(context.Background(), "portal", "v1.0.0", "", nil,
+		func(_ context.Context, attempt int, _ []plan.ValidationError) (plan.Intent, error) {
+			intent := plan.Intent{
+				Title:         "首次接入 portal",
+				Project:       "portal",
+				Ref:           "v1.0.0",
+				Version:       "v1.0.0",
+				FailurePlan:   plan.FailurePlan{StopAt: "当前波次", RollbackTo: "上一版"},
+				Risks:         []string{"在正式机现场构建（build.where=target）"},
+				Uncertainties: []string{"无"},
+				Impact:        plan.Impact{EstimatedDuration: time.Minute},
+			}
+			if attempt == 0 {
+				return intent, nil // missing waves -> validation retry
+			}
+			intent.Waves = []plan.IntentWave{{Name: "正式", Servers: []string{"gz-1"}}}
+			return intent, nil
+		})
+	if err != nil {
+		t.Fatalf("PlanWithRetry: %v", err)
+	}
+	if model.drafts != 1 {
+		t.Fatalf("onboarding draft calls = %d, want 1", model.drafts)
+	}
+}
+
+type countingDraftModel struct {
+	draft  string
+	drafts int
+}
+
+func (m *countingDraftModel) Complete(_ context.Context, sys, _ string) (string, error) {
+	if strings.Contains(sys, "首次接入助手") {
+		m.drafts++
+		return m.draft, nil
+	}
+	return "", fmt.Errorf("unexpected model call")
+}
+
 func linuxOnboardingDraft() string {
 	return `# portal 首次接入手册
 
@@ -1362,4 +1556,3 @@ os:
         run: echo rollback previous.{{planID}}
 ` + "```\n"
 }
-

@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/qiq-mine/coordinator/internal/inventory"
+	"github.com/qiq-mine/coordinator/internal/probe"
+	"github.com/qiq-mine/coordinator/internal/tools"
 )
 
 // inventorySummaryForPrompt 返回给规划模型看的清单摘要（项目、机器、格子），不含凭据引用。
@@ -94,31 +98,56 @@ func (r *Runtime) projectsMentioned(message string) []string {
 	return names
 }
 
-// probeSummaryForPrompt 对消息相关项目做只读探测，并把结果写成提示词上下文。
-func (r *Runtime) probeSummaryForPrompt(ctx context.Context, message string) string {
+func reportsForProject(probes map[inventory.CellKey]probe.CellReport, project string) []probe.CellReport {
+	var reps []probe.CellReport
+	for _, rep := range probes {
+		if rep.Cell.Project == project {
+			reps = append(reps, rep)
+		}
+	}
+	return reps
+}
+
+func formatProbeReports(project string, reps []probe.CellReport) string {
+	if len(reps) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "项目 %s：\n", project)
+	for _, rep := range reps {
+		fmt.Fprintf(&b, "- %s version=%s status=%s disk=%d%% service=%s weakVerify=%v",
+			rep.Cell, rep.Version, rep.Status, rep.DiskUsedPct, rep.ServiceStatus, rep.WeakVerify)
+		if len(rep.Releases) > 0 {
+			fmt.Fprintf(&b, " releases=%s", strings.Join(rep.Releases, ","))
+		}
+		if rep.Error != "" {
+			fmt.Fprintf(&b, " error=%s", rep.Error)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// cachedProbeSummaryForPrompt 用最近一次观测快照，不发起真实探测。
+func (r *Runtime) cachedProbeSummaryForPrompt(ctx context.Context, message string) string {
 	if r.readOnly == nil {
+		return ""
+	}
+	latest, err := r.readOnly.QueryObservations(ctx)
+	if err != nil || len(latest) == 0 {
 		return ""
 	}
 	var parts []string
 	for _, project := range r.projectsMentioned(message) {
-		reps, err := r.readOnly.ProbeCells(ctx, project, nil)
-		if err != nil || len(reps) == 0 {
-			continue
-		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "项目 %s：\n", project)
-		for _, rep := range reps {
-			fmt.Fprintf(&b, "- %s version=%s status=%s disk=%d%% service=%s weakVerify=%v",
-				rep.Cell, rep.Version, rep.Status, rep.DiskUsedPct, rep.ServiceStatus, rep.WeakVerify)
-			if len(rep.Releases) > 0 {
-				fmt.Fprintf(&b, " releases=%s", strings.Join(rep.Releases, ","))
+		var reps []probe.CellReport
+		for _, rep := range latest {
+			if rep.Cell.Project == project {
+				reps = append(reps, rep)
 			}
-			if rep.Error != "" {
-				fmt.Fprintf(&b, " error=%s", rep.Error)
-			}
-			b.WriteByte('\n')
 		}
-		parts = append(parts, b.String())
+		if text := formatProbeReports(project, reps); text != "" {
+			parts = append(parts, text)
+		}
 	}
 	out := strings.Join(parts, "\n")
 	if r.scrubber != nil {
@@ -127,8 +156,30 @@ func (r *Runtime) probeSummaryForPrompt(ctx context.Context, message string) str
 	return out
 }
 
-func (r *Runtime) appendProbeContext(ctx context.Context, prompt, message string) string {
-	sum := r.probeSummaryForPrompt(ctx, message)
+// liveProbeSummaryForPrompt 对消息相关项目做真实只读探测。
+func (r *Runtime) liveProbeSummaryForPrompt(ctx context.Context, message string, cache *tools.ProbeCache) string {
+	if r.readOnly == nil {
+		return ""
+	}
+	var parts []string
+	for _, project := range r.projectsMentioned(message) {
+		reps, err := r.readOnly.ProbeCells(ctx, project, cache)
+		if err != nil || len(reps) == 0 {
+			continue
+		}
+		if text := formatProbeReports(project, reps); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	out := strings.Join(parts, "\n")
+	if r.scrubber != nil {
+		return r.scrubber.Scrub(out)
+	}
+	return out
+}
+
+func (r *Runtime) appendLiveProbeContext(ctx context.Context, prompt, message string, cache *tools.ProbeCache) string {
+	sum := r.liveProbeSummaryForPrompt(ctx, message, cache)
 	if strings.TrimSpace(sum) == "" {
 		return prompt
 	}

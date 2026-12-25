@@ -1,0 +1,96 @@
+# 清单仓库示例。复制到独立 GitLab 仓库根目录后按实际项目改字段。
+# 凭据只写 env: 或 file: 引用，不要写明文。观测数据不进本文件。
+servers:
+  - name: gz-prod-1
+    address: 10.10.0.11
+    os: linux
+    access:
+      type: opencode
+      url: http://10.10.0.11:4096
+      credential: env:OC_GZ_PROD_1
+    tags: [正式]
+
+  - name: gz-canary-1
+    address: 10.10.0.12
+    os: linux
+    access:
+      type: opencode
+      url: http://10.10.0.12:4096
+      credential: env:OC_GZ_CANARY_1
+    tags: [灰度]
+
+  - name: hk-ext-1
+    address: 203.0.113.5
+    os: linux
+    access:
+      type: ssh
+      user: deploy
+      port: 22
+      credential: file:/etc/coordinator/keys/hk-ext-1
+    tags: [正式, 外部]
+
+  - name: win-prod-1
+    address: 10.10.0.21
+    os: windows
+    access:
+      type: ssh
+      user: deploy
+      port: 22
+      credential: env:SSH_WIN_PROD_1
+    tags: [正式]
+
+projects:
+  - name: portal
+    type: web
+    repo: frontend/portal
+    branch: main
+    build:
+      where: ci
+      command: npm ci && npm run build
+      artifact: https://artifacts.example/portal/{{version}}.tar.gz
+    verify: canary-then-prod
+    rollback: 切回上一版本目录
+    healthUrl: http://127.0.0.1:8080/healthz
+    dependsOn: [api]
+    notes: 发布后如有缓存，先核对健康检查再判失败
+
+  - name: api
+    type: service
+    repo: backend/api
+    branch: main
+    build:
+      where: ci
+      artifact: https://artifacts.example/api/{{version}}.tar.gz
+    verify: smoke
+    rollback: 切回上一版本目录
+    healthUrl: http://127.0.0.1:9000/healthz
+
+deployments:
+  - project: portal
+    server: gz-canary-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+    tags: [灰度]
+    keepReleases: 3
+  - project: portal
+    server: gz-prod-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+    tags: [正式]
+  - project: api
+    server: gz-prod-1
+    dir: /srv/api
+    port: 9000
+    service: api
+  - project: api
+    server: hk-ext-1
+    dir: /srv/api
+    port: 9000
+    service: api
+  - project: api
+    server: win-prod-1
+    dir: C:\srv\api
+    port: 9000
+    service: api

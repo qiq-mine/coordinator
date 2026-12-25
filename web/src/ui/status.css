@@ -187,6 +187,52 @@
 }
 .filter-chip-panel button[aria-pressed="true"] { background: var(--bg-card); }
 
+.release-track {
+  padding: 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  background: var(--bg-card);
+  color: var(--text-ink);
+}
+.release-track h3 { margin: 0 0 8px; font-size: 13px; font-weight: 500; }
+.release-track nav { position: relative; }
+.release-track nav::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  background: var(--border-hairline);
+}
+.release-track button {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 32px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+}
+.release-track i {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid var(--bg-card);
+  background: var(--border-hairline);
+}
+.release-track button[aria-pressed="true"] { color: var(--text-ink); }
+.release-track button[aria-pressed="true"] i { background: #cc785c; }
+.release-track small { margin-left: auto; font-family: var(--font-mono); font-size: 11px; font-weight: 400; }
+
 @keyframes toast-show {
   from { opacity: 0; transform: translateY(8px); }
 }

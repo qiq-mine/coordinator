@@ -72,6 +72,7 @@ func ResolveWithStore(ctx context.Context, project inventory.Project, version st
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
+	client = clientWithoutCrossHostCredentials(client, auth)
 
 	headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, artifactURL, nil)
 	if err != nil {
@@ -147,6 +148,32 @@ func applyStoreAuth(req *http.Request, auth StoreAuth) {
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+cred)
+}
+
+// clientWithoutCrossHostCredentials 复制 client，并在跨主机重定向时去掉 Authorization。
+// 即使调用方传入自定义 CheckRedirect，跨主机也不得转发产物存储凭据。
+func clientWithoutCrossHostCredentials(base *http.Client, auth StoreAuth) *http.Client {
+	cloned := *base
+	orig := cloned.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if orig != nil {
+			if err := orig(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if len(via) == 0 {
+			return nil
+		}
+		prev := via[len(via)-1]
+		if prev.URL == nil || req.URL == nil || !strings.EqualFold(prev.URL.Host, req.URL.Host) || !sameStoreHost(auth.StoreURL, req.URL) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+		}
+		return nil
+	}
+	return &cloned
 }
 
 func sameStoreHost(storeURL string, target *url.URL) bool {

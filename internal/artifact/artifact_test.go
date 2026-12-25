@@ -112,6 +112,51 @@ func TestResolveWithStore_SendsCredentialOnlyToConfiguredHost(t *testing.T) {
 	}
 }
 
+func TestResolveWithStore_DoesNotForwardCredentialOnCrossHostRedirect(t *testing.T) {
+	const wantSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const token = "store-secret-token"
+
+	var redirectedAuth atomic.Value
+	redirectedAuth.Store("unset")
+
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectedAuth.Store(r.Header.Get("Authorization"))
+		switch {
+		case strings.HasSuffix(r.URL.Path, ".tar.gz") && r.Method == http.MethodHead:
+			w.Header().Set("Content-Length", "2048")
+			w.WriteHeader(http.StatusOK)
+		case strings.HasSuffix(r.URL.Path, ".sha256") && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(wantSHA + "\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer other.Close()
+
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer store.Close()
+
+	proj := inventory.Project{
+		Name:  "portal",
+		Build: inventory.BuildSpec{Where: "ci", Artifact: store.URL + "/portal/{{version}}.tar.gz"},
+	}
+	meta, err := ResolveWithStore(context.Background(), proj, "v1.2.3", store.Client(), StoreAuth{
+		StoreURL:   store.URL,
+		Credential: token,
+	})
+	if err != nil {
+		t.Fatalf("resolve after redirect: %v", err)
+	}
+	if meta.SHA256 != wantSHA {
+		t.Fatalf("sha = %s", meta.SHA256)
+	}
+	if got := redirectedAuth.Load().(string); got != "" {
+		t.Fatalf("cross-host redirect forwarded credential: %q", got)
+	}
+}
+
 func TestValidateMeta(t *testing.T) {
 	const okSHA = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 	cases := []struct {

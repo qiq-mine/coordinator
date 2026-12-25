@@ -38,6 +38,20 @@ func (f *fakeModel) Complete(_ context.Context, _, user string) (string, error) 
 	return f.reply, f.err
 }
 
+type routingModel struct {
+	planJSON string
+	draft    string
+	prompts  []string
+}
+
+func (m *routingModel) Complete(_ context.Context, sys, user string) (string, error) {
+	m.prompts = append(m.prompts, sys+"\n"+user)
+	if strings.Contains(sys, "首次接入助手") {
+		return m.draft, nil
+	}
+	return m.planJSON, nil
+}
+
 func TestVerifier_PromptInjectionAndFallback(t *testing.T) {
 	t.Run("wraps untrusted output in delimiters", func(t *testing.T) {
 		m := &fakeModel{reply: `{"status":"fail","reason":"detected error log"}`}
@@ -495,6 +509,139 @@ deployments:
 	}
 	if !strings.Contains(m.got, "已有部署手册") || !strings.Contains(m.got, "unique-marker-rb") {
 		t.Fatalf("runbook missing from prompt:\n%s", m.got)
+	}
+}
+
+func TestOnboarding_DraftsRunbookFromProbesAndSimilar(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "onboard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+    tags: [正式]
+projects:
+  - name: admin
+    type: web
+    repo: fe/admin
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8081/healthz
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+deployments:
+  - project: admin
+    server: gz-1
+    dir: /srv/admin
+    port: 8081
+    service: admin
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	similar := "# admin handbook similar-marker\n\n```yaml coordinator-runbook\ndeploy:\n  - name: d\n    run: echo deploy {{version}}\nverify:\n  - name: v\n    run: echo ok\nrollback:\n  - name: r\n    run: echo rollback\n```\n"
+	if err := os.WriteFile(filepath.Join(dir, "runbooks", "admin.md"), []byte(similar), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	draft := `# portal 首次接入手册
+
+` + "```yaml coordinator-runbook" + `
+os:
+  linux:
+    deploy:
+      - name: 记录当前版本
+        run: |
+          set -e
+          cd {{dir}}
+          if [ -L current ]; then readlink current > previous.{{planID}}; else echo none > previous.{{planID}}; fi
+      - name: 切换版本目录
+        run: |
+          set -e
+          cd {{dir}}
+          ln -sfn releases/{{version}} current.new && mv -Tf current.new current
+    verify:
+      - name: 检查端口与进程
+        run: echo ok
+    rollback:
+      - name: 切回上一版
+        run: |
+          set -e
+          cd {{dir}}
+          prev=$(cat previous.{{planID}} 2>/dev/null || echo missing)
+          case "$prev" in none|missing) echo "no previous release: $prev"; exit 1;; esac
+          ln -sfn "$prev" current.new && mv -Tf current.new current
+` + "```\n"
+
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rbStore := runbook.NewStore(repo)
+	ps := plan.NewStore(db)
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv0.9.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv0.9.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, prober, nil, nil, ps, nil, redact.NewScrubber())
+	planJSON := `{"action":"plan","project":"portal","version":"v1.0.0","intent":{"title":"首次接入 portal","project":"portal","ref":"v1.0.0","version":"v1.0.0","waves":[{"name":"正式","servers":["gz-1"]}],"failurePlan":{"stopAt":"当前波次","rollbackTo":"上一版"},"risks":["在正式机现场构建（build.where=target）"],"uncertainties":["无"],"impact":{"estimatedDuration":60000000000}}}`
+	model := &routingModel{planJSON: planJSON, draft: draft}
+	rt := NewRuntime(model, ro, tools.NewActionToolset(ps), invMgr, rbStore, ps, redact.NewScrubber())
+
+	var card *plan.Plan
+	if err := rt.ChatStream(context.Background(), "首次接入 portal v1.0.0", func(ev StreamEvent) {
+		if ev.Type == "plan_card" {
+			card, _ = ev.PlanCard.(*plan.Plan)
+		}
+	}); err != nil {
+		t.Fatalf("onboarding ChatStream: %v", err)
+	}
+	if card == nil || card.Status != plan.StatusPendingApproval {
+		t.Fatalf("expected pending_approval, got %+v", card)
+	}
+	if _, err := runbook.Parse(card.RunbookDraft, "linux"); err != nil {
+		t.Fatalf("draft parse: %v", err)
+	}
+	joined := strings.Join(model.prompts, "\n---\n")
+	if !strings.Contains(joined, "similar-marker") {
+		t.Fatalf("similar runbook missing from onboarding prompt:\n%s", joined)
+	}
+	if !strings.Contains(joined, "v0.9.0") {
+		t.Fatalf("probe result missing from onboarding prompt:\n%s", joined)
+	}
+	foundWeak := false
+	for _, u := range card.Uncertainties {
+		if strings.Contains(u, "验证依据较弱") {
+			foundWeak = true
+		}
+	}
+	if !foundWeak {
+		t.Fatalf("expected weak verify uncertainty, got %v", card.Uncertainties)
 	}
 }
 

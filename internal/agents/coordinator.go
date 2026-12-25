@@ -208,6 +208,10 @@ func (r *Runtime) PlanWithRetry(
 		if err != nil {
 			return nil, lastErrs, err
 		}
+		intent, err = r.EnsureOnboardingDraft(ctx, intent)
+		if err != nil {
+			return nil, lastErrs, err
+		}
 		intent.Project = project
 		if version != "" {
 			intent.Version = version

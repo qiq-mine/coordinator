@@ -1,0 +1,160 @@
+package agents
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/qiq-mine/coordinator/internal/plan"
+	"github.com/qiq-mine/coordinator/internal/runbook"
+)
+
+func (r *Runtime) projectHasRunbook(project string) bool {
+	if r.rb == nil || r.inv == nil {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, cell := range r.inv.CellsForProject(project) {
+		osName := cell.Server.OS
+		if osName == "" || seen[osName] {
+			continue
+		}
+		seen[osName] = true
+		if _, err := r.rb.Load(project, osName); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) similarRunbooks(project string) string {
+	if r.inv == nil || r.inv.Current() == nil || r.readOnly == nil {
+		return ""
+	}
+	var projType string
+	for _, p := range r.inv.Current().Projects {
+		if p.Name == project {
+			projType = p.Type
+			break
+		}
+	}
+	if projType == "" {
+		return ""
+	}
+	var parts []string
+	for _, other := range r.readOnly.ListSimilarProjects(projType) {
+		if other.Name == project {
+			continue
+		}
+		for _, cell := range r.inv.CellsForProject(other.Name) {
+			raw, err := r.readOnly.ReadRunbook(other.Name, cell.Server.OS)
+			if err != nil || strings.TrimSpace(raw) == "" {
+				continue
+			}
+			parts = append(parts, "同类项目 "+other.Name+"：\n"+raw)
+			break
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// EnsureOnboardingDraft 在项目尚无部署手册时：只读探测目标机、参考同类手册、起草并通过 Parse/LintSafety。
+func (r *Runtime) EnsureOnboardingDraft(ctx context.Context, intent plan.Intent) (plan.Intent, error) {
+	if intent.Project == "" || r.projectHasRunbook(intent.Project) {
+		return intent, nil
+	}
+	if strings.TrimSpace(intent.RunbookDraft) != "" {
+		if err := validateOnboardingDraft(intent.RunbookDraft, r.osNamesForProject(intent.Project)); err == nil {
+			intent = r.annotateWeakVerify(intent)
+			return intent, nil
+		}
+	}
+	if r.model == nil {
+		return intent, fmt.Errorf("首次接入需要模型起草部署手册")
+	}
+
+	probeText := r.probeSummaryForPrompt(ctx, intent.Project)
+	similar := r.similarRunbooks(intent.Project)
+	sys := "你是首次接入助手。根据只读探测和同类项目手册起草部署手册 Markdown。" +
+		"必须包含唯一的 coordinator-runbook YAML 代码块，含 deploy/verify/rollback。" +
+		"使用 {{dir}}/releases/<version>/ 与 {{dir}}/current。部署第一步记录 previous.{{planID}}。下载必须校验 sha256。回滚只切回 previous。"
+	user := "项目：" + intent.Project + "\n版本：" + intent.Version + "\n\n只读探测结果：\n" + probeText
+	if similar != "" {
+		user += "\n\n同类项目手册：\n" + similar
+	} else {
+		user += "\n\n同类项目手册：无"
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		reply, err := r.model.Complete(ctx, sys, user)
+		if err != nil {
+			return intent, err
+		}
+		draft := strings.TrimSpace(reply)
+		if err := validateOnboardingDraft(draft, r.osNamesForProject(intent.Project)); err != nil {
+			lastErr = err
+			user += "\n\n上一稿无法通过解析或安全检查：" + err.Error() + "\n请重新起草。"
+			continue
+		}
+		intent.RunbookDraft = draft
+		return r.annotateWeakVerify(intent), nil
+	}
+	return intent, fmt.Errorf("首次接入起草手册失败: %v", lastErr)
+}
+
+func (r *Runtime) osNamesForProject(project string) []string {
+	seen := map[string]bool{}
+	var out []string
+	if r.inv == nil {
+		return []string{"linux"}
+	}
+	for _, cell := range r.inv.CellsForProject(project) {
+		if cell.Server.OS != "" && !seen[cell.Server.OS] {
+			seen[cell.Server.OS] = true
+			out = append(out, cell.Server.OS)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"linux"}
+	}
+	return out
+}
+
+func validateOnboardingDraft(markdown string, osNames []string) error {
+	for _, osName := range osNames {
+		doc, err := runbook.Parse(markdown, osName)
+		if err != nil {
+			return err
+		}
+		if runbook.HasErrors(runbook.LintSafety(doc.Spec, osName)) {
+			return fmt.Errorf("runbook.LintSafety blocked draft for %s", osName)
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) annotateWeakVerify(intent plan.Intent) plan.Intent {
+	if r.inv == nil || r.inv.Current() == nil {
+		return intent
+	}
+	for _, p := range r.inv.Current().Projects {
+		if p.Name != intent.Project {
+			continue
+		}
+		if strings.TrimSpace(p.HealthURL) == "" {
+			found := false
+			for _, u := range intent.Uncertainties {
+				if strings.Contains(u, "验证依据较弱") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				intent.Uncertainties = append(intent.Uncertainties, "验证依据较弱")
+			}
+		}
+		break
+	}
+	return intent
+}

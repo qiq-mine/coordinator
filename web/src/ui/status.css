@@ -136,6 +136,57 @@
   cursor: pointer;
 }
 
+.filter-chip { position: relative; display: inline-block; }
+.filter-chip-bar {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-ink);
+}
+.filter-chip button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+}
+.filter-chip-main { display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 10px; }
+.filter-chip-main b {
+  display: grid;
+  min-width: 16px;
+  height: 16px;
+  place-items: center;
+  padding: 0 4px;
+  border-radius: 9999px;
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.filter-chip-reset { width: 26px; height: 100%; color: var(--text-muted); border-left: 1px solid var(--border-hairline); }
+.filter-chip-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 5;
+  min-width: 160px;
+  padding: 4px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: var(--bg-canvas);
+}
+.filter-chip-panel button {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+.filter-chip-panel button[aria-pressed="true"] { background: var(--bg-card); }
+
 @keyframes toast-show {
   from { opacity: 0; transform: translateY(8px); }
 }

@@ -42,7 +42,7 @@ func ValidateMeta(m Meta) error {
 }
 
 // StoreAuth 描述协调端读取产物元数据时使用的存储地址与凭据。
-// 凭据只能发给 StoreURL 对应主机，不得随任意产物 URL 外发。
+// 凭据只能发给 StoreURL 对应的 scheme+主机，不得随任意产物 URL 外发，也不得从 https 降级到 http。
 type StoreAuth struct {
 	StoreURL   string
 	Credential string
@@ -53,7 +53,7 @@ func Resolve(ctx context.Context, project inventory.Project, version string, cli
 	return ResolveWithStore(ctx, project, version, client, StoreAuth{})
 }
 
-// ResolveWithStore 在 Resolve 基础上，仅当请求主机与配置的产物存储主机一致时附加凭据。
+// ResolveWithStore 在 Resolve 基础上，仅当请求的 scheme 与主机都与配置的产物存储一致时附加凭据。
 func ResolveWithStore(ctx context.Context, project inventory.Project, version string, client *http.Client, auth StoreAuth) (Meta, error) {
 	if project.Build.Where == "target" {
 		return Meta{}, fmt.Errorf("project %q builds on target; no remote artifact to resolve", project.Name)
@@ -140,7 +140,7 @@ func applyStoreAuth(req *http.Request, auth StoreAuth) {
 	if cred == "" || req == nil || req.URL == nil {
 		return
 	}
-	if !sameStoreHost(auth.StoreURL, req.URL) {
+	if !sameStoreEndpoint(auth.StoreURL, req.URL) {
 		return
 	}
 	if strings.HasPrefix(strings.ToLower(cred), "bearer ") || strings.HasPrefix(strings.ToLower(cred), "basic ") {
@@ -150,8 +150,8 @@ func applyStoreAuth(req *http.Request, auth StoreAuth) {
 	req.Header.Set("Authorization", "Bearer "+cred)
 }
 
-// clientWithoutCrossHostCredentials 复制 client，并在跨主机重定向时去掉 Authorization。
-// 即使调用方传入自定义 CheckRedirect，跨主机也不得转发产物存储凭据。
+// clientWithoutCrossHostCredentials 复制 client，并在跨主机或跨 scheme 重定向时去掉 Authorization。
+// 即使调用方传入自定义 CheckRedirect，跨主机或 https 降级到 http 也不得转发产物存储凭据。
 func clientWithoutCrossHostCredentials(base *http.Client, auth StoreAuth) *http.Client {
 	cloned := *base
 	orig := cloned.CheckRedirect
@@ -167,7 +167,7 @@ func clientWithoutCrossHostCredentials(base *http.Client, auth StoreAuth) *http.
 			return nil
 		}
 		prev := via[len(via)-1]
-		if prev.URL == nil || req.URL == nil || !strings.EqualFold(prev.URL.Host, req.URL.Host) || !sameStoreHost(auth.StoreURL, req.URL) {
+		if prev.URL == nil || req.URL == nil || !strings.EqualFold(prev.URL.Host, req.URL.Host) || !strings.EqualFold(prev.URL.Scheme, req.URL.Scheme) || !sameStoreEndpoint(auth.StoreURL, req.URL) {
 			req.Header.Del("Authorization")
 			req.Header.Del("Proxy-Authorization")
 		}
@@ -176,14 +176,18 @@ func clientWithoutCrossHostCredentials(base *http.Client, auth StoreAuth) *http.
 	return &cloned
 }
 
-func sameStoreHost(storeURL string, target *url.URL) bool {
+func sameStoreEndpoint(storeURL string, target *url.URL) bool {
 	storeURL = strings.TrimSpace(storeURL)
 	if storeURL == "" || target == nil {
 		return false
 	}
 	store, err := url.Parse(storeURL)
-	if err != nil || store.Host == "" {
+	if err != nil || store.Host == "" || store.Scheme == "" || target.Scheme == "" {
 		return false
 	}
-	return strings.EqualFold(store.Host, target.Host)
+	if !strings.EqualFold(store.Host, target.Host) {
+		return false
+	}
+	// scheme 必须一致；https 配置不得把凭据发到同主机的 http。
+	return strings.EqualFold(store.Scheme, target.Scheme)
 }

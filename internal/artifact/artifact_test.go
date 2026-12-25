@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -155,6 +156,67 @@ func TestResolveWithStore_DoesNotForwardCredentialOnCrossHostRedirect(t *testing
 	if got := redirectedAuth.Load().(string); got != "" {
 		t.Fatalf("cross-host redirect forwarded credential: %q", got)
 	}
+}
+
+func TestResolveWithStore_DoesNotSendCredentialWhenHTTPSStoreDowngradesToHTTP(t *testing.T) {
+	const wantSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const token = "store-secret-token"
+	var gotAuth atomic.Value
+	gotAuth.Store("")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		switch {
+		case r.URL.Path == "/portal/v1.2.3.tar.gz" && r.Method == http.MethodHead:
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/portal/v1.2.3.tar.gz.sha256" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(wantSHA + "\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := inventory.Project{
+		Name:  "portal",
+		Build: inventory.BuildSpec{Where: "ci", Artifact: srv.URL + "/portal/{{version}}.tar.gz"},
+	}
+	if _, err := ResolveWithStore(context.Background(), proj, "v1.2.3", srv.Client(), StoreAuth{
+		StoreURL:   "https://" + u.Host,
+		Credential: token,
+	}); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if got := gotAuth.Load().(string); got != "" {
+		t.Fatalf("https store credential sent over http: %q", got)
+	}
+}
+
+func TestSameStoreEndpoint_RequiresMatchingSchemeAndHost(t *testing.T) {
+	httpTarget, _ := url.Parse("http://artifacts.example/a.tar.gz")
+	httpsTarget, _ := url.Parse("https://artifacts.example/a.tar.gz")
+	if sameStoreEndpoint("https://artifacts.example", httpTarget) {
+		t.Fatal("https store must not match http target on same host")
+	}
+	if !sameStoreEndpoint("https://artifacts.example", httpsTarget) {
+		t.Fatal("https store should match https target on same host")
+	}
+	if sameStoreEndpoint("https://artifacts.example", mustParseURL("https://other.example/a")) {
+		t.Fatal("different host must not match")
+	}
+}
+
+func mustParseURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil {
+		panic(err)
+	}
+	return u
 }
 
 func TestValidateMeta(t *testing.T) {

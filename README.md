@@ -124,7 +124,7 @@ SQLite 使用 WAL。备份前可 `systemctl stop coordinator`，或在停写后�
 | `/healthz` 里 `inventoryLoaded=false` | 检查仓库 URL、令牌、网络，以及 `inventory.yaml` 校验错误日志 |
 | 对话提示未配置模型 | 同时设置 `COORDINATOR_MODEL_BASE_URL` 与 `COORDINATOR_MODEL_NAME` |
 | 写接口 401 | 请求头带 `Authorization: Bearer <COORDINATOR_OPERATOR_TOKEN>`，不要放 query |
-| 产物元数据 401/403 | 配置 `COORDINATOR_ARTIFACT_STORE_URL` 与凭据；凭据只发给该存储主机 |
+| 产物元数据 401/403 | 配置 `COORDINATOR_ARTIFACT_STORE_URL` 与凭据；凭据只发给该存储的 scheme 与主机，https 配置不会降级发到 http |
 | 计划校验失败 | 看计划卡片或日志中的字段错误：波次、弱验证说明、产物 sha256、现场构建风险 |
 | SSH 主机指纹变化 | 机器重装后，用口令调用重置 known_hosts 接口 |
 | 服务起不来 | `journalctl -u coordinator -e`；确认数据目录可写、git 可用 |

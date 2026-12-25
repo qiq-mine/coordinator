@@ -1,6 +1,8 @@
 package agents
 
 import (
+	"context"
+	"fmt"
 	"strings"
 )
 
@@ -71,4 +73,64 @@ func (r *Runtime) appendInventoryContext(prompt string) string {
 		return prompt
 	}
 	return prompt + "\n\n当前清单摘要：\n" + sum
+}
+
+func (r *Runtime) projectsMentioned(message string) []string {
+	if r.inv == nil || r.inv.Current() == nil {
+		return nil
+	}
+	inv := r.inv.Current()
+	var names []string
+	seen := map[string]bool{}
+	for _, proj := range inv.Projects {
+		if proj.Name != "" && strings.Contains(message, proj.Name) && !seen[proj.Name] {
+			seen[proj.Name] = true
+			names = append(names, proj.Name)
+		}
+	}
+	if len(names) == 0 && len(inv.Projects) == 1 {
+		names = append(names, inv.Projects[0].Name)
+	}
+	return names
+}
+
+// probeSummaryForPrompt 对消息相关项目做只读探测，并把结果写成提示词上下文。
+func (r *Runtime) probeSummaryForPrompt(ctx context.Context, message string) string {
+	if r.readOnly == nil {
+		return ""
+	}
+	var parts []string
+	for _, project := range r.projectsMentioned(message) {
+		reps, err := r.readOnly.ProbeCells(ctx, project, nil)
+		if err != nil || len(reps) == 0 {
+			continue
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "项目 %s：\n", project)
+		for _, rep := range reps {
+			fmt.Fprintf(&b, "- %s version=%s status=%s disk=%d%% service=%s weakVerify=%v",
+				rep.Cell, rep.Version, rep.Status, rep.DiskUsedPct, rep.ServiceStatus, rep.WeakVerify)
+			if len(rep.Releases) > 0 {
+				fmt.Fprintf(&b, " releases=%s", strings.Join(rep.Releases, ","))
+			}
+			if rep.Error != "" {
+				fmt.Fprintf(&b, " error=%s", rep.Error)
+			}
+			b.WriteByte('\n')
+		}
+		parts = append(parts, b.String())
+	}
+	out := strings.Join(parts, "\n")
+	if r.scrubber != nil {
+		return r.scrubber.Scrub(out)
+	}
+	return out
+}
+
+func (r *Runtime) appendProbeContext(ctx context.Context, prompt, message string) string {
+	sum := r.probeSummaryForPrompt(ctx, message)
+	if strings.TrimSpace(sum) == "" {
+		return prompt
+	}
+	return prompt + "\n\n只读探测结果：\n" + sum
 }

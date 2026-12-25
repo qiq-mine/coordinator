@@ -379,6 +379,64 @@ deployments:
 	}
 }
 
+func TestChatStream_InjectsProbeResultsIntoPrompt(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "probectx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-prod-1
+    address: 10.0.0.11
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.11:4096
+      credential: env:OC_GZ
+    tags: [正式]
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-prod-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv1.2.2\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.2.2\n",
+	}}, 5*time.Second)
+	m := &fakeModel{reply: "收到"}
+	ps := plan.NewStore(db)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, prober, nil, nil, ps, nil, redact.NewScrubber())
+	rt := NewRuntime(m, ro, tools.NewActionToolset(ps), invMgr, nil, ps, redact.NewScrubber())
+	if err := rt.ChatStream(context.Background(), "发一下 portal", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(m.got, "只读探测结果") || !strings.Contains(m.got, "v1.2.2") || !strings.Contains(m.got, "portal@gz-prod-1") {
+		t.Fatalf("probe results missing from prompt:\n%s", m.got)
+	}
+}
+
 func TestChatStream_ResolvesCIArtifactMetadata(t *testing.T) {
 	sha := strings.Repeat("b", 64)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

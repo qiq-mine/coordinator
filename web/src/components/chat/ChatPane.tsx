@@ -15,6 +15,7 @@ export interface ChatMessage {
 interface ChatPaneProps {
   messages: ChatMessage[];
   busy: boolean;
+  sending?: boolean;
   onSend: (text: string) => void;
   onApprove: (id: string, hash: string) => void;
   onReject: (id: string, reason: string) => void;
@@ -25,6 +26,7 @@ interface ChatPaneProps {
 export function ChatPane({
   messages,
   busy,
+  sending = false,
   onSend,
   onApprove,
   onReject,
@@ -74,7 +76,7 @@ export function ChatPane({
           </div>
         ))}
       </div>
-      <Composer onSend={onSend} disabled={busy} />
+      <Composer onSend={onSend} disabled={busy} sending={sending} />
     </section>
   );
 }

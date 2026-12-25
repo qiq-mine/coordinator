@@ -437,6 +437,67 @@ deployments:
 	}
 }
 
+func TestChatStream_InjectsExistingRunbookIntoPrompt(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "rbctx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-prod-1
+    address: 10.0.0.11
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.11:4096
+      credential: env:OC_GZ
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+deployments:
+  - project: portal
+    server: gz-prod-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rb := "# portal handbook unique-marker-rb\n\n```yaml coordinator-runbook\ndeploy:\n  - name: d\n    run: echo deploy {{version}}\nverify:\n  - name: v\n    run: echo ok\nrollback:\n  - name: r\n    run: echo rollback\n```\n"
+	if err := os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(rb), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m := &fakeModel{reply: "收到"}
+	ps := plan.NewStore(db)
+	rbStore := runbook.NewStore(repo)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, nil, nil, nil, ps, nil, redact.NewScrubber())
+	rt := NewRuntime(m, ro, tools.NewActionToolset(ps), invMgr, rbStore, ps, redact.NewScrubber())
+	if err := rt.ChatStream(context.Background(), "发一下 portal", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(m.got, "已有部署手册") || !strings.Contains(m.got, "unique-marker-rb") {
+		t.Fatalf("runbook missing from prompt:\n%s", m.got)
+	}
+}
+
 func TestChatStream_ResolvesCIArtifactMetadata(t *testing.T) {
 	sha := strings.Repeat("b", 64)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

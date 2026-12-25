@@ -134,3 +134,38 @@ func (r *Runtime) appendProbeContext(ctx context.Context, prompt, message string
 	}
 	return prompt + "\n\n只读探测结果：\n" + sum
 }
+
+func (r *Runtime) runbookSummaryForPrompt(message string) string {
+	if r.readOnly == nil || r.inv == nil || r.inv.Current() == nil {
+		return ""
+	}
+	var parts []string
+	for _, project := range r.projectsMentioned(message) {
+		seenOS := map[string]bool{}
+		for _, cell := range r.inv.CellsForProject(project) {
+			osName := cell.Server.OS
+			if osName == "" || seenOS[osName] {
+				continue
+			}
+			seenOS[osName] = true
+			raw, err := r.readOnly.ReadRunbook(project, osName)
+			if err != nil || strings.TrimSpace(raw) == "" {
+				continue
+			}
+			parts = append(parts, "项目 "+project+" / "+osName+"：\n"+raw)
+		}
+	}
+	out := strings.Join(parts, "\n\n")
+	if r.scrubber != nil {
+		return r.scrubber.Scrub(out)
+	}
+	return out
+}
+
+func (r *Runtime) appendRunbookContext(prompt, message string) string {
+	sum := r.runbookSummaryForPrompt(message)
+	if strings.TrimSpace(sum) == "" {
+		return prompt
+	}
+	return prompt + "\n\n已有部署手册：\n" + sum
+}

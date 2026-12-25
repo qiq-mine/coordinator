@@ -320,6 +320,7 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 	userPrompt := "用户消息：" + r.scrubber.Scrub(prompt)
 	userPrompt = r.appendInventoryContext(userPrompt)
 	userPrompt = r.appendProbeContext(ctx, userPrompt, project+" "+prompt)
+	userPrompt = r.appendRunbookContext(userPrompt, project+" "+prompt)
 	if kctx := r.KnowledgeContextForProject(project); kctx != "" {
 		userPrompt += "\n\n历史经验：\n" + kctx
 	}
@@ -452,6 +453,10 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 		if psum := r.probeSummaryForPrompt(ctx, message); strings.TrimSpace(psum) != "" {
 			promptBuf.WriteString("\n\n只读探测结果：\n")
 			promptBuf.WriteString(psum)
+		}
+		if rb := r.runbookSummaryForPrompt(message); strings.TrimSpace(rb) != "" {
+			promptBuf.WriteString("\n\n已有部署手册：\n")
+			promptBuf.WriteString(rb)
 		}
 		if kctx := r.knowledgeContextForMessage(message); kctx != "" {
 			promptBuf.WriteString("\n\n历史经验：\n")

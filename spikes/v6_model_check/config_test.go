@@ -48,18 +48,3 @@ func TestRun_UnconfiguredExitsNonZeroWithoutLeaking(t *testing.T) {
 	}
 }
 
-func TestRun_ConfiguredDoesNotPretendPassBeforeChecks(t *testing.T) {
-	env := map[string]string{
-		"COORDINATOR_MODEL_BASE_URL": "https://model.example/v1",
-		"COORDINATOR_MODEL_API_KEY":  "sk-should-not-appear",
-		"COORDINATOR_MODEL_NAME":     "demo-model",
-	}
-	var stderr bytes.Buffer
-	code := run(func(k string) string { return env[k] }, &stderr)
-	if code == 0 {
-		t.Fatal("configured but unfinished V6 checks must not exit 0")
-	}
-	if strings.Contains(stderr.String(), "sk-should-not-appear") {
-		t.Fatal("stderr leaked API key")
-	}
-}

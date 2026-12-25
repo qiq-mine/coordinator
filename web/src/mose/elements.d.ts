@@ -9,6 +9,7 @@ type MotionEl = DetailedHTMLProps<HTMLAttributes<HTMLElement>, HTMLElement> & {
   selected?: string;
   messages?: string;
   placeholder?: string;
+  items?: string;
 };
 
 declare module 'react' {

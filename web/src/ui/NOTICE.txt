@@ -1,0 +1,3 @@
+Micro-interaction patterns in this folder were rewritten in React from the
+public Mose component descriptions (https://mose.lol, MIT). No Mose Shadow DOM
+source was copied into this alternative branch.

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { PlanCardView } from '../../api/types';
+import { StatusBadge } from '../../ui/StatusBadge';
 import { PlanDiffView } from './PlanDiffView';
 
 interface PlanCardProps {
@@ -11,21 +12,6 @@ interface PlanCardProps {
   onReviseRequest?: (planId: string, instruction: string) => void;
   busy?: boolean;
 }
-
-const statusLabels: Record<string, { label: string; color: string }> = {
-  draft: { label: '草稿', color: '#6c6a64' },
-  pending_approval: { label: '待批准', color: '#cc785c' },
-  blocked: { label: '已阻断', color: '#c64545' },
-  approved: { label: '已批准', color: '#5db8a6' },
-  superseded: { label: '已替代', color: '#8e8b82' },
-  rejected: { label: '已驳回', color: '#c64545' },
-  cancelled: { label: '已撤回', color: '#6c6a64' },
-  running: { label: '执行中', color: '#5db8a6' },
-  succeeded: { label: '已成功', color: '#5db872' },
-  halted: { label: '已停下', color: '#d4a017' },
-  failed: { label: '回滚失败', color: '#c64545' },
-  resolved: { label: '已闭环', color: '#5db872' },
-};
 
 function formatDurationNs(ns: number): string {
   if (!ns || ns <= 0) return '-';
@@ -45,7 +31,6 @@ export function PlanCard({
 }: PlanCardProps) {
   const [showCommands, setShowCommands] = useState(false);
   const [noteInput, setNoteInput] = useState('');
-  const st = statusLabels[plan.status] ?? { label: plan.status, color: '#6c6a64' };
   const canApprove = plan.status === 'pending_approval';
   const canCancel = plan.status === 'approved';
   const canResolve = plan.status === 'failed';
@@ -60,12 +45,7 @@ export function PlanCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h3 className="font-editorial text-xl leading-tight">{plan.title || `发布 ${plan.project}`}</h3>
-            <span
-              className="rounded-full px-2.5 py-0.5 text-[11px] font-medium text-white"
-              style={{ backgroundColor: st.color }}
-            >
-              {st.label}
-            </span>
+            <StatusBadge status={plan.status} />
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-2 font-code text-xs text-[var(--text-muted)]">
             <span>{plan.id}</span>

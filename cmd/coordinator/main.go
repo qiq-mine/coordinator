@@ -95,6 +95,7 @@ func main() {
 
 	readOnly := tools.NewReadOnlyToolset(invMgr, rbStore, prober, obsStore, chReg, planStore, nil, scrubber)
 	readOnly.SetKnowledge(knowStore)
+	readOnly.SetArtifactStore(cfg.ArtifactStoreURL, cfg.ArtifactStoreSecret)
 	actions := tools.NewActionToolset(planStore)
 	actions.SetKnowledge(knowStore)
 	agentRT := agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
@@ -113,6 +114,7 @@ func main() {
 	// 回填 executor 引用给只读工具集 read_run_log 与项目互斥检查
 	readOnly = tools.NewReadOnlyToolset(invMgr, rbStore, prober, obsStore, chReg, planStore, execEngine, scrubber)
 	readOnly.SetKnowledge(knowStore)
+	readOnly.SetArtifactStore(cfg.ArtifactStoreURL, cfg.ArtifactStoreSecret)
 	actions.SetProjectBusyChecker(execEngine.IsProjectBusy)
 	agentRT = agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
 	agentRT.SetKnowledge(knowStore)

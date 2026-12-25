@@ -3,7 +3,11 @@ package tools
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +15,7 @@ import (
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/probe"
+	"github.com/qiq-mine/coordinator/internal/redact"
 	"github.com/qiq-mine/coordinator/internal/store"
 )
 
@@ -71,5 +76,72 @@ func TestActionToolset_AuthAndAmbiguity(t *testing.T) {
 	}
 	if approved.Status != plan.StatusApproved {
 		t.Fatalf("status = %s, want approved", approved.Status)
+	}
+}
+
+func TestResolveArtifact_UsesConfiguredStoreCredential(t *testing.T) {
+	const wantSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	var gotAuth atomic.Value
+	gotAuth.Store("")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		switch {
+		case r.URL.Path == "/portal/v9.tar.gz" && r.Method == http.MethodHead:
+			w.Header().Set("Content-Length", "128")
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/portal/v9.tar.gz.sha256" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(wantSHA + "\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: ssh
+      user: deploy
+      credential: env:SSH_KEY
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: ci
+      artifact: ` + srv.URL + `/portal/{{version}}.tar.gz
+    verify: smoke
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ro := NewReadOnlyToolset(invMgr, nil, nil, nil, nil, nil, nil, redact.NewScrubber())
+	ro.SetArtifactStore(srv.URL, "wired-store-token")
+	meta, err := ro.ResolveArtifact(context.Background(), "portal", "v9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.SHA256 != wantSHA {
+		t.Fatalf("sha = %s", meta.SHA256)
+	}
+	if got := gotAuth.Load().(string); got != "Bearer wired-store-token" {
+		t.Fatalf("Authorization = %q", got)
 	}
 }

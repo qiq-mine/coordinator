@@ -4,10 +4,10 @@
   if (customElements.get(tag)) return;
 
   const STATES = {
-    healthy: { label: '健康', icon: '●' },
-    unhealthy: { label: '异常', icon: '▲' },
-    unreachable: { label: '不可达', icon: '■' },
-    unknown: { label: '未知', icon: '○' },
+    healthy: { label: '健康' },
+    unhealthy: { label: '异常' },
+    unreachable: { label: '不可达' },
+    unknown: { label: '未知' },
   };
 
   class LiveStatus extends HTMLElement {
@@ -61,7 +61,6 @@
           content:""; position:absolute; inset:0; border-radius:50%; background:var(--dot);
           animation:pulse 1.8s ease-out infinite;
         }
-        .ico { font-size:9px; line-height:1; }
         @keyframes pulse { from { transform:scale(.9); opacity:.55 } 75%,100% { transform:scale(2.2); opacity:0 } }
         @media (prefers-reduced-motion: reduce) {
           *, *::before, *::after { animation:none !important; transition:none !important; }
@@ -70,7 +69,6 @@
       </style>
       <span class="pill ${pulse ? 'breathe' : ''}" part="pill">
         <i aria-hidden="true"></i>
-        <span class="ico" aria-hidden="true">${meta.icon}</span>
         <span>${meta.label}</span>
       </span>`;
       const pill = this.shadowRoot.querySelector('.pill');

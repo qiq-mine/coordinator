@@ -20,9 +20,21 @@
       this.attachShadow({ mode: 'open' });
     }
 
+
     connectedCallback() {
+      this.watchTheme();
       this.render();
     }
+    disconnectedCallback() {
+      this.themeObs?.disconnect();
+    }
+    watchTheme() {
+      this.themeObs?.disconnect();
+      const root = this.closest('[data-theme]') || document.documentElement;
+      this.themeObs = new MutationObserver(() => this.render());
+      this.themeObs.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    }
+
 
     attributeChangedCallback() {
       if (this.isConnected) this.render();

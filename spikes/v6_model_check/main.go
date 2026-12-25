@@ -34,6 +34,10 @@ func run(getenv func(string) string, stderr interface{ Write([]byte) (int, error
 		fmt.Fprintln(stderr, scrubber.Scrub("V6 结构化意图检查失败: "+err.Error()))
 		return 1
 	}
-	fmt.Fprintf(stderr, "v6_model_check: %s；连续 %d 次结构化意图可解析；手册起草检查尚未完成，拒绝假装通过\n", cfg.PublicSummary(), intentStabilityRounds)
-	return 1
+	if err := CheckRunbookDraft(ctx, model, "linux"); err != nil {
+		fmt.Fprintln(stderr, scrubber.Scrub("V6 手册起草检查失败: "+err.Error()))
+		return 1
+	}
+	fmt.Fprintf(stderr, "v6_model_check: %s；连续 %d 次结构化意图可解析；手册可通过 Parse 与 LintSafety\n", cfg.PublicSummary(), intentStabilityRounds)
+	return 0
 }

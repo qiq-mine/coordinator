@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -75,7 +77,11 @@ func TestCheckIntentStability_PropagatesModelError(t *testing.T) {
 	}
 }
 
-func TestRun_TenIntentsStillFailClosedUntilRunbookCheck(t *testing.T) {
+func TestRun_TenIntentsThenRunbookDraft(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "internal", "runbook", "testdata", "release_dir_linux.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -83,9 +89,13 @@ func TestRun_TenIntentsStillFailClosedUntilRunbookCheck(t *testing.T) {
 		if strings.Contains(string(body), "sk-should-not-appear") {
 			t.Error("request body leaked API key")
 		}
+		content := validIntentJSON
+		if strings.Contains(string(body), "只读探测结果") {
+			content = string(raw)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{
-				{"message": map[string]string{"content": validIntentJSON}},
+				{"message": map[string]string{"content": content}},
 			},
 		})
 	}))
@@ -98,11 +108,11 @@ func TestRun_TenIntentsStillFailClosedUntilRunbookCheck(t *testing.T) {
 	}
 	var stderr bytes.Buffer
 	code := run(func(k string) string { return env[k] }, &stderr)
-	if code == 0 {
-		t.Fatal("intent-only success must not exit 0 before runbook check")
+	if code != 0 {
+		t.Fatalf("expected success exit 0, got %d stderr=%s", code, stderr.String())
 	}
-	if calls != 10 {
-		t.Fatalf("model calls = %d, want 10", calls)
+	if calls != 11 {
+		t.Fatalf("model calls = %d, want 11 (10 intents + 1 runbook)", calls)
 	}
 	if strings.Contains(stderr.String(), "sk-should-not-appear") {
 		t.Fatal("stderr leaked API key")

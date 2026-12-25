@@ -30,5 +30,61 @@ describe('DeployMatrix', () => {
     expect(screen.getByText('v1.2.2')).toBeInTheDocument();
     expect(screen.getByText('弱验证')).toBeInTheDocument();
     expect(screen.getByText('磁盘 45%')).toBeInTheDocument();
+    expect(screen.getByTestId('live-status-healthy')).toHaveTextContent('健康');
+  });
+
+  it('renders unhealthy, unreachable, and unknown capsules with text labels', () => {
+    render(
+      <DeployMatrix
+        cells={[
+          {
+            project: 'billing',
+            server: 'demo-a',
+            os: 'linux',
+            accessType: 'ssh',
+            dir: '/srv/billing',
+            tags: [],
+            keepReleases: 3,
+            version: 'v0.9.0',
+            status: 'unhealthy',
+            weakVerify: false,
+            diskUsedPct: 40,
+            serviceStatus: 'unknown',
+          },
+          {
+            project: 'billing',
+            server: 'demo-dead',
+            os: 'linux',
+            accessType: 'ssh',
+            dir: '/srv/billing',
+            tags: [],
+            keepReleases: 3,
+            version: 'unknown',
+            status: 'unreachable',
+            weakVerify: false,
+            diskUsedPct: 0,
+            serviceStatus: '',
+          },
+          {
+            project: 'portal',
+            server: 'demo-c',
+            os: 'linux',
+            accessType: 'ssh',
+            dir: '/srv/portal',
+            tags: [],
+            keepReleases: 3,
+            version: 'unknown',
+            status: 'unknown',
+            weakVerify: false,
+            diskUsedPct: 0,
+            serviceStatus: '',
+          },
+        ]}
+      />,
+    );
+
+    expect(screen.getByTestId('live-status-unhealthy')).toHaveTextContent('异常');
+    expect(screen.getByTestId('live-status-unreachable')).toHaveTextContent('不可达');
+    expect(screen.getByTestId('live-status-unknown')).toHaveTextContent('未知');
   });
 });

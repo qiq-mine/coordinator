@@ -188,8 +188,9 @@ export function PlanCard({
                 disabled={busy}
                 onClick={() => onApprove?.(plan.id, plan.hash)}
                 className="btn-coral px-4 py-2 text-sm"
+                aria-busy={busy}
               >
-                批准计划
+                {busy ? '正在提交批准…' : '批准计划'}
               </button>
               <button
                 type="button"
@@ -197,7 +198,7 @@ export function PlanCard({
                 onClick={() => onReject?.(plan.id, noteInput || '人工驳回')}
                 className="btn-hairline px-3 py-2 text-xs"
               >
-                驳回
+                {busy ? '正在提交…' : '驳回'}
               </button>
               <input
                 type="text"

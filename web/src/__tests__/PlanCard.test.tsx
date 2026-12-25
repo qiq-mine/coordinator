@@ -69,4 +69,11 @@ describe('PlanCard', () => {
       unmount();
     }
   });
+
+  it('shows explicit busy text on approve and reject while a write is in flight', () => {
+    render(<PlanCard plan={samplePlan} busy onApprove={() => {}} onReject={() => {}} />);
+    expect(screen.getByRole('button', { name: '正在提交批准…' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '正在提交…' })).toBeDisabled();
+    expect(screen.getByText(/不可逆步骤/)).toBeInTheDocument();
+  });
 });

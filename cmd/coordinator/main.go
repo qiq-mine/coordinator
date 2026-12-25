@@ -101,8 +101,10 @@ func main() {
 	readOnly.SetArtifactStore(cfg.ArtifactStoreURL, cfg.ArtifactStoreSecret)
 	actions := tools.NewActionToolset(planStore)
 	actions.SetKnowledge(knowStore)
+	sessions := agents.NewSessionStore(sessionDB)
 	agentRT := agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
 	agentRT.SetKnowledge(knowStore)
+	agentRT.SetSessions(sessions)
 
 	// 执行器：始终使用带围栏的 Verifier；未配置模型或调用异常时一律兜底为 doubt 并停下回滚
 	verifier := agentRT.Verifier()
@@ -121,6 +123,7 @@ func main() {
 	actions.SetProjectBusyChecker(execEngine.IsProjectBusy)
 	agentRT = agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
 	agentRT.SetKnowledge(knowStore)
+	agentRT.SetSessions(sessions)
 
 	// 串联经验沉淀钩子与停下/失败后自动诊断闭环
 	knowHooks := knowStore.ExecutorHooks()

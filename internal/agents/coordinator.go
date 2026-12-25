@@ -53,6 +53,7 @@ type Runtime struct {
 	plans          *plan.Store
 	know           *knowledge.Store
 	scrubber       *redact.Scrubber
+	sessions       *SessionStore
 	onPlanApproved func(planID string)
 }
 
@@ -64,6 +65,11 @@ func (r *Runtime) SetOnPlanApproved(fn func(planID string)) {
 // SetKnowledge 注入经验沉淀 Store（用于规划、诊断与验证判定注入最近经验及沉淀诊断结论）。
 func (r *Runtime) SetKnowledge(k *knowledge.Store) {
 	r.know = k
+}
+
+// SetSessions 注入对话会话存储。未注入时对话仍可工作，只是没有跨请求记忆。
+func (r *Runtime) SetSessions(s *SessionStore) {
+	r.sessions = s
 }
 
 // KnowledgeContext 返回指定项目与相关机器的受限经验上下文（项目最近 15 条，机器各最近 10 条）。
@@ -367,12 +373,33 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 }
 
 // ChatStream 处理总管对话请求，流式输出只读工具调用轨迹、文字回复与确定性计划卡片。
+// 未传 sessionID 时使用 default，保持旧客户端只发 message 的兼容行为。
 func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(StreamEvent)) error {
+	return r.ChatStreamSession(ctx, "", message, onEvent)
+}
+
+// ChatStreamSession 在指定会话中处理对话，并把历史注入后续请求。
+func (r *Runtime) ChatStreamSession(ctx context.Context, sessionID, message string, onEvent func(StreamEvent)) error {
+	sessionID = normalizeSessionID(sessionID)
+	var assistantBuf []string
 	emit := func(ev StreamEvent) {
+		if ev.Type == "text" && strings.TrimSpace(ev.Text) != "" {
+			assistantBuf = append(assistantBuf, ev.Text)
+		}
 		if onEvent != nil {
 			onEvent(ev)
 		}
 	}
+	defer func() {
+		if r.sessions == nil {
+			return
+		}
+		persistCtx := context.Background()
+		_ = r.sessions.Append(persistCtx, sessionID, "user", r.scrubber.Scrub(message))
+		if reply := strings.TrimSpace(strings.Join(assistantBuf, "\n")); reply != "" {
+			_ = r.sessions.Append(persistCtx, sessionID, "assistant", r.scrubber.Scrub(reply))
+		}
+	}()
 
 	// 1. 输出只读清单查询轨迹
 	t0 := time.Now()
@@ -437,6 +464,10 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 		sysPrompt := chatPlanSysPrompt
 
 		var promptBuf strings.Builder
+		if hist := r.sessionHistoryPrompt(ctx, sessionID); hist != "" {
+			promptBuf.WriteString(hist)
+			promptBuf.WriteString("\n\n")
+		}
 		promptBuf.WriteString("用户消息：")
 		promptBuf.WriteString(r.scrubber.Scrub(message))
 		if r.plans != nil {

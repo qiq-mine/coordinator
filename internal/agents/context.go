@@ -169,3 +169,25 @@ func (r *Runtime) appendRunbookContext(prompt, message string) string {
 	}
 	return prompt + "\n\n已有部署手册：\n" + sum
 }
+
+func (r *Runtime) sessionHistoryPrompt(ctx context.Context, sessionID string) string {
+	if r.sessions == nil {
+		return ""
+	}
+	msgs, err := r.sessions.Recent(ctx, sessionID, maxSessionMessages)
+	if err != nil || len(msgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("会话历史：\n")
+	for _, m := range msgs {
+		b.WriteString(m.Role)
+		b.WriteString(": ")
+		b.WriteString(m.Content)
+		b.WriteByte('\n')
+	}
+	if r.scrubber != nil {
+		return r.scrubber.Scrub(b.String())
+	}
+	return b.String()
+}

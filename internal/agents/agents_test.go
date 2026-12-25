@@ -645,6 +645,51 @@ os:
 	}
 }
 
+func TestChatStreamSession_ContinuesAcrossRequests(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "biz.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+	sdb, err := store.Open(filepath.Join(dir, "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdb.Close()
+	_ = store.MigrateSessions(context.Background(), sdb)
+
+	invYAML := "servers: []\nprojects: []\ndeployments: []\n"
+	_ = os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644)
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	_, _ = invMgr.Load(context.Background())
+
+	m := &fakeModel{reply: "记住了"}
+	ps := plan.NewStore(db)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
+	rt := NewRuntime(m, ro, tools.NewActionToolset(ps), invMgr, nil, ps, redact.NewScrubber())
+	rt.SetSessions(NewSessionStore(sdb))
+
+	if err := rt.ChatStreamSession(context.Background(), "sess-a", "我叫小舟", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.ChatStreamSession(context.Background(), "sess-a", "我叫什么", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(m.got, "会话历史") || !strings.Contains(m.got, "我叫小舟") {
+		t.Fatalf("second request missing prior turn:\n%s", m.got)
+	}
+
+	if err := rt.ChatStreamSession(context.Background(), "sess-b", "另一会话", nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(m.got, "我叫小舟") {
+		t.Fatalf("session sess-b leaked sess-a history:\n%s", m.got)
+	}
+}
+
 func TestChatStream_ResolvesCIArtifactMetadata(t *testing.T) {
 	sha := strings.Repeat("b", 64)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

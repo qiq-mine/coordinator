@@ -690,6 +690,62 @@ func TestChatStreamSession_ContinuesAcrossRequests(t *testing.T) {
 	}
 }
 
+type streamingFakeModel struct {
+	deltas []string
+}
+
+func (s *streamingFakeModel) Complete(context.Context, string, string) (string, error) {
+	return strings.Join(s.deltas, ""), nil
+}
+
+func (s *streamingFakeModel) Stream(_ context.Context, _, _ string, onDelta func(string) error) (string, error) {
+	var b strings.Builder
+	for _, d := range s.deltas {
+		b.WriteString(d)
+		if onDelta != nil {
+			if err := onDelta(d); err != nil {
+				return b.String(), err
+			}
+		}
+	}
+	return b.String(), nil
+}
+
+func TestChatStream_EmitsIncrementalTextFromStreamingModel(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "stream.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+	invYAML := "servers: []\nprojects: []\ndeployments: []\n"
+	_ = os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644)
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	_, _ = invMgr.Load(context.Background())
+
+	m := &streamingFakeModel{deltas: []string{"你", "好", "呀"}}
+	ps := plan.NewStore(db)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
+	rt := NewRuntime(m, ro, tools.NewActionToolset(ps), invMgr, nil, ps, redact.NewScrubber())
+
+	var texts []string
+	if err := rt.ChatStream(context.Background(), "打个招呼", func(ev StreamEvent) {
+		if ev.Type == "text" {
+			texts = append(texts, ev.Text)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(texts) < 2 {
+		t.Fatalf("expected incremental text events, got %#v", texts)
+	}
+	if strings.Join(texts, "") != "你好呀" {
+		t.Fatalf("joined text = %q", strings.Join(texts, ""))
+	}
+}
+
 func TestChatStream_ResolvesCIArtifactMetadata(t *testing.T) {
 	sha := strings.Repeat("b", 64)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

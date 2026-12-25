@@ -498,7 +498,7 @@ func (r *Runtime) ChatStreamSession(ctx context.Context, sessionID, message stri
 			promptBuf.WriteString(kctx)
 		}
 
-		reply, err := r.model.Complete(ctx, sysPrompt, promptBuf.String())
+		reply, streamedText, err := r.completeChatReply(ctx, sysPrompt, promptBuf.String(), emit)
 		if err != nil {
 			emit(StreamEvent{Type: "text", Text: "模型调用不可用，已切换为只读降级模式：" + r.scrubber.Scrub(err.Error())})
 			emit(StreamEvent{Type: "done"})
@@ -555,7 +555,9 @@ func (r *Runtime) ChatStreamSession(ctx context.Context, sessionID, message stri
 			return nil
 		}
 
-		emit(StreamEvent{Type: "text", Text: r.scrubber.Scrub(reply)})
+		if !streamedText {
+			emit(StreamEvent{Type: "text", Text: r.scrubber.Scrub(reply)})
+		}
 		emit(StreamEvent{Type: "done"})
 		return nil
 	}

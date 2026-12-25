@@ -170,6 +170,49 @@ func (r *Runtime) appendRunbookContext(prompt, message string) string {
 	return prompt + "\n\n已有部署手册：\n" + sum
 }
 
+// completeChatReply 优先走流式接口。普通文本按增量 emit text；疑似规划 JSON 先缓冲，避免把 JSON 刷到对话流。
+func (r *Runtime) completeChatReply(ctx context.Context, sysPrompt, userPrompt string, emit func(StreamEvent)) (string, bool, error) {
+	sm, ok := r.model.(StreamingChatModel)
+	if !ok {
+		reply, err := r.model.Complete(ctx, sysPrompt, userPrompt)
+		return reply, false, err
+	}
+	var buf strings.Builder
+	decided := false
+	maybePlan := false
+	emitted := false
+	full, err := sm.Stream(ctx, sysPrompt, userPrompt, func(delta string) error {
+		buf.WriteString(delta)
+		if !decided {
+			trim := strings.TrimSpace(buf.String())
+			if trim == "" {
+				return nil
+			}
+			decided = true
+			maybePlan = strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "```")
+			if maybePlan {
+				return nil
+			}
+			emit(StreamEvent{Type: "text", Text: r.scrubber.Scrub(buf.String())})
+			emitted = true
+			return nil
+		}
+		if maybePlan {
+			return nil
+		}
+		emit(StreamEvent{Type: "text", Text: r.scrubber.Scrub(delta)})
+		emitted = true
+		return nil
+	})
+	if err != nil {
+		return full, emitted, err
+	}
+	if maybePlan {
+		return full, false, nil
+	}
+	return full, emitted, nil
+}
+
 func (r *Runtime) sessionHistoryPrompt(ctx context.Context, sessionID string) string {
 	if r.sessions == nil {
 		return ""

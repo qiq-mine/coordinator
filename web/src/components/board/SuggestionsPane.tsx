@@ -1,4 +1,6 @@
+import { useMemo, useState } from 'react';
 import type { Suggestion } from '../../api/types';
+import { FilterChip } from '../../mose/FilterChip';
 
 interface SuggestionsPaneProps {
   suggestions: Suggestion[];
@@ -28,7 +30,33 @@ const SEVERITY_DOT: Record<string, string> = {
   info: 'bg-[#5db8a6]',
 };
 
+const SEVERITY_LABELS: Record<string, string> = {
+  error: '错误',
+  warning: '警告',
+  info: '提示',
+};
+
 export function SuggestionsPane({ suggestions, busy = false, onDismiss, onCreatePlan }: SuggestionsPaneProps) {
+  const [kindFilter, setKindFilter] = useState<string[]>([]);
+  const [statusFilter, setStatusFilter] = useState<string[]>([]);
+
+  const kindOptions = useMemo(
+    () => Array.from(new Set(suggestions.map((s) => KIND_LABELS[s.kind] ?? s.kind))),
+    [suggestions],
+  );
+  const statusOptions = useMemo(
+    () => Array.from(new Set(suggestions.map((s) => STATUS_LABELS[s.status] ?? s.status))),
+    [suggestions],
+  );
+
+  const visible = suggestions.filter((s) => {
+    const kind = KIND_LABELS[s.kind] ?? s.kind;
+    const status = STATUS_LABELS[s.status] ?? s.status;
+    if (kindFilter.length && !kindFilter.includes(kind)) return false;
+    if (statusFilter.length && !statusFilter.includes(status)) return false;
+    return true;
+  });
+
   if (suggestions.length === 0) {
     return (
       <div className="claude-card p-6 text-center text-sm text-[var(--text-muted)]">
@@ -39,7 +67,15 @@ export function SuggestionsPane({ suggestions, busy = false, onDismiss, onCreate
 
   return (
     <div className="space-y-3">
-      {suggestions.map((s) => {
+      <div className="flex flex-wrap items-center gap-2">
+        <FilterChip label="类型" options={kindOptions} selected={kindFilter} onChange={setKindFilter} />
+        <FilterChip label="状态" options={statusOptions} selected={statusFilter} onChange={setStatusFilter} />
+        <span className="text-xs text-[var(--text-muted)]">显示 {visible.length} / {suggestions.length}</span>
+      </div>
+      {visible.length === 0 && (
+        <div className="claude-card p-4 text-center text-sm text-[var(--text-muted)]">没有符合当前筛选的建议。</div>
+      )}
+      {visible.map((s) => {
         const isOpen = s.status === 'open';
         return (
           <article key={s.id} className="claude-card p-4">
@@ -50,6 +86,7 @@ export function SuggestionsPane({ suggestions, busy = false, onDismiss, onCreate
                     className={`inline-block h-2 w-2 rounded-full ${SEVERITY_DOT[s.severity] ?? 'bg-[#8e8b82]'}`}
                     aria-hidden="true"
                   />
+                  <span>{SEVERITY_LABELS[s.severity] ?? s.severity}</span>
                   <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-medium text-[var(--text-ink)]">
                     {KIND_LABELS[s.kind] ?? s.kind}
                   </span>

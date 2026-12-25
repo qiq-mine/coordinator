@@ -56,4 +56,11 @@ describe('SuggestionsPane', () => {
     expect(screen.queryByRole('button', { name: '忽略' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '据此出计划' })).not.toBeInTheDocument();
   });
+
+  it('renders filter chips for triage without hiding open suggestion actions by default', () => {
+    render(<SuggestionsPane suggestions={[sample]} onDismiss={() => {}} onCreatePlan={() => {}} />);
+    expect(screen.getByTestId('filter-chip-类型')).toBeInTheDocument();
+    expect(screen.getByTestId('filter-chip-状态')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '忽略' })).toBeInTheDocument();
+  });
 });

@@ -1111,3 +1111,255 @@ deployments:
 		t.Fatalf("expected server knowledge capped to last 10 entries (05..14), got:\n%s", m.got)
 	}
 }
+
+func TestOnboarding_FillsEmptyIntentProjectBeforeDraft(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "onboard-empty.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+    tags: [正式]
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rbStore := runbook.NewStore(repo)
+	ps := plan.NewStore(db)
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv0.9.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv0.9.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, prober, nil, nil, ps, nil, redact.NewScrubber())
+	draft := linuxOnboardingDraft()
+	model := &routingModel{draft: draft}
+	rt := NewRuntime(model, ro, tools.NewActionToolset(ps), invMgr, rbStore, ps, redact.NewScrubber())
+
+	p, errs, err := rt.PlanWithRetry(context.Background(), "portal", "v1.0.0", "", nil,
+		func(context.Context, int, []plan.ValidationError) (plan.Intent, error) {
+			return plan.Intent{
+				Title:         "首次接入 portal",
+				Project:       "",
+				Ref:           "v1.0.0",
+				Version:       "v1.0.0",
+				Waves:         []plan.IntentWave{{Name: "正式", Servers: []string{"gz-1"}}},
+				FailurePlan:   plan.FailurePlan{StopAt: "当前波次", RollbackTo: "上一版"},
+				Risks:         []string{"在正式机现场构建（build.where=target）"},
+				Uncertainties: []string{"无"},
+				Impact:        plan.Impact{EstimatedDuration: time.Minute},
+			}, nil
+		})
+	if err != nil {
+		t.Fatalf("PlanWithRetry: %v errs=%v", err, errs)
+	}
+	if p == nil || strings.TrimSpace(p.RunbookDraft) == "" {
+		t.Fatalf("expected onboarding draft when intent.project is empty, got %+v", p)
+	}
+}
+
+func TestOnboarding_DraftsWhenOnlyOneOSHasRunbook(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "onboard-os.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+    tags: [灰度]
+  - name: win-1
+    address: 10.0.0.2
+    os: windows
+    access:
+      type: ssh
+      user: deploy
+      port: 22
+      credential: env:SSH_WIN
+    tags: [正式]
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+  - project: portal
+    server: win-1
+    dir: C:/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linuxOnly := "# portal linux only\n\n```yaml coordinator-runbook\nos:\n  linux:\n    deploy:\n      - name: d\n        run: echo deploy {{version}}\n    verify:\n      - name: v\n        run: echo ok\n    rollback:\n      - name: r\n        run: echo rollback\n```\n"
+	if err := os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(linuxOnly), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rbStore := runbook.NewStore(repo)
+	if _, err := rbStore.Load("portal", "linux"); err != nil {
+		t.Fatalf("linux runbook should load: %v", err)
+	}
+	if _, err := rbStore.Load("portal", "windows"); err == nil {
+		t.Fatal("windows runbook should be missing")
+	}
+	ps := plan.NewStore(db)
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv0.9.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv0.9.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, prober, nil, nil, ps, nil, redact.NewScrubber())
+	model := &routingModel{draft: dualOSOnboardingDraft()}
+	rt := NewRuntime(model, ro, tools.NewActionToolset(ps), invMgr, rbStore, ps, redact.NewScrubber())
+
+	p, errs, err := rt.PlanWithRetry(context.Background(), "portal", "v1.0.0", "", nil,
+		func(context.Context, int, []plan.ValidationError) (plan.Intent, error) {
+			return plan.Intent{
+				Title:         "补齐 portal 手册",
+				Project:       "portal",
+				Ref:           "v1.0.0",
+				Version:       "v1.0.0",
+				Waves:         []plan.IntentWave{{Name: "灰度", Servers: []string{"gz-1"}}, {Name: "正式", Servers: []string{"win-1"}}},
+				FailurePlan:   plan.FailurePlan{StopAt: "当前波次", RollbackTo: "上一版"},
+				Risks:         []string{"在正式机现场构建（build.where=target）"},
+				Uncertainties: []string{"无"},
+				Impact:        plan.Impact{EstimatedDuration: time.Minute},
+			}, nil
+		})
+	if err != nil {
+		t.Fatalf("PlanWithRetry: %v errs=%v", err, errs)
+	}
+	if p == nil || strings.TrimSpace(p.RunbookDraft) == "" {
+		t.Fatalf("expected draft for missing windows runbook, got %+v", p)
+	}
+	if _, err := runbook.Parse(p.RunbookDraft, "windows"); err != nil {
+		t.Fatalf("draft should cover windows: %v", err)
+	}
+}
+
+func linuxOnboardingDraft() string {
+	return `# portal 首次接入手册
+
+` + "```yaml coordinator-runbook" + `
+os:
+  linux:
+    deploy:
+      - name: 记录当前版本
+        run: |
+          set -e
+          cd {{dir}}
+          if [ -L current ]; then readlink current > previous.{{planID}}; else echo none > previous.{{planID}}; fi
+      - name: 切换版本目录
+        run: |
+          set -e
+          cd {{dir}}
+          ln -sfn releases/{{version}} current.new && mv -Tf current.new current
+    verify:
+      - name: 检查端口与进程
+        run: echo ok
+    rollback:
+      - name: 切回上一版
+        run: |
+          set -e
+          cd {{dir}}
+          prev=$(cat previous.{{planID}} 2>/dev/null || echo missing)
+          case "$prev" in none|missing) echo "no previous release: $prev"; exit 1;; esac
+          ln -sfn "$prev" current.new && mv -Tf current.new current
+` + "```\n"
+}
+
+func dualOSOnboardingDraft() string {
+	return `# portal 双系统手册
+
+` + "```yaml coordinator-runbook" + `
+os:
+  linux:
+    deploy:
+      - name: 记录当前版本
+        run: |
+          set -e
+          cd {{dir}}
+          if [ -L current ]; then readlink current > previous.{{planID}}; else echo none > previous.{{planID}}; fi
+      - name: 切换版本目录
+        run: |
+          set -e
+          cd {{dir}}
+          ln -sfn releases/{{version}} current.new && mv -Tf current.new current
+    verify:
+      - name: 检查端口与进程
+        run: echo ok
+    rollback:
+      - name: 切回上一版
+        run: |
+          set -e
+          cd {{dir}}
+          prev=$(cat previous.{{planID}} 2>/dev/null || echo missing)
+          case "$prev" in none|missing) echo "no previous release: $prev"; exit 1;; esac
+          ln -sfn "$prev" current.new && mv -Tf current.new current
+  windows:
+    deploy:
+      - name: 记录当前版本
+        run: echo previous.{{planID}}
+      - name: 切换版本目录
+        run: echo deploy {{version}} {{dir}}/releases/{{version}} {{dir}}/current
+    verify:
+      - name: 检查端口与进程
+        run: echo ok
+    rollback:
+      - name: 切回上一版
+        run: echo rollback previous.{{planID}}
+` + "```\n"
+}
+

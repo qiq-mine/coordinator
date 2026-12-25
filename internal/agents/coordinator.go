@@ -214,6 +214,9 @@ func (r *Runtime) PlanWithRetry(
 		if err != nil {
 			return nil, lastErrs, err
 		}
+		if strings.TrimSpace(intent.Project) == "" {
+			intent.Project = project
+		}
 		intent, err = r.EnsureOnboardingDraft(ctx, intent)
 		if err != nil {
 			return nil, lastErrs, err

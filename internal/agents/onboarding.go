@@ -9,22 +9,27 @@ import (
 	"github.com/qiq-mine/coordinator/internal/runbook"
 )
 
-func (r *Runtime) projectHasRunbook(project string) bool {
-	if r.rb == nil || r.inv == nil {
-		return false
+func (r *Runtime) missingRunbookOS(project string) []string {
+	if r.inv == nil {
+		return nil
 	}
 	seen := map[string]bool{}
+	var missing []string
 	for _, cell := range r.inv.CellsForProject(project) {
 		osName := cell.Server.OS
 		if osName == "" || seen[osName] {
 			continue
 		}
 		seen[osName] = true
-		if _, err := r.rb.Load(project, osName); err == nil {
-			return true
+		if r.rb == nil {
+			missing = append(missing, osName)
+			continue
+		}
+		if _, err := r.rb.Load(project, osName); err != nil {
+			missing = append(missing, osName)
 		}
 	}
-	return false
+	return missing
 }
 
 func (r *Runtime) similarRunbooks(project string) string {
@@ -60,7 +65,7 @@ func (r *Runtime) similarRunbooks(project string) string {
 
 // EnsureOnboardingDraft 在项目尚无部署手册时：只读探测目标机、参考同类手册、起草并通过 Parse/LintSafety。
 func (r *Runtime) EnsureOnboardingDraft(ctx context.Context, intent plan.Intent) (plan.Intent, error) {
-	if intent.Project == "" || r.projectHasRunbook(intent.Project) {
+	if intent.Project == "" || len(r.missingRunbookOS(intent.Project)) == 0 {
 		return intent, nil
 	}
 	if strings.TrimSpace(intent.RunbookDraft) != "" {

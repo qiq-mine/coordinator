@@ -60,6 +60,9 @@ func main() {
 		log.Fatalf("open adk_sessions.db: %v", err)
 	}
 	defer sessionDB.Close()
+	if err := store.MigrateSessions(context.Background(), sessionDB); err != nil {
+		log.Fatalf("migrate adk_sessions.db: %v", err)
+	}
 
 	// 清单仓库
 	repoDir := filepath.Join(cfg.DataDir, "inventory")

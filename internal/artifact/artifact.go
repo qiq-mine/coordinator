@@ -41,8 +41,20 @@ func ValidateMeta(m Meta) error {
 	return nil
 }
 
+// StoreAuth 描述协调端读取产物元数据时使用的存储地址与凭据。
+// 凭据只能发给 StoreURL 对应主机，不得随任意产物 URL 外发。
+type StoreAuth struct {
+	StoreURL   string
+	Credential string
+}
+
 // Resolve 仅通过 HEAD 请求和旁路 .sha256 文件读取产物元数据，绝不向产物本体发 GET。
 func Resolve(ctx context.Context, project inventory.Project, version string, client *http.Client) (Meta, error) {
+	return ResolveWithStore(ctx, project, version, client, StoreAuth{})
+}
+
+// ResolveWithStore 在 Resolve 基础上，仅当请求主机与配置的产物存储主机一致时附加凭据。
+func ResolveWithStore(ctx context.Context, project inventory.Project, version string, client *http.Client, auth StoreAuth) (Meta, error) {
 	if project.Build.Where == "target" {
 		return Meta{}, fmt.Errorf("project %q builds on target; no remote artifact to resolve", project.Name)
 	}
@@ -65,6 +77,7 @@ func Resolve(ctx context.Context, project inventory.Project, version string, cli
 	if err != nil {
 		return Meta{}, fmt.Errorf("build HEAD request: %w", err)
 	}
+	applyStoreAuth(headReq, auth)
 	headResp, err := client.Do(headReq)
 	if err != nil {
 		return Meta{}, fmt.Errorf("HEAD artifact: %w", err)
@@ -77,7 +90,7 @@ func Resolve(ctx context.Context, project inventory.Project, version string, cli
 	size := headResp.ContentLength
 	sha := strings.TrimSpace(headResp.Header.Get("X-Checksum-Sha256"))
 	if sha == "" {
-		sha, err = fetchSidecarSHA256(ctx, client, artifactURL+".sha256")
+		sha, err = fetchSidecarSHA256(ctx, client, artifactURL+".sha256", auth)
 		if err != nil {
 			return Meta{}, err
 		}
@@ -95,11 +108,12 @@ func Resolve(ctx context.Context, project inventory.Project, version string, cli
 	return meta, nil
 }
 
-func fetchSidecarSHA256(ctx context.Context, client *http.Client, shaURL string) (string, error) {
+func fetchSidecarSHA256(ctx context.Context, client *http.Client, shaURL string, auth StoreAuth) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, shaURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("build sidecar request: %w", err)
 	}
+	applyStoreAuth(req, auth)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("GET sidecar sha256: %w", err)
@@ -118,4 +132,31 @@ func fetchSidecarSHA256(ctx context.Context, client *http.Client, shaURL string)
 		return "", fmt.Errorf("empty sidecar sha256 response")
 	}
 	return fields[0], nil
+}
+
+func applyStoreAuth(req *http.Request, auth StoreAuth) {
+	cred := strings.TrimSpace(auth.Credential)
+	if cred == "" || req == nil || req.URL == nil {
+		return
+	}
+	if !sameStoreHost(auth.StoreURL, req.URL) {
+		return
+	}
+	if strings.HasPrefix(strings.ToLower(cred), "bearer ") || strings.HasPrefix(strings.ToLower(cred), "basic ") {
+		req.Header.Set("Authorization", cred)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+cred)
+}
+
+func sameStoreHost(storeURL string, target *url.URL) bool {
+	storeURL = strings.TrimSpace(storeURL)
+	if storeURL == "" || target == nil {
+		return false
+	}
+	store, err := url.Parse(storeURL)
+	if err != nil || store.Host == "" {
+		return false
+	}
+	return strings.EqualFold(store.Host, target.Host)
 }

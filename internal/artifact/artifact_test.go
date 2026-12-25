@@ -51,6 +51,67 @@ func TestResolve_ReadsMetaWithoutDownloading(t *testing.T) {
 	}
 }
 
+func TestResolveWithStore_SendsCredentialOnlyToConfiguredHost(t *testing.T) {
+	const wantSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const token = "store-secret-token"
+
+	var storeAuth, otherAuth atomic.Value
+	storeAuth.Store("")
+	otherAuth.Store("")
+
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		storeAuth.Store(r.Header.Get("Authorization"))
+		switch {
+		case r.URL.Path == "/portal/v1.2.3.tar.gz" && r.Method == http.MethodHead:
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/portal/v1.2.3.tar.gz.sha256" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(wantSHA + "  v1.2.3.tar.gz\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer store.Close()
+
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherAuth.Store(r.Header.Get("Authorization"))
+		switch {
+		case r.URL.Path == "/portal/v1.2.3.tar.gz" && r.Method == http.MethodHead:
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/portal/v1.2.3.tar.gz.sha256" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(wantSHA + "  v1.2.3.tar.gz\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer other.Close()
+
+	auth := StoreAuth{StoreURL: store.URL, Credential: token}
+
+	projStore := inventory.Project{
+		Name:  "portal",
+		Build: inventory.BuildSpec{Where: "ci", Artifact: store.URL + "/portal/{{version}}.tar.gz"},
+	}
+	if _, err := ResolveWithStore(context.Background(), projStore, "v1.2.3", store.Client(), auth); err != nil {
+		t.Fatalf("store resolve: %v", err)
+	}
+	if got := storeAuth.Load().(string); got != "Bearer "+token {
+		t.Fatalf("store Authorization = %q, want Bearer token", got)
+	}
+
+	projOther := inventory.Project{
+		Name:  "portal",
+		Build: inventory.BuildSpec{Where: "ci", Artifact: other.URL + "/portal/{{version}}.tar.gz"},
+	}
+	if _, err := ResolveWithStore(context.Background(), projOther, "v1.2.3", other.Client(), auth); err != nil {
+		t.Fatalf("other host resolve: %v", err)
+	}
+	if got := otherAuth.Load().(string); got != "" {
+		t.Fatalf("credential leaked to other host: Authorization=%q", got)
+	}
+}
+
 func TestValidateMeta(t *testing.T) {
 	const okSHA = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 	cases := []struct {

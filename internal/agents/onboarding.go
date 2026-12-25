@@ -56,11 +56,11 @@ func (r *Runtime) similarRunbooks(project string) string {
 			if err != nil || strings.TrimSpace(raw) == "" {
 				continue
 			}
-			parts = append(parts, "同类项目 "+other.Name+"：\n"+raw)
+			parts = append(parts, "同类项目 "+other.Name+"：\n"+clipPrompt(raw, maxPromptRunbookBytes))
 			break
 		}
 	}
-	return strings.Join(parts, "\n\n")
+	return clipPrompt(strings.Join(parts, "\n\n"), maxPromptRunbookTotalBytes)
 }
 
 // EnsureOnboardingDraft 在项目缺少任一目标 OS 手册时：参考已有探测和同类手册、起草并通过 Parse/LintSafety。

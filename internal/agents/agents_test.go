@@ -1483,6 +1483,74 @@ func (m *countingDraftModel) Complete(_ context.Context, sys, _ string) (string,
 	return "", fmt.Errorf("unexpected model call")
 }
 
+func TestPromptContext_CapsInventoryRunbookAndSession(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "caps.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+	sdb, err := store.Open(filepath.Join(dir, "caps-sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdb.Close()
+	_ = store.MigrateSessions(context.Background(), sdb)
+
+	var inv strings.Builder
+	inv.WriteString("servers:\n  - name: gz-1\n    address: 10.0.0.1\n    os: linux\n    access:\n      type: opencode\n      url: http://10.0.0.1:4096\n      credential: env:OC1\nprojects:\n")
+	for i := 1; i <= 45; i++ {
+		fmt.Fprintf(&inv, "  - name: proj-%02d\n    type: web\n    repo: fe/p%02d\n    branch: main\n    build:\n      where: target\n    verify: smoke\n", i, i)
+	}
+	inv.WriteString("deployments:\n")
+	for i := 1; i <= 45; i++ {
+		fmt.Fprintf(&inv, "  - project: proj-%02d\n    server: gz-1\n    dir: /srv/p%02d\n    port: 8080\n    service: p%02d\n", i, i, i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(inv.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	huge := "# proj-01 handbook\n" + strings.Repeat("手册正文 unique-runbook-tail\n", 400) + "\n```yaml coordinator-runbook\ndeploy:\n  - name: d\n    run: echo deploy {{version}}\nverify:\n  - name: v\n    run: echo ok\nrollback:\n  - name: r\n    run: echo rollback\n```\n"
+	if err := os.WriteFile(filepath.Join(dir, "runbooks", "proj-01.md"), []byte(huge), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m := &fakeModel{reply: "收到"}
+	ps := plan.NewStore(db)
+	rbStore := runbook.NewStore(repo)
+	ro := tools.NewReadOnlyToolset(invMgr, rbStore, nil, nil, nil, ps, nil, redact.NewScrubber())
+	rt := NewRuntime(m, ro, tools.NewActionToolset(ps), invMgr, rbStore, ps, redact.NewScrubber())
+	sessions := NewSessionStore(sdb)
+	rt.SetSessions(sessions)
+	long := strings.Repeat("会话原文很长", 200)
+	if err := sessions.Append(context.Background(), "sess-cap", "user", long); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := rt.ChatStreamSession(context.Background(), "sess-cap", "看看 proj-01", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(m.got, "其余 5 个项目已省略") || strings.Contains(m.got, "proj-41 type=") {
+		t.Fatalf("inventory summary was not capped:\n%s", m.got)
+	}
+	if strings.Contains(m.got, strings.Repeat("手册正文 unique-runbook-tail\n", 300)) {
+		t.Fatal("runbook body was not capped")
+	}
+	if !strings.Contains(m.got, "已截断") {
+		t.Fatalf("expected truncation marker in prompt:\n%s", m.got)
+	}
+	if strings.Contains(m.got, long) {
+		t.Fatal("session history was not capped")
+	}
+}
+
 func linuxOnboardingDraft() string {
 	return `# portal 首次接入手册
 

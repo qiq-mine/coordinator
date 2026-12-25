@@ -4,11 +4,33 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/probe"
 	"github.com/qiq-mine/coordinator/internal/tools"
 )
+
+const (
+	maxPromptProjects            = 40
+	maxPromptServers             = 40
+	maxPromptCells               = 80
+	maxPromptRunbookBytes        = 4096
+	maxPromptRunbookTotalBytes   = 12288
+	maxPromptSessionMessageBytes = 800
+	maxPromptSessionTotalBytes   = 8192
+	maxPromptProbeBytes          = 4096
+)
+
+func clipPrompt(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
+	}
+	return s[:max] + "\n…(已截断)"
+}
 
 // inventorySummaryForPrompt 返回给规划模型看的清单摘要（项目、机器、格子），不含凭据引用。
 func (r *Runtime) inventorySummaryForPrompt() string {
@@ -18,7 +40,11 @@ func (r *Runtime) inventorySummaryForPrompt() string {
 	inv := r.inv.Current()
 	var b strings.Builder
 	b.WriteString("项目：\n")
-	for _, p := range inv.Projects {
+	for i, p := range inv.Projects {
+		if i >= maxPromptProjects {
+			fmt.Fprintf(&b, "- …其余 %d 个项目已省略\n", len(inv.Projects)-maxPromptProjects)
+			break
+		}
 		b.WriteString("- ")
 		b.WriteString(p.Name)
 		b.WriteString(" type=")
@@ -38,7 +64,11 @@ func (r *Runtime) inventorySummaryForPrompt() string {
 		b.WriteByte('\n')
 	}
 	b.WriteString("服务器：\n")
-	for _, s := range inv.Servers {
+	for i, s := range inv.Servers {
+		if i >= maxPromptServers {
+			fmt.Fprintf(&b, "- …其余 %d 台机器已省略\n", len(inv.Servers)-maxPromptServers)
+			break
+		}
 		b.WriteString("- ")
 		b.WriteString(s.Name)
 		b.WriteString(" os=")
@@ -52,7 +82,11 @@ func (r *Runtime) inventorySummaryForPrompt() string {
 		b.WriteByte('\n')
 	}
 	b.WriteString("部署格子：\n")
-	for _, d := range inv.Deployments {
+	for i, d := range inv.Deployments {
+		if i >= maxPromptCells {
+			fmt.Fprintf(&b, "- …其余 %d 个格子已省略\n", len(inv.Deployments)-maxPromptCells)
+			break
+		}
 		b.WriteString("- ")
 		b.WriteString(d.Project)
 		b.WriteByte('@')
@@ -149,7 +183,7 @@ func (r *Runtime) cachedProbeSummaryForPrompt(ctx context.Context, message strin
 			parts = append(parts, text)
 		}
 	}
-	out := strings.Join(parts, "\n")
+	out := clipPrompt(strings.Join(parts, "\n"), maxPromptProbeBytes)
 	if r.scrubber != nil {
 		return r.scrubber.Scrub(out)
 	}
@@ -171,7 +205,7 @@ func (r *Runtime) liveProbeSummaryForPrompt(ctx context.Context, message string,
 			parts = append(parts, text)
 		}
 	}
-	out := strings.Join(parts, "\n")
+	out := clipPrompt(strings.Join(parts, "\n"), maxPromptProbeBytes)
 	if r.scrubber != nil {
 		return r.scrubber.Scrub(out)
 	}
@@ -203,10 +237,10 @@ func (r *Runtime) runbookSummaryForPrompt(message string) string {
 			if err != nil || strings.TrimSpace(raw) == "" {
 				continue
 			}
-			parts = append(parts, "项目 "+project+" / "+osName+"：\n"+raw)
+			parts = append(parts, "项目 "+project+" / "+osName+"：\n"+clipPrompt(raw, maxPromptRunbookBytes))
 		}
 	}
-	out := strings.Join(parts, "\n\n")
+	out := clipPrompt(strings.Join(parts, "\n\n"), maxPromptRunbookTotalBytes)
 	if r.scrubber != nil {
 		return r.scrubber.Scrub(out)
 	}
@@ -277,11 +311,12 @@ func (r *Runtime) sessionHistoryPrompt(ctx context.Context, sessionID string) st
 	for _, m := range msgs {
 		b.WriteString(m.Role)
 		b.WriteString(": ")
-		b.WriteString(m.Content)
+		b.WriteString(clipPrompt(m.Content, maxPromptSessionMessageBytes))
 		b.WriteByte('\n')
 	}
+	out := clipPrompt(b.String(), maxPromptSessionTotalBytes)
 	if r.scrubber != nil {
-		return r.scrubber.Scrub(b.String())
+		return r.scrubber.Scrub(out)
 	}
-	return b.String()
+	return out
 }

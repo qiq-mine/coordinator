@@ -25,6 +25,7 @@ type Config struct {
 	OperatorToken           string
 	ArtifactStoreURL        string
 	ArtifactStoreCredential string
+	ArtifactStoreSecret     string // 解析后的产物存储凭据，仅用于鉴权与脱敏注册
 	InvestigateMode         string
 	PatrolInterval          time.Duration
 	MinWatchdogThreshold    time.Duration
@@ -91,18 +92,59 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 
+	secret, err := resolveArtifactStoreSecret(cfg.ArtifactStoreCredential, getenv, os.ReadFile)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ArtifactStoreSecret = secret
+
 	return cfg, nil
 }
 
 // Secrets 返回所有需要注册进脱敏器的非空密钥值。
 func (c Config) Secrets() []string {
 	var out []string
-	for _, s := range []string{c.GitLabToken, c.ModelAPIKey, c.OperatorToken} {
+	for _, s := range []string{c.GitLabToken, c.ModelAPIKey, c.OperatorToken, c.ArtifactStoreSecret} {
 		if s != "" {
 			out = append(out, s)
 		}
 	}
 	return out
+}
+
+func resolveArtifactStoreSecret(raw string, getenv func(string) string, readFile func(string) ([]byte, error)) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	switch {
+	case strings.HasPrefix(raw, "env:"):
+		key := strings.TrimSpace(strings.TrimPrefix(raw, "env:"))
+		if key == "" {
+			return "", fmt.Errorf("COORDINATOR_ARTIFACT_STORE_CREDENTIAL env reference is empty")
+		}
+		val := strings.TrimSpace(getenv(key))
+		if val == "" {
+			return "", fmt.Errorf("COORDINATOR_ARTIFACT_STORE_CREDENTIAL references empty env var %q", key)
+		}
+		return val, nil
+	case strings.HasPrefix(raw, "file:"):
+		path := strings.TrimSpace(strings.TrimPrefix(raw, "file:"))
+		if path == "" {
+			return "", fmt.Errorf("COORDINATOR_ARTIFACT_STORE_CREDENTIAL file reference is empty")
+		}
+		data, err := readFile(path)
+		if err != nil {
+			return "", fmt.Errorf("read COORDINATOR_ARTIFACT_STORE_CREDENTIAL file: %w", err)
+		}
+		val := strings.TrimSpace(string(data))
+		if val == "" {
+			return "", fmt.Errorf("COORDINATOR_ARTIFACT_STORE_CREDENTIAL file %q is empty", path)
+		}
+		return val, nil
+	default:
+		return raw, nil
+	}
 }
 
 func parseDuration(getenv func(string) string, key string, def time.Duration) (time.Duration, error) {

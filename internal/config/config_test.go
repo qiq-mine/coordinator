@@ -83,8 +83,9 @@ func TestLoadFromEnv_DefaultsAndRequired(t *testing.T) {
 			"COORDINATOR_MODEL_API_KEY":           "sk-1234567890abcdef",
 			"COORDINATOR_MODEL_NAME":              "qwen-max",
 			"COORDINATOR_OPERATOR_TOKEN":          "super-secret-operator-token",
-			"COORDINATOR_ARTIFACT_STORE_URL":      "https://rustfs.internal",
+			"COORDINATOR_ARTIFACT_STORE_URL":        "https://rustfs.internal",
 			"COORDINATOR_ARTIFACT_STORE_CREDENTIAL": "env:RUSTFS_TOKEN",
+			"RUSTFS_TOKEN":                          "rustfs-secret-token-value",
 			"COORDINATOR_INVESTIGATE_MODE":        "disabled",
 			"COORDINATOR_PATROL_INTERVAL":         "15m",
 			"COORDINATOR_MIN_WATCHDOG_THRESHOLD":  "3m",
@@ -101,5 +102,43 @@ func TestLoadFromEnv_DefaultsAndRequired(t *testing.T) {
 		if cfg.PatrolInterval.String() != "15m0s" || cfg.RollbackTimeout.String() != "4m0s" {
 			t.Fatalf("unexpected durations: patrol=%v rollback=%v", cfg.PatrolInterval, cfg.RollbackTimeout)
 		}
+		if cfg.ArtifactStoreSecret != "rustfs-secret-token-value" {
+			t.Fatalf("ArtifactStoreSecret = %q", cfg.ArtifactStoreSecret)
+		}
 	})
+}
+
+func TestSecrets_IncludesResolvedArtifactStoreCredential(t *testing.T) {
+	env := map[string]string{
+		"COORDINATOR_INVENTORY_REPO_URL":        "https://gitlab.internal/ops/inv.git",
+		"COORDINATOR_OPERATOR_TOKEN":            "super-secret-operator-token",
+		"COORDINATOR_ARTIFACT_STORE_CREDENTIAL": "raw-artifact-store-token",
+	}
+	cfg, err := LoadFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, s := range cfg.Secrets() {
+		if s == "raw-artifact-store-token" {
+			found = true
+		}
+		if s == "env:RUSTFS_TOKEN" {
+			t.Fatal("Secrets must register resolved credential, not the env: reference")
+		}
+	}
+	if !found {
+		t.Fatalf("Secrets() = %v, want artifact store credential", cfg.Secrets())
+	}
+}
+
+func TestLoadFromEnv_RejectsUnresolvedArtifactCredentialRef(t *testing.T) {
+	env := map[string]string{
+		"COORDINATOR_INVENTORY_REPO_URL":        "https://gitlab.internal/ops/inv.git",
+		"COORDINATOR_OPERATOR_TOKEN":            "super-secret-operator-token",
+		"COORDINATOR_ARTIFACT_STORE_CREDENTIAL": "env:MISSING_RUSTFS_TOKEN",
+	}
+	if _, err := LoadFromEnv(func(k string) string { return env[k] }); err == nil {
+		t.Fatal("expected error when artifact credential env ref is empty")
+	}
 }

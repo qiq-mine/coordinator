@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -126,5 +127,34 @@ func TestLintSafety_RejectsDangerousRollback(t *testing.T) {
 	issues := LintSafety(spec, "linux")
 	if !HasErrors(issues) {
 		t.Fatalf("expected error lint issue for rm -rf {{dir}}, got %+v", issues)
+	}
+}
+
+func TestExampleRunbooks_ParseAndLintSafety(t *testing.T) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	dir := filepath.Join(filepath.Dir(file), "..", "..", "examples", "runbooks")
+	cases := []struct {
+		file string
+		os   string
+	}{
+		{"portal.md", "linux"},
+		{"api.md", "linux"},
+		{"api.md", "windows"},
+	}
+	for _, tc := range cases {
+		raw, err := os.ReadFile(filepath.Join(dir, tc.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc, err := Parse(string(raw), tc.os)
+		if err != nil {
+			t.Fatalf("%s %s Parse: %v", tc.file, tc.os, err)
+		}
+		if HasErrors(LintSafety(doc.Spec, tc.os)) {
+			t.Fatalf("%s %s LintSafety errors: %+v", tc.file, tc.os, LintSafety(doc.Spec, tc.os))
+		}
 	}
 }

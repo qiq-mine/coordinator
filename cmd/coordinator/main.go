@@ -60,6 +60,9 @@ func main() {
 		log.Fatalf("open adk_sessions.db: %v", err)
 	}
 	defer sessionDB.Close()
+	if err := store.MigrateSessions(context.Background(), sessionDB); err != nil {
+		log.Fatalf("migrate adk_sessions.db: %v", err)
+	}
 
 	// 清单仓库
 	repoDir := filepath.Join(cfg.DataDir, "inventory")
@@ -95,10 +98,13 @@ func main() {
 
 	readOnly := tools.NewReadOnlyToolset(invMgr, rbStore, prober, obsStore, chReg, planStore, nil, scrubber)
 	readOnly.SetKnowledge(knowStore)
+	readOnly.SetArtifactStore(cfg.ArtifactStoreURL, cfg.ArtifactStoreSecret)
 	actions := tools.NewActionToolset(planStore)
 	actions.SetKnowledge(knowStore)
+	sessions := agents.NewSessionStore(sessionDB)
 	agentRT := agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
 	agentRT.SetKnowledge(knowStore)
+	agentRT.SetSessions(sessions)
 
 	// 执行器：始终使用带围栏的 Verifier；未配置模型或调用异常时一律兜底为 doubt 并停下回滚
 	verifier := agentRT.Verifier()
@@ -113,9 +119,11 @@ func main() {
 	// 回填 executor 引用给只读工具集 read_run_log 与项目互斥检查
 	readOnly = tools.NewReadOnlyToolset(invMgr, rbStore, prober, obsStore, chReg, planStore, execEngine, scrubber)
 	readOnly.SetKnowledge(knowStore)
+	readOnly.SetArtifactStore(cfg.ArtifactStoreURL, cfg.ArtifactStoreSecret)
 	actions.SetProjectBusyChecker(execEngine.IsProjectBusy)
 	agentRT = agents.NewRuntime(chatModel, readOnly, actions, invMgr, rbStore, planStore, scrubber)
 	agentRT.SetKnowledge(knowStore)
+	agentRT.SetSessions(sessions)
 
 	// 串联经验沉淀钩子与停下/失败后自动诊断闭环
 	knowHooks := knowStore.ExecutorHooks()

@@ -41,8 +41,20 @@ func ValidateMeta(m Meta) error {
 	return nil
 }
 
+// StoreAuth 描述协调端读取产物元数据时使用的存储地址与凭据。
+// 凭据只能发给 StoreURL 对应的 scheme+主机，不得随任意产物 URL 外发，也不得从 https 降级到 http。
+type StoreAuth struct {
+	StoreURL   string
+	Credential string
+}
+
 // Resolve 仅通过 HEAD 请求和旁路 .sha256 文件读取产物元数据，绝不向产物本体发 GET。
 func Resolve(ctx context.Context, project inventory.Project, version string, client *http.Client) (Meta, error) {
+	return ResolveWithStore(ctx, project, version, client, StoreAuth{})
+}
+
+// ResolveWithStore 在 Resolve 基础上，仅当请求的 scheme 与主机都与配置的产物存储一致时附加凭据。
+func ResolveWithStore(ctx context.Context, project inventory.Project, version string, client *http.Client, auth StoreAuth) (Meta, error) {
 	if project.Build.Where == "target" {
 		return Meta{}, fmt.Errorf("project %q builds on target; no remote artifact to resolve", project.Name)
 	}
@@ -60,11 +72,13 @@ func Resolve(ctx context.Context, project inventory.Project, version string, cli
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
+	client = clientWithoutCrossHostCredentials(client, auth)
 
 	headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, artifactURL, nil)
 	if err != nil {
 		return Meta{}, fmt.Errorf("build HEAD request: %w", err)
 	}
+	applyStoreAuth(headReq, auth)
 	headResp, err := client.Do(headReq)
 	if err != nil {
 		return Meta{}, fmt.Errorf("HEAD artifact: %w", err)
@@ -77,7 +91,7 @@ func Resolve(ctx context.Context, project inventory.Project, version string, cli
 	size := headResp.ContentLength
 	sha := strings.TrimSpace(headResp.Header.Get("X-Checksum-Sha256"))
 	if sha == "" {
-		sha, err = fetchSidecarSHA256(ctx, client, artifactURL+".sha256")
+		sha, err = fetchSidecarSHA256(ctx, client, artifactURL+".sha256", auth)
 		if err != nil {
 			return Meta{}, err
 		}
@@ -95,11 +109,12 @@ func Resolve(ctx context.Context, project inventory.Project, version string, cli
 	return meta, nil
 }
 
-func fetchSidecarSHA256(ctx context.Context, client *http.Client, shaURL string) (string, error) {
+func fetchSidecarSHA256(ctx context.Context, client *http.Client, shaURL string, auth StoreAuth) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, shaURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("build sidecar request: %w", err)
 	}
+	applyStoreAuth(req, auth)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("GET sidecar sha256: %w", err)
@@ -118,4 +133,61 @@ func fetchSidecarSHA256(ctx context.Context, client *http.Client, shaURL string)
 		return "", fmt.Errorf("empty sidecar sha256 response")
 	}
 	return fields[0], nil
+}
+
+func applyStoreAuth(req *http.Request, auth StoreAuth) {
+	cred := strings.TrimSpace(auth.Credential)
+	if cred == "" || req == nil || req.URL == nil {
+		return
+	}
+	if !sameStoreEndpoint(auth.StoreURL, req.URL) {
+		return
+	}
+	if strings.HasPrefix(strings.ToLower(cred), "bearer ") || strings.HasPrefix(strings.ToLower(cred), "basic ") {
+		req.Header.Set("Authorization", cred)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+cred)
+}
+
+// clientWithoutCrossHostCredentials 复制 client，并在跨主机或跨 scheme 重定向时去掉 Authorization。
+// 即使调用方传入自定义 CheckRedirect，跨主机或 https 降级到 http 也不得转发产物存储凭据。
+func clientWithoutCrossHostCredentials(base *http.Client, auth StoreAuth) *http.Client {
+	cloned := *base
+	orig := cloned.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if orig != nil {
+			if err := orig(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if len(via) == 0 {
+			return nil
+		}
+		prev := via[len(via)-1]
+		if prev.URL == nil || req.URL == nil || !strings.EqualFold(prev.URL.Host, req.URL.Host) || !strings.EqualFold(prev.URL.Scheme, req.URL.Scheme) || !sameStoreEndpoint(auth.StoreURL, req.URL) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+		}
+		return nil
+	}
+	return &cloned
+}
+
+func sameStoreEndpoint(storeURL string, target *url.URL) bool {
+	storeURL = strings.TrimSpace(storeURL)
+	if storeURL == "" || target == nil {
+		return false
+	}
+	store, err := url.Parse(storeURL)
+	if err != nil || store.Host == "" || store.Scheme == "" || target.Scheme == "" {
+		return false
+	}
+	if !strings.EqualFold(store.Host, target.Host) {
+		return false
+	}
+	// scheme 必须一致；https 配置不得把凭据发到同主机的 http。
+	return strings.EqualFold(store.Scheme, target.Scheme)
 }

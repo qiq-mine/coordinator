@@ -321,6 +321,64 @@ os:
 	}
 }
 
+func TestChatStream_InjectsInventorySummaryIntoPrompt(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "invctx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-prod-1
+    address: 10.0.0.11
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.11:4096
+      credential: env:OC_GZ
+    tags: [正式]
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-prod-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m := &fakeModel{reply: "收到"}
+	ps := plan.NewStore(db)
+	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
+	rt := NewRuntime(m, ro, tools.NewActionToolset(ps), invMgr, nil, ps, redact.NewScrubber())
+	if err := rt.ChatStream(context.Background(), "portal 现在什么情况", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(m.got, "当前清单摘要") || !strings.Contains(m.got, "portal") || !strings.Contains(m.got, "gz-prod-1") || !strings.Contains(m.got, "/srv/portal") {
+		t.Fatalf("inventory summary missing from prompt:\n%s", m.got)
+	}
+	if strings.Contains(m.got, "env:OC_GZ") {
+		t.Fatal("inventory summary must not include credential references")
+	}
+}
+
 func TestChatStream_ResolvesCIArtifactMetadata(t *testing.T) {
 	sha := strings.Repeat("b", 64)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -318,6 +318,7 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 		return nil, nil, ErrModelNotConfigured
 	}
 	userPrompt := "用户消息：" + r.scrubber.Scrub(prompt)
+	userPrompt = r.appendInventoryContext(userPrompt)
 	if kctx := r.KnowledgeContextForProject(project); kctx != "" {
 		userPrompt += "\n\n历史经验：\n" + kctx
 	}
@@ -442,6 +443,10 @@ func (r *Runtime) ChatStream(ctx context.Context, message string, onEvent func(S
 					}
 				}
 			}
+		}
+		if sum := r.inventorySummaryForPrompt(); sum != "" {
+			promptBuf.WriteString("\n\n当前清单摘要：\n")
+			promptBuf.WriteString(sum)
 		}
 		if kctx := r.knowledgeContextForMessage(message); kctx != "" {
 			promptBuf.WriteString("\n\n历史经验：\n")

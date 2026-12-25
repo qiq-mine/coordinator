@@ -21,6 +21,7 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [liveStepsByPlan, setLiveStepsByPlan] = useState<Record<string, StepRecord[]>>({});
   const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(false);
 
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [tokenDraft, setTokenDraft] = useState('');
@@ -92,6 +93,7 @@ export function App() {
     const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', traces: [], text: '' };
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
     setBusy(true);
+    setSending(true);
     try {
       await streamChat(text, {
         onTrace: (trace) => {
@@ -119,6 +121,7 @@ export function App() {
       );
     } finally {
       setBusy(false);
+      setSending(false);
     }
   };
 
@@ -215,6 +218,7 @@ export function App() {
           <ChatPane
             messages={messages}
             busy={busy}
+            sending={sending}
             onSend={(t) => void handleSend(t)}
             onApprove={(id, h) => void handleApprove(id, h)}
             onReject={(id, r) => void handleReject(id, r)}

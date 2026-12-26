@@ -1,33 +1,33 @@
 @import "tailwindcss";
 @import "@heroui/styles";
 
-/* 严格映射根目录 DESIGN.md — Claude / Claude Code 视觉系统 Token */
+/* DeepSeek DESIGN.md（VoltAgent/awesome-design-md 收录的 getdesign.md 第三方分析，非官方） */
 @theme {
-  --color-primary: #cc785c;
-  --color-primary-active: #a9583e;
-  --color-primary-disabled: #e6dfd8;
+  --color-primary: #4176e6;
+  --color-primary-active: #0a0a0a;
+  --color-primary-disabled: #eae9e9;
 
-  --color-ink: #141413;
-  --color-body: #3d3d3a;
-  --color-body-strong: #252523;
-  --color-muted: #6c6a64;
-  --color-muted-soft: #8e8b82;
+  --color-ink: #121c31;
+  --color-body: #1e232c;
+  --color-body-strong: #152443;
+  --color-muted: #575757;
+  --color-muted-soft: #81858c;
 
-  --color-hairline: #e6dfd8;
-  --color-hairline-soft: #ebe6df;
+  --color-hairline: #eae9e9;
+  --color-hairline-soft: #ebf2f9;
 
-  --color-canvas: #faf9f5;
-  --color-surface-soft: #f5f0e8;
-  --color-surface-card: #efe9de;
-  --color-surface-cream-strong: #e8e0d2;
+  --color-canvas: #f9f8f8;
+  --color-surface-soft: #ebf2f9;
+  --color-surface-card: #ffffff;
+  --color-surface-cream-strong: #eae9e9;
 
-  --color-surface-dark: #181715;
-  --color-surface-dark-soft: #1f1e1b;
-  --color-surface-dark-elevated: #252320;
+  --color-surface-dark: #0a0a0a;
+  --color-surface-dark-soft: #0f0f0f;
+  --color-surface-dark-elevated: #1e293a;
 
   --color-on-primary: #ffffff;
-  --color-on-dark: #faf9f5;
-  --color-on-dark-soft: #a09d96;
+  --color-on-dark: #f9f8f8;
+  --color-on-dark-soft: #575757;
 
   --color-accent-teal: #5db8a6;
   --color-accent-amber: #e8a55a;
@@ -35,8 +35,8 @@
   --color-warning: #d4a017;
   --color-error: #c64545;
 
-  --font-display: "Cormorant Garamond", "Tiempos Headline", Garamond, Georgia, "Times New Roman", serif;
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Montserrat", "DM Sans", -apple-system, sans-serif;
+  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --radius-xs: 4px;
@@ -47,24 +47,24 @@
 }
 
 :root {
-  --bg-canvas: #faf9f5;
-  --bg-soft: #f5f0e8;
-  --bg-card: #efe9de;
-  --border-hairline: #e6dfd8;
-  --text-ink: #141413;
-  --text-body: #3d3d3a;
-  --text-muted: #6c6a64;
+  --bg-canvas: #f9f8f8;
+  --bg-soft: #ebf2f9;
+  --bg-card: #ffffff;
+  --border-hairline: #eae9e9;
+  --text-ink: #121c31;
+  --text-body: #1e232c;
+  --text-muted: #575757;
   color-scheme: light;
 }
 
 [data-theme="dark"] {
-  --bg-canvas: #181715;
-  --bg-soft: #1f1e1b;
-  --bg-card: #252320;
-  --border-hairline: #34312d;
-  --text-ink: #faf9f5;
-  --text-body: #d8d4cb;
-  --text-muted: #a09d96;
+  --bg-canvas: #0b0d10;
+  --bg-soft: #1b1f27;
+  --bg-card: #15181e;
+  --border-hairline: #262c38;
+  --text-ink: #f2f4f8;
+  --text-body: #d7dce6;
+  --text-muted: #9aa3b2;
   color-scheme: dark;
 }
 
@@ -102,32 +102,32 @@ select {
 .claude-card {
   background-color: var(--bg-card);
   border: 1px solid var(--border-hairline);
-  border-radius: 12px;
-  box-shadow: none;
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(21,36,67,0.04);
 }
 
 .claude-terminal {
-  background-color: #181715;
-  color: #faf9f5;
-  border: 1px solid #2b2926;
+  background-color: #0a0a0a;
+  color: #f9f8f8;
+  border: 1px solid #0f0f0f;
   border-radius: 12px;
   font-family: var(--font-mono);
 }
 
 .claude-terminal-bar {
-  background-color: #252320;
-  border-bottom: 1px solid #302d29;
-  color: #a09d96;
+  background-color: #1e293a;
+  border-bottom: 1px solid #232a38;
+  color: #575757;
 }
 
 .claude-terminal-inner {
-  background-color: #1f1e1b;
+  background-color: #0f0f0f;
 }
 
 .btn-coral {
-  background-color: #cc785c;
+  background-color: #4176e6;
   color: #ffffff;
-  border-radius: 8px;
+  border-radius: 999px;
   font-weight: 500;
   border: none;
   cursor: pointer;
@@ -135,16 +135,16 @@ select {
 }
 
 .btn-coral:hover:not(:disabled) {
-  background-color: #b8664b;
+  background-color: #3568d4;
 }
 
 .btn-coral:active:not(:disabled) {
-  background-color: #a9583e;
+  background-color: #0a0a0a;
 }
 
 .btn-coral:disabled {
-  background-color: #e6dfd8;
-  color: #6c6a64;
+  background-color: #eae9e9;
+  color: #575757;
   cursor: not-allowed;
 }
 
@@ -166,7 +166,7 @@ input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
 [role="tab"]:focus-visible {
-  outline: 2px solid #cc785c;
+  outline: 2px solid #4176e6;
   outline-offset: 2px;
 }
 

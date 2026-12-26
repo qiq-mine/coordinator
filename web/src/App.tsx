@@ -228,19 +228,19 @@ export function App() {
         </div>
 
         <aside className="flex min-h-0 flex-col overflow-y-auto bg-[var(--bg-soft)]/50 p-4 lg:col-span-7">
-          <Tabs defaultSelectedKey="matrix" className="w-full">
+          <Tabs defaultSelectedKey="matrix" className="ds-board-tabs w-full">
             <Tabs.ListContainer>
-              <Tabs.List aria-label="看板视图" className="mb-4 flex gap-1.5 border-b border-[var(--border-hairline)] pb-2">
-                <Tabs.Tab id="matrix" className="rounded-[8px] px-3 py-1.5 text-sm font-medium">
+              <Tabs.List aria-label="看板视图" className="mb-4 flex flex-wrap gap-2 pb-1">
+                <Tabs.Tab id="matrix" className="ds-tab">
                   部署矩阵 ({cells.length})
                 </Tabs.Tab>
-                <Tabs.Tab id="pending" className="rounded-[8px] px-3 py-1.5 text-sm font-medium">
+                <Tabs.Tab id="pending" className="ds-tab">
                   待批计划 ({pendingPlans.length})
                 </Tabs.Tab>
-                <Tabs.Tab id="runs" className="rounded-[8px] px-3 py-1.5 text-sm font-medium">
+                <Tabs.Tab id="runs" className="ds-tab">
                   发布结果
                 </Tabs.Tab>
-                <Tabs.Tab id="more" className="rounded-[8px] px-3 py-1.5 text-sm font-medium">
+                <Tabs.Tab id="more" className="ds-tab">
                   维护建议 ({openSuggestionsCount})
                 </Tabs.Tab>
               </Tabs.List>
@@ -253,7 +253,10 @@ export function App() {
             <Tabs.Panel id="pending" className="space-y-3">
               {pendingPlans.length === 0 ? (
                 <div className="claude-card p-6 text-center text-sm text-[var(--text-muted)]">
-                  当前没有待批准的计划。
+                  <p className="font-medium text-[var(--text-ink)]">当前没有待批准的计划</p>
+                  <p className="mx-auto mt-1.5 max-w-sm text-xs leading-relaxed">
+                    在左侧发一条发布或维护指令，智能体探测后生成的计划会出现在这里，等你批准才会执行。
+                  </p>
                 </div>
               ) : (
                 pendingPlans.map((p) => (
@@ -307,7 +310,7 @@ export function App() {
               value={tokenDraft}
               onChange={(e) => setTokenDraft(e.target.value)}
               placeholder="输入 COORDINATOR_OPERATOR_TOKEN"
-              className="mt-4 w-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm focus:border-[#cc785c] focus:outline-none"
+              className="mt-4 w-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-sm focus:border-[#4176e6] focus:outline-none"
             />
             <div className="mt-4 flex justify-end gap-2">
               <button type="button" onClick={() => setTokenModalOpen(false)} className="btn-hairline px-4 py-2 text-xs">

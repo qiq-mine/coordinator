@@ -69,7 +69,7 @@
           margin-left:auto; width:28px; height:28px; border:0; border-radius:8px;
           background:transparent; color:${muted}; cursor:pointer;
         }
-        button:focus-visible { outline:2px solid #cc785c; outline-offset:2px; }
+        button:focus-visible { outline:2px solid #4176e6; outline-offset:2px; }
         @keyframes show { from { opacity:0; transform:translateY(8px); } }
         @media (prefers-reduced-motion: reduce) {
           *, *::before, *::after { animation:none !important; transition:none !important; }
@@ -79,7 +79,7 @@
       const stack = this.shadowRoot.querySelector('.stack');
       items.forEach((item, index) => {
         const kind = item.kind === 'success' || item.kind === 'error' ? item.kind : 'info';
-        const tint = kind === 'success' ? '#5db872' : kind === 'error' ? '#c64545' : '#cc785c';
+        const tint = kind === 'success' ? '#5db872' : kind === 'error' ? '#c64545' : '#4176e6';
         const card = document.createElement('div');
         card.className = 'card';
         card.dataset.kind = kind;

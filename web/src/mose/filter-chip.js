@@ -68,7 +68,7 @@
         }
         .panel button { width:100%; display:flex; justify-content:space-between; padding:6px 8px; border-radius:6px; }
         .panel button[aria-pressed="true"] { background:${dark ? '#1f1e1b' : '#efe9de'}; }
-        button:focus-visible { outline:2px solid #cc785c; outline-offset:1px; }
+        button:focus-visible { outline:2px solid #4176e6; outline-offset:1px; }
         @media (prefers-reduced-motion: reduce) {
           *, *::before, *::after { animation:none !important; transition:none !important; }
         }

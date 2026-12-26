@@ -1,6 +1,14 @@
 import type { MatrixCell } from '../../api/types';
 import { LiveStatus } from '../../mose/LiveStatus';
 
+function friendlyError(error: string): string {
+  const cred = error.match(/env var "([^"]+)" for credential is empty/);
+  if (cred) return `凭据未配置（${cred[1]}），无法探测这台机器`;
+  if (/connection refused/i.test(error)) return '连接被拒绝，机器或通道未就绪';
+  if (/timeout|deadline/i.test(error)) return '探测超时，机器无响应';
+  return error;
+}
+
 export function DeployMatrix({ cells }: { cells: MatrixCell[] }) {
   if (cells.length === 0) {
     return (
@@ -93,7 +101,11 @@ export function DeployMatrix({ cells }: { cells: MatrixCell[] }) {
                   </span>
                 ))}
               </div>
-              {cell.error && <div className="mt-1.5 font-code text-[11px] text-[#c64545]">{cell.error}</div>}
+              {cell.error && (
+                <div className="mt-1.5 text-[11px] text-[#c64545]" title={cell.error}>
+                  {friendlyError(cell.error)}
+                </div>
+              )}
             </div>
               );
               })}

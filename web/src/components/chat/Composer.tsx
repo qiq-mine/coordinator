@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 
 interface ComposerProps {
   onSend: (text: string) => void;
@@ -8,6 +8,18 @@ interface ComposerProps {
 
 export function Composer({ onSend, disabled, sending = false }: ComposerProps) {
   const [text, setText] = useState('');
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        inputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -21,6 +33,7 @@ export function Composer({ onSend, disabled, sending = false }: ComposerProps) {
     <form onSubmit={handleSubmit} className="border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
       <div className="flex items-end gap-2 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-card)] p-2">
         <textarea
+          ref={inputRef}
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {

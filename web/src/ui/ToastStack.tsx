@@ -7,10 +7,12 @@ export interface ToastMessage {
   body?: string;
 }
 
+const RING = 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18';
+
 const ICONS = {
-  success: 'M5 12l4 4 10-10',
-  error: 'M12 4q2-4 4 0l7 13q1 3-2 3H3q-3 0-2-3z',
-  info: 'M12 8h.01M11 12h1v5h1',
+  success: `${RING}M8 12.5l2.5 2.5 5.5-6`,
+  error: 'M12 3.5 21 19.5H3L12 3.5zM12 9v5m0 3h.01',
+  info: `${RING}M12 11v5m0-8h.01`,
 };
 
 export function ToastStack({
@@ -27,7 +29,7 @@ export function ToastStack({
       {messages.slice(-4).map((item) => (
         <div key={item.id} className={`toast-card toast-${item.kind}`}>
           <span className="toast-ico" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d={ICONS[item.kind]} />
             </svg>
           </span>

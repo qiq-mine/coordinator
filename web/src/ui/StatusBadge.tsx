@@ -16,19 +16,21 @@ const LABELS: Record<string, string> = {
   resolved: '已闭环',
 };
 
+const RING = 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18';
+
 const ICONS: Record<string, string> = {
-  draft: 'M5 5h14v14H5z',
-  pending_approval: 'M12 4q2-4 4 0l7 13q1 3-2 3H3q-3 0-2-3z',
-  blocked: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 5v5m0 3h.01',
-  approved: 'M5 12l4 4 10-10',
-  superseded: 'M7 7h10v10H7z',
-  rejected: 'M7 7l10 10M17 7L7 17',
-  cancelled: 'M6 12h12',
+  draft: 'M7 3h7l5 5v13H7zM14 3v5h5',
+  pending_approval: 'M12 3.5 21 19.5H3L12 3.5zM12 9v5m0 3h.01',
+  blocked: `${RING}M12 8v5m0 3h.01`,
+  approved: `${RING}M8 12.5l2.5 2.5 5.5-6`,
+  superseded: 'M8 7h11v11H8zM5 4h11v11',
+  rejected: `${RING}M9 9l6 6m0-6-6 6`,
+  cancelled: `${RING}M8 12h8`,
   running: 'M12 3a9 9 0 1 0 9 9',
-  succeeded: 'M5 12l4 4 10-10',
-  halted: 'M8 6v12M16 6v12',
-  failed: 'M7 7l10 10M17 7L7 17',
-  resolved: 'M5 12l4 4 10-10',
+  succeeded: `${RING}M8 12.5l2.5 2.5 5.5-6`,
+  halted: `${RING}M10 9v6m4-6v6`,
+  failed: `${RING}M9 9l6 6m0-6-6 6`,
+  resolved: `${RING}M8 12.5l2.5 2.5 5.5-6`,
 };
 
 export function StatusBadge({ status }: { status: PlanStatus | string }) {

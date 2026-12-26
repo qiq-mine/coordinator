@@ -18,5 +18,9 @@ describe('ToastStack', () => {
     expect(screen.getByText('计划已批准')).toBeInTheDocument();
     expect(screen.getByText('操作失败')).toBeInTheDocument();
     expect(screen.getByText('需要操作口令')).toBeInTheDocument();
+    const paths = [...screen.getByTestId('toast-stack').querySelectorAll('path')].map((node) => node.getAttribute('d') ?? '');
+    expect(paths.some((d) => d.includes('M8 12.5l2.5 2.5'))).toBe(true);
+    expect(paths.some((d) => d.includes('M12 9v5'))).toBe(true);
+    expect(paths.some((d) => d.includes('M12 11v5'))).toBe(true);
   });
 });

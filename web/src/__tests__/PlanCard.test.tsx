@@ -44,7 +44,9 @@ describe('PlanCard', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '批准计划' }));
     expect(onApprove).toHaveBeenCalledWith('plan-101', samplePlan.hash);
-    expect(screen.getByTestId('status-badge-pending_approval')).toHaveTextContent('待批准');
+    const badge = screen.getByTestId('status-badge-pending_approval');
+    expect(badge).toHaveTextContent('待批准');
+    expect(badge.querySelector('path')?.getAttribute('d')).toContain('M12 9v5');
   });
 
   it('renders all 12 plan statuses as read-only badges with text', () => {

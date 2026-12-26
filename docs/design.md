@@ -470,7 +470,7 @@ type Investigator interface {
   - Linux：`( 命令 ) 2>&1; echo "__COORDINATOR_RC_<nonce>__=$?"`
   - Windows：PowerShell 脚本以 **UTF-16LE Base64** 经 `-EncodedCommand` 传入；脚本内强制 `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` 与 `$ErrorActionPreference = 'Stop'`，同时捕获原生命令 `$LASTEXITCODE` 和 PowerShell cmdlet 异常，统一在 `finally` 中输出 nonce 退出码。大输出做流式截断（避免 OOM）。
 - **SSH**：`golang.org/x/crypto/ssh`，私钥或密码来自凭据引用；配置连接超时与 keepalive。采用 TOFU 记录主机指纹到 `coordinator.db` 的 `known_hosts` 表，指纹变化立即拒绝连接；机器重装后通过受口令保护的接口重置该主机指纹。
-- **opencode 执行**：按 V3 确认的服务端版本与鉴权方式，创建会话并调用会话的 shell 接口执行包装命令（不经过模型），解析带 nonce 的退出码。记录 `sessionID`；若 HTTP 调用超时，主动调用 abort/interrupt 接口（若该版本支持）并在日志中标注，降低“远端进程仍在跑却开始回滚”的竞态风险。
+- **opencode 执行**：锁定 opencode **2.6.7** 的 v2 API。创建 `POST /api/session`，再 `POST /api/session/:id/shell` 执行包装命令（不经过模型）；该请求阻塞到命令结束并返回 204，输出从 `GET /api/session/:id/message` 读取后解析 nonce 退出码。记录 `sessionID`。若 HTTP 调用超时，先根据会话消息找到 `shellID` 并 `DELETE /api/shell/:id` 杀掉远端进程（实测 `POST .../interrupt` 不能停止后台 shell），降低“远端进程仍在跑却开始回滚”的竞态风险。
 - **现场只读排查（`Investigator`）**：
   - 接口先行解耦，支持通过环境变量 `COORDINATOR_INVESTIGATE_MODE=opencode|allowlist|disabled` 切换，**默认 `allowlist`**。
   - **安全警示**：OpenCode 的 `plan` 模式主要是提示词与默认 edit 限制，并非完整 OS 级沙箱；`opencode.json` 的 bash allowlist 对重定向（`>`、`>>`）、命令替换（`$()`）、`find -delete`、`sed -i` 等存在已知绕过风险。因此：
@@ -558,7 +558,7 @@ type Investigator interface {
 | --- | --- | --- |
 | V1 | *（非阻塞，主路径已改为 React 内联确定性 `<PlanCard />` 按钮与 `approve_plan` 工具）* 仅作备选了解 ADK Go `RequireConfirmation` 行为 | 直接采用对话流内联确定性计划卡片 + 持久化 `ApprovePlan` |
 | V2 | *（非阻塞，主路径已定为纯 Go 状态机）* 仅作备选了解 `workflow.DynamicNode` 行为 | 直接采用纯 Go 状态机编排执行器，仅判定与诊断调智能体 |
-| V3 | 内部机 opencode 实际版本、`/session` 与 `/session/:id/shell` / abort 路径、返回格式与鉴权（`OPENCODE_SERVER_PASSWORD`） | 按实际版本写适配代码；必要时统一升级并锁版本 |
+| V3 | 内部机 opencode 实际版本与 v2 API：`POST /api/session`、`POST /api/session/:id/shell`（阻塞至结束并返回 204，输出经 `GET /api/session/:id/message`）、超时后 `DELETE /api/shell/:id`（`interrupt` 不能杀掉后台 shell）、鉴权 `OPENCODE_SERVER_PASSWORD`。目标版本锁定 **2.6.7** | 内部机统一升级并锁定 2.6.7；1.x 旧路径不再兼容 |
 | V4 | opencode `plan` 模式 + `opencode.json` 能否拦截：`edit`/`write`、`cat /etc/hostname > /tmp/pwn`、`echo $(touch /tmp/pwn)`、`find /tmp -name pwn -delete`、`sed -i`。模拟实测：1.19.6 与 v2.5.1 均出现重定向/`find -delete` 等未拦截执行 | 维持默认 `allowlist`；`opencode` 模式仅在只读账号已声明且五条逃逸重测全拦后启用，未确认只读账号时拒绝启用 |
 | V5 | *（已移除：前端已定为 React 19 + HeroUI v3，不引入 A2UI）* | — |
 | V6 | **（阻断，第一个做）** 选定模型在 `openaimodel` Chat Completions 下工具调用与 `ResponseSchema` 连续 10 次稳定性；能否根据只读探测起草可用的部署手册 | 换模型；规划已拆为结构化意图 + 程序渲染，本身已显著降低模型负担 |

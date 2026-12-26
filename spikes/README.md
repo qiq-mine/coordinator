@@ -28,10 +28,16 @@ go run ./spikes/v6_model_check
 
 ## V3（内部机 opencode 执行接口）
 
-**待确认**：
-1. opencode 实际版本号；
-2. `POST /session`、`POST /session/:id/shell`、`POST /session/:id/abort` 路径与请求/响应 JSON 字段；
-3. `OPENCODE_SERVER_PASSWORD`（Basic Auth / Bearer）鉴权方式。
+**锁定版本**：opencode **2.6.7**（`opencode serve` 提供 v2 API）。1.19.6 与 v2.5.1 的旧契约不再作为适配目标。
+
+**本机对真实 2.6.7 已确认**：
+1. `GET /api/info` 返回 `version: "2.6.7"`；未带 Basic Auth 时返回 401。
+2. `POST /api/session` 返回 `{data:{id}}`；旧路径 `POST /session` 返回 405。
+3. `POST /api/session/:id/shell` 请求体只需 `{command}`，阻塞到命令结束并返回 204；输出在随后的 `GET /api/session/:id/message` 的 `output.output`。
+4. 客户端取消 shell 请求后，远端 `sleep` 仍继续跑；`POST /api/session/:id/interrupt` 返回 `interrupted:false` 且杀不掉后台 shell；`DELETE /api/shell/:shellID` 可以杀掉。
+5. 鉴权为 HTTP Basic，用户名 `opencode`，密码来自 `OPENCODE_SERVER_PASSWORD`。
+
+内网机器上的实际版本与网络路径仍待按 #25 复核。
 
 ## V7（内部机产物拉取网络路径）
 

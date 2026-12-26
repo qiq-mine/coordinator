@@ -144,7 +144,7 @@ func buildProbeScript(cell inventory.CellView) string {
 	b.WriteString("echo '---SERVICE---'\n")
 	if svc != "" {
 		qSvc := "'" + strings.ReplaceAll(svc, "'", `'\''`) + "'"
-		fmt.Fprintf(&b, "systemctl is-active %s 2>/dev/null || echo unknown\n", qSvc)
+		fmt.Fprintf(&b, "if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl is-active %s 2>/dev/null || echo unknown; else echo unknown; fi\n", qSvc)
 	} else {
 		b.WriteString("echo unknown\n")
 	}

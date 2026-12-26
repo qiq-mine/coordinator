@@ -158,7 +158,7 @@ func buildProbeScript(cell inventory.CellView) string {
 		b.WriteString("echo NO_HEALTH\n")
 	}
 	b.WriteString("echo '---RELEASES---'\n")
-	fmt.Fprintf(&b, "ls -1 %s/releases 2>/dev/null || true\n", qDir)
+	fmt.Fprintf(&b, "if [ -d %s/releases ]; then find %s/releases -mindepth 1 -maxdepth 1 -type d -exec basename {} \\; ; fi\n", qDir, qDir)
 	return b.String()
 }
 
@@ -180,7 +180,7 @@ func parseProbeOutput(r *CellReport, raw string, cell inventory.CellView) {
 	}
 	for _, line := range strings.Split(sections["RELEASES"], "\n") {
 		line = strings.TrimSpace(line)
-		if line != "" && !strings.HasSuffix(line, ".part") && !strings.HasSuffix(line, ".tmp") {
+		if line != "" && isReleaseDirName(line) {
 			r.Releases = append(r.Releases, line)
 		}
 	}
@@ -264,6 +264,16 @@ func splitSectionMarker(trimmed string) (name, rest string, ok bool) {
 		return strings.TrimSuffix(strings.TrimPrefix(marker, "---"), "---"), strings.TrimSpace(trimmed[:idx]), true
 	}
 	return "", "", false
+}
+
+func isReleaseDirName(name string) bool {
+	lower := strings.ToLower(name)
+	for _, suf := range []string{".part", ".tmp", ".tar.gz", ".tgz", ".zip", ".tar", ".gz"} {
+		if strings.HasSuffix(lower, suf) {
+			return false
+		}
+	}
+	return true
 }
 
 func firstNonEmptyLine(s string) string {

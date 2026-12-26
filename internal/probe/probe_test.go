@@ -58,6 +58,37 @@ v1.2.3.tar.gz.part
 		}
 	})
 
+	t.Run("releases ignore artifact archives", func(t *testing.T) {
+		p := NewProber(fakeProvider{ch: fakeChannel{out: `---VERSION---
+v1.2.3
+---DISK---
+10
+---SERVICE---
+active
+---HEALTH---
+PORT_UP
+---RELEASES---
+v1.2.2
+v1.2.3
+v1.2.3.tar.gz
+portal-v1.2.3.zip
+`}}, 5*time.Second)
+		cell := inventory.CellView{
+			Key:        inventory.CellKey{Project: "portal", Server: "gz-1"},
+			Project:    inventory.Project{Name: "portal"},
+			Server:     inventory.Server{Name: "gz-1", OS: "linux"},
+			Deployment: inventory.Deployment{Project: "portal", Server: "gz-1", Dir: "/srv/portal", Port: 8080},
+		}
+		r := p.ProbeCell(context.Background(), cell)
+		if len(r.Releases) != 2 {
+			t.Fatalf("expected only version directories, got %v", r.Releases)
+		}
+		script := buildProbeScript(cell)
+		if !strings.Contains(script, "-type d") {
+			t.Fatalf("linux releases listing must keep directories only, script:\n%s", script)
+		}
+	})
+
 	t.Run("without healthUrl sets WeakVerify", func(t *testing.T) {
 		p := NewProber(fakeProvider{ch: fakeChannel{out: `---VERSION---
 unknown

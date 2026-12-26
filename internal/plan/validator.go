@@ -140,6 +140,8 @@ func Validate(p *Plan, inv *inventory.Inventory, depReports map[string][]probe.C
 				add("basis", "格子 "+key.String()+" 缺少本次规划的实时探测 Basis")
 			} else if b.CheckedAt.IsZero() || now.Sub(b.CheckedAt) > MaxBasisAge {
 				add("basis", "格子 "+key.String()+" 的探测 Basis 已过期（>10 分钟）")
+			} else if b.Status == probe.StatusUnreachable || strings.EqualFold(strings.TrimSpace(b.Version), probe.StatusUnknown) || strings.TrimSpace(b.Version) == "" {
+				add("basis", "格子 "+key.String()+" 现状不可达或版本未知，禁止进入待批准")
 			}
 		}
 	}

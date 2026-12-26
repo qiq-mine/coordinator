@@ -122,6 +122,18 @@ func TestChatStream_EmitsToolTraceAndTextAndChecksAuth(t *testing.T) {
 	if len(events) < 2 || events[0].Type != "tool_trace" {
 		t.Fatalf("expected tool_trace first, got %+v", events)
 	}
+	var offlineText string
+	for _, ev := range events {
+		if ev.Type == "text" {
+			offlineText += ev.Text
+		}
+	}
+	if !strings.Contains(offlineText, "doubt") || !strings.Contains(offlineText, "发布不能成功") {
+		t.Fatalf("offline copy must admit verify doubt and failed deploys, got %q", offlineText)
+	}
+	if strings.Contains(offlineText, "确定性执行与自动回滚均正常工作") {
+		t.Fatalf("offline copy still overclaims successful deploys: %q", offlineText)
+	}
 
 	// 未认证说「批准」必须失败
 	p := &plan.Plan{

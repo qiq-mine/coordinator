@@ -605,7 +605,7 @@ func (r *Runtime) ChatStreamSession(ctx context.Context, sessionID, message stri
 
 	emit(StreamEvent{
 		Type: "text",
-		Text: "当前处于离线开发模式（未配置 COORDINATOR_MODEL_BASE_URL / COORDINATOR_MODEL_NAME）。看板只读探测、手动计划批准、确定性执行与自动回滚均正常工作；配置模型后即可启用对话规划与验证判定。",
+		Text: "当前未配置 COORDINATOR_MODEL_BASE_URL / COORDINATOR_MODEL_NAME。看板只读探测、手动批准与确定性步骤执行仍可用；验证判定会因模型缺失兜底为 doubt，已批准计划会停下并回滚，因此无模型时发布不能成功。配置模型后即可启用对话规划与验证判定。",
 	})
 	emit(StreamEvent{Type: "done"})
 	return nil

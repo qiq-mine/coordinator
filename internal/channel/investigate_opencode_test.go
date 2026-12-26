@@ -160,13 +160,13 @@ func TestRegistry_InvestigatorSelection(t *testing.T) {
 		t.Fatalf("opencode mode with readOnlyAccount=true should return OpencodeInvestigator, got %T", got)
 	}
 
-	// opencode 模式 + readOnlyAccount=false -> 保持 AllowlistInvestigator
+	// opencode 模式 + readOnlyAccount=false -> 拒绝启用，禁止静默回落
 	got, err = regOC.InvestigatorForServer(noROSrv)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatalf("opencode mode without readOnlyAccount must refuse, got %T", got)
 	}
-	if _, ok := got.(*AllowlistInvestigator); !ok {
-		t.Fatalf("opencode mode without readOnlyAccount should fall back to AllowlistInvestigator, got %T", got)
+	if !errors.Is(err, ErrReadOnlyAccountRequired) {
+		t.Fatalf("expected ErrReadOnlyAccountRequired, got %v", err)
 	}
 }
 

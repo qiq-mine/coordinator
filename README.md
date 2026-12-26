@@ -48,7 +48,7 @@ set -a && source .env && set +a
 | `COORDINATOR_MODEL_NAME` | 否 | 空 | 模型名；与 Base URL 同时配置才启用对话规划 |
 | `COORDINATOR_ARTIFACT_STORE_URL` | 否 | 空 | 产物存储根 URL；协调端只用来读元数据 |
 | `COORDINATOR_ARTIFACT_STORE_CREDENTIAL` | 否 | 空 | 产物存储凭据，或 `env:VAR` / `file:/path` 引用 |
-| `COORDINATOR_INVESTIGATE_MODE` | 否 | `allowlist` | `allowlist` \| `opencode` \| `disabled` |
+| `COORDINATOR_INVESTIGATE_MODE` | 否 | `allowlist` | `allowlist` \| `opencode` \| `disabled`。`opencode` 仅在目标机声明 `access.readOnlyAccount: true` 时可用，否则拒绝启用 |
 | `COORDINATOR_PATROL_INTERVAL` | 否 | `30m` | 巡检间隔 |
 | `COORDINATOR_MIN_WATCHDOG_THRESHOLD` | 否 | `5m` | 看门狗最小阈值 |
 | `COORDINATOR_STEP_DEFAULT_TIMEOUT` | 否 | `5m` | 单步默认超时 |

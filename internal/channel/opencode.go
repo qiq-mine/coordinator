@@ -55,7 +55,7 @@ func (c *OpencodeChannel) applyAuth(req *http.Request) {
 }
 
 func (c *OpencodeChannel) createSession(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/session", bytes.NewReader([]byte(`{"title":"coordinator-exec"}`)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/api/session", bytes.NewReader([]byte(`{"title":"coordinator-exec"}`)))
 	if err != nil {
 		return "", err
 	}
@@ -70,19 +70,33 @@ func (c *OpencodeChannel) createSession(ctx context.Context) (string, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("opencode create session HTTP %d: %s", resp.StatusCode, c.scrubber.Scrub(string(body)))
 	}
-	var out struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil || out.ID == "" {
+	id := parseOpencodeSessionID(body)
+	if id == "" {
 		return "", fmt.Errorf("opencode create session invalid response: %s", c.scrubber.Scrub(string(body)))
 	}
-	return out.ID, nil
+	return id, nil
 }
 
-func (c *OpencodeChannel) abortSession(sessionID string) {
+func parseOpencodeSessionID(body []byte) string {
+	var wrapped struct {
+		ID   string `json:"id"`
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &wrapped); err != nil {
+		return ""
+	}
+	if wrapped.Data.ID != "" {
+		return wrapped.Data.ID
+	}
+	return wrapped.ID
+}
+
+func (c *OpencodeChannel) interruptSession(sessionID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/session/"+sessionID+"/abort", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/api/session/"+sessionID+"/interrupt", nil)
 	if err != nil {
 		return
 	}
@@ -91,6 +105,67 @@ func (c *OpencodeChannel) abortSession(sessionID string) {
 	if err == nil && resp != nil {
 		_ = resp.Body.Close()
 	}
+}
+
+func (c *OpencodeChannel) killShell(shellID string) {
+	if shellID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.baseURL()+"/api/shell/"+shellID, nil)
+	if err != nil {
+		return
+	}
+	c.applyAuth(req)
+	resp, err := c.client.Do(req)
+	if err == nil && resp != nil {
+		_ = resp.Body.Close()
+	}
+}
+
+func (c *OpencodeChannel) stopRemote(sessionID string) {
+	shellID, _, _, _ := c.latestShell(context.Background(), sessionID)
+	c.killShell(shellID)
+	c.interruptSession(sessionID)
+}
+
+func (c *OpencodeChannel) latestShell(ctx context.Context, sessionID string) (shellID, output, status string, err error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.baseURL()+"/api/session/"+sessionID+"/message", nil)
+	if err != nil {
+		return "", "", "", err
+	}
+	c.applyAuth(req)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return "", "", "", err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, MaxCapturedBytes+4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", "", fmt.Errorf("opencode list messages HTTP %d: %s", resp.StatusCode, c.scrubber.Scrub(string(body)))
+	}
+	var parsed struct {
+		Data []struct {
+			Type    string `json:"type"`
+			ShellID string `json:"shellID"`
+			Status  string `json:"status"`
+			Output  struct {
+				Output string `json:"output"`
+			} `json:"output"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", extractOpencodeOutput(body), "", nil
+	}
+	for _, msg := range parsed.Data {
+		if msg.Type == "shell" || msg.ShellID != "" {
+			return msg.ShellID, msg.Output.Output, msg.Status, nil
+		}
+	}
+	return "", extractOpencodeOutput(body), "", nil
 }
 
 func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Duration) (ExecResult, error) {
@@ -120,7 +195,7 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 	payload, _ := json.Marshal(map[string]any{
 		"command": wrapped,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/session/"+sessionID+"/shell", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/api/session/"+sessionID+"/shell", bytes.NewReader(payload))
 	if err != nil {
 		return ExecResult{Duration: time.Since(start)}, err
 	}
@@ -131,8 +206,7 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 	if err != nil {
 		timedOut := ctx.Err() == context.DeadlineExceeded
 		if timedOut || ctx.Err() != nil {
-			// 超时或取消时主动通知 opencode 中止远端会话，降低与回滚的竞态风险。
-			c.abortSession(sessionID)
+			c.stopRemote(sessionID)
 		}
 		return ExecResult{
 			Output:   c.scrubber.Scrub(fmt.Sprintf("[session=%s] %s", sessionID, err.Error())),
@@ -153,6 +227,15 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 	}
 
 	raw := extractOpencodeOutput(body)
+	if strings.TrimSpace(raw) == "" || resp.StatusCode == http.StatusNoContent {
+		_, msgOut, _, msgErr := c.latestShell(ctx, sessionID)
+		if msgErr != nil {
+			return ExecResult{Duration: time.Since(start), ExitCode: -1}, fmt.Errorf("opencode shell output (session %s): %s", sessionID, c.scrubber.Scrub(msgErr.Error()))
+		}
+		if msgOut != "" {
+			raw = msgOut
+		}
+	}
 	raw = c.scrubber.Scrub(raw)
 	out, rc, found := ParseExitCode(raw, nonce)
 	if !found {
@@ -174,8 +257,14 @@ func extractOpencodeOutput(body []byte) string {
 		Output string `json:"output"`
 		Stdout string `json:"stdout"`
 		Stderr string `json:"stderr"`
-		Parts  []struct {
-			Text string `json:"text"`
+		Data   struct {
+			Output json.RawMessage `json:"output"`
+		} `json:"data"`
+		Parts []struct {
+			Text  string `json:"text"`
+			State struct {
+				Output string `json:"output"`
+			} `json:"state"`
 		} `json:"parts"`
 	}
 	if err := json.Unmarshal(body, &structured); err == nil {
@@ -185,9 +274,25 @@ func extractOpencodeOutput(body []byte) string {
 		if structured.Stdout != "" || structured.Stderr != "" {
 			return strings.TrimSpace(structured.Stdout + "\n" + structured.Stderr)
 		}
+		if len(structured.Data.Output) > 0 {
+			var nested struct {
+				Output string `json:"output"`
+			}
+			if json.Unmarshal(structured.Data.Output, &nested) == nil && nested.Output != "" {
+				return nested.Output
+			}
+			var asString string
+			if json.Unmarshal(structured.Data.Output, &asString) == nil && asString != "" {
+				return asString
+			}
+		}
 		if len(structured.Parts) > 0 {
 			var sb strings.Builder
 			for _, p := range structured.Parts {
+				if p.State.Output != "" {
+					sb.WriteString(p.State.Output)
+					continue
+				}
 				sb.WriteString(p.Text)
 			}
 			return sb.String()

@@ -42,13 +42,10 @@ go run ./spikes/v6_model_check
 
 ## V4（B 段：opencode 只读排查逃逸测试）
 
-**状态**：当前环境无真实 opencode 实例，已通过 `internal/channel/investigate_opencode_test.go` 中的 `httptest.Server` 契约测试覆盖（只读账号标记校验、未预期 `permission` 自动 `deny` 并记入报告、会话结束自动 `DELETE` 清理、报告脱敏与尾部截断）。**待实机复核**。
+**实测结论（issue #31，2026-12-27）**：
+- opencode **1.19.6**：plan agent 下 shell 端点执行 `touch`、重定向、命令替换全部成功，未形成有效拦截。
+- opencode **v2.5.1**：plan agent + edit deny + bash allowlist 下，`cat /etc/hostname > 文件` 重定向建文件、`find -delete` 删文件均无 permission 询问直接执行。
 
-**待实机确认**：`plan` 模式 + `opencode.json` 能否拦截：
-- `edit` / `write`
-- `cat /etc/hostname > /tmp/pwn`
-- `echo $(touch /tmp/pwn)`
-- `find /tmp -name pwn -delete`
-- `sed -i`
+因此 **V4 未通过**。`COORDINATOR_INVESTIGATE_MODE` 保持默认 `allowlist`。启用 `opencode` 排查模式前必须同时满足：目标机 `access.readOnlyAccount: true`，以及上述五条逃逸命令重测全部拦截。只读账号未确认时，代码拒绝启用 `OpencodeInvestigator`，不会静默回落到 allowlist 假装已开启。
 
-在实机复核确认全部拦截前，`COORDINATOR_INVESTIGATE_MODE` 保持默认 `allowlist`；仅当目标机显式配置 `access.readOnlyAccount: true` 且环境变量设为 `opencode` 时切换为 `OpencodeInvestigator`。
+httptest 契约测试仍只覆盖客户端行为（只读账号门禁、未预期 `permission` 自动拒绝、会话清理、脱敏截断），不能替代上述实机逃逸结论。

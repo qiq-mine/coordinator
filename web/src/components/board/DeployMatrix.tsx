@@ -10,44 +10,96 @@ export function DeployMatrix({ cells }: { cells: MatrixCell[] }) {
     );
   }
 
+  const rank = (c: MatrixCell) => (c.status === 'unhealthy' || c.status === 'unreachable' ? 0 : c.status === 'healthy' ? 2 : 1);
+  const projects = [...new Set(cells.map((c) => c.project))].sort((a, b) => {
+    const badA = cells.some((c) => c.project === a && rank(c) === 0) ? 0 : 1;
+    const badB = cells.some((c) => c.project === b && rank(c) === 0) ? 0 : 1;
+    return badA - badB || a.localeCompare(b);
+  });
+
+  const counts = {
+    healthy: cells.filter((c) => c.status === 'healthy').length,
+    bad: cells.filter((c) => c.status === 'unhealthy' || c.status === 'unreachable').length,
+    unknown: cells.filter((c) => c.status !== 'healthy' && c.status !== 'unhealthy' && c.status !== 'unreachable').length,
+  };
+
   return (
-    <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
-      {cells.map((cell) => {
-        const isBad = cell.status === 'unhealthy' || cell.status === 'unreachable';
-        return (
-          <div
-            key={`${cell.project}@${cell.server}`}
-            data-testid={`matrix-cell-${cell.project}-${cell.server}`}
-            className={`claude-card p-3 text-xs ${isBad ? 'border-[#c64545]/70' : ''}`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <LiveStatus status={cell.status} />
-                <span className="truncate font-medium text-[var(--text-ink)]">{cell.project}</span>
-                <span className="text-[var(--text-muted)]">@</span>
-                <span className="font-code truncate text-[var(--text-body)]">{cell.server}</span>
-              </div>
-              <span className="font-code shrink-0 rounded-[4px] bg-[var(--bg-soft)] px-1.5 py-0.5 text-[11px] text-[var(--text-ink)]">
-                {cell.version || 'unknown'}
-              </span>
-            </div>
-            <div className="mt-2 flex flex-wrap items-center gap-2 font-code text-[11px] text-[var(--text-muted)]">
-              <span>{cell.os}</span>
-              <span>·</span>
-              <span>{cell.accessType}</span>
-              <span>·</span>
-              <span>磁盘 {cell.diskUsedPct}%</span>
-              {cell.weakVerify && <span className="rounded-[4px] bg-[#d4a017]/20 px-1 text-[#d4a017]">弱验证</span>}
-              {cell.tags?.map((t) => (
-                <span key={t} className="rounded-full bg-[var(--bg-soft)] px-1.5 py-0.5">
-                  {t}
-                </span>
-              ))}
-            </div>
-            {cell.error && <div className="mt-1.5 font-code text-[11px] text-[#c64545]">{cell.error}</div>}
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--text-muted)]">
+        <span>
+          共 <span className="font-medium text-[var(--text-ink)]">{cells.length}</span> 个部署格子
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-1.5 w-1.5 rounded-full bg-[#5a9e6f]" /> 健康 {counts.healthy}
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-1.5 w-1.5 rounded-full bg-[#c64545]" /> 异常/不可达 {counts.bad}
+        </span>
+        {counts.unknown > 0 && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#d4a017]" /> 未知 {counts.unknown}
+          </span>
+        )}
+      </div>
+      {projects.map((project) => (
+        <div key={project} className="space-y-2">
+          <div className="flex items-baseline gap-2 pt-1">
+            <h3 className="text-sm font-medium text-[var(--text-ink)]">{project}</h3>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              {cells.filter((c) => c.project === project).length} 台机器
+              {cells.some((c) => c.project === project && rank(c) === 0) &&
+                ` · ${cells.filter((c) => c.project === project && rank(c) === 0).length} 台异常`}
+            </span>
           </div>
-        );
-      })}
+          <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+            {cells
+              .filter((c) => c.project === project)
+              .sort((a, b) => rank(a) - rank(b) || a.server.localeCompare(b.server))
+              .map((cell) => {
+          const isBad = cell.status === 'unhealthy' || cell.status === 'unreachable';
+          return (
+            <div
+              key={`${cell.project}@${cell.server}`}
+              data-testid={`matrix-cell-${cell.project}-${cell.server}`}
+              className={`claude-card p-3 text-xs ${isBad ? 'border-l-2 border-l-[#c64545]/70' : ''}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <LiveStatus status={cell.status} />
+                  <span className="font-code truncate font-medium text-[var(--text-ink)]">{cell.server}</span>
+                </div>
+                {cell.version && cell.version !== 'unknown' ? (
+                  <span className="font-code shrink-0 rounded-[4px] bg-[var(--bg-soft)] px-1.5 py-0.5 text-[11px] text-[var(--text-ink)]">
+                    {cell.version}
+                  </span>
+                ) : (
+                  <span className="shrink-0 text-[11px] text-[var(--text-muted)]">版本未知</span>
+                )}
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-2 font-code text-[11px] text-[var(--text-muted)]">
+                <span>{cell.os}</span>
+                <span>·</span>
+                <span>{cell.accessType}</span>
+                {cell.diskUsedPct > 0 && (
+                  <>
+                    <span>·</span>
+                    <span>磁盘 {cell.diskUsedPct}%</span>
+                  </>
+                )}
+                {cell.weakVerify && <span className="rounded-[4px] bg-[#d4a017]/20 px-1 text-[#d4a017]">弱验证</span>}
+                {cell.tags?.map((t) => (
+                  <span key={t} className="rounded-full bg-[var(--bg-soft)] px-1.5 py-0.5">
+                    {t}
+                  </span>
+                ))}
+              </div>
+              {cell.error && <div className="mt-1.5 font-code text-[11px] text-[#c64545]">{cell.error}</div>}
+            </div>
+              );
+              })}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

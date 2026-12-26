@@ -59,9 +59,9 @@
         }
         i { width:10px; height:10px; border-radius:50%; background:${rail}; border:2px solid ${bg}; flex:none; }
         button[aria-pressed="true"] { color:${fg}; }
-        button[aria-pressed="true"] i { background:#cc785c; }
+        button[aria-pressed="true"] i { background:#4176e6; }
         small { margin-left:auto; font:400 11px ui-monospace, monospace; }
-        button:focus-visible { outline:2px solid #cc785c; outline-offset:1px; }
+        button:focus-visible { outline:2px solid #4176e6; outline-offset:1px; }
         @media (prefers-reduced-motion: reduce) {
           *, *::before, *::after { animation:none !important; transition:none !important; }
         }

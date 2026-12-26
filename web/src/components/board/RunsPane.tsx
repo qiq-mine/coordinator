@@ -63,7 +63,7 @@ export function RunsPane({ plans, liveStepsByPlan, onCancel, onResolve }: RunsPa
             <span className="font-code">{(liveStepsByPlan[running.id] ?? []).length === 0 ? '等待步骤回报' : `${progress}%`}</span>
           </div>
           <div className="h-1.5 overflow-hidden rounded-full bg-[var(--bg-soft)]" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100} aria-label="执行进度">
-            <div className="h-full bg-[#cc785c]" style={{ width: `${progress}%` }} />
+            <div className="h-full bg-[#4176e6]" style={{ width: `${progress}%` }} />
           </div>
         </div>
       )}

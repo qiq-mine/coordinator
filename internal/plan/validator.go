@@ -144,6 +144,19 @@ func Validate(p *Plan, inv *inventory.Inventory, depReports map[string][]probe.C
 		}
 	}
 
+	untouched := make(map[inventory.CellKey]string, len(p.Untouched))
+	for _, u := range p.Untouched {
+		untouched[u.Cell] = u.Reason
+	}
+	for _, w := range p.Waves {
+		for _, t := range w.Targets {
+			key := inventory.CellKey{Project: p.Project, Server: t.Server}
+			if _, hit := untouched[key]; hit {
+				add("untouched", "格子 "+key.String()+" 同时出现在 waves 与 untouched，禁止改动被要求不动的机器")
+			}
+		}
+	}
+
 	if prodCount > 1 && len(p.Waves) < 2 {
 		add("waves", "带「正式」标签的格子超过 1 个时必须分波次")
 	}

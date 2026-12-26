@@ -731,3 +731,58 @@ func TestEngine_DBProjectLockAcrossInstancesAndRecoveryProbe(t *testing.T) {
 		t.Fatalf("expected stale DB lock cleared after recovery, got busy=%v err=%v", busy, err)
 	}
 }
+
+func TestEngine_RecordsInFlightStepBeforeCompletion(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "echo deploy") {
+			close(started)
+			<-release
+		}
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-inflight", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	done := make(chan error, 1)
+	go func() { done <- eng.Execute(context.Background(), p.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deploy step did not start")
+	}
+
+	runs, err := eng.ListRuns(context.Background(), p.ID)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("expected in-flight run, err=%v runs=%v", err, runs)
+	}
+	steps, err := eng.ListSteps(context.Background(), runs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, st := range steps {
+		if st.StepName == "d1" && st.Status == "started" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected started deploy step while command is in flight, got %+v", steps)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+}

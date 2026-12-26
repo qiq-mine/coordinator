@@ -95,6 +95,76 @@ func TestOpencodeChannel_LiveV267(t *testing.T) {
 	}
 }
 
+func TestOpencodeInvestigator_LiveV267Paths(t *testing.T) {
+	bin := findOpencodeBin()
+	if bin == "" {
+		t.Skip("real opencode binary not found; set OPENCODE_BIN to run the live contract test")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	work := t.TempDir()
+	pass := "live-oc-pass"
+	cmd := exec.Command(bin, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprintf("%d", port))
+	cmd.Dir = work
+	cmd.Env = append(os.Environ(), "OPENCODE_SERVER_PASSWORD="+pass)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}()
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		req, _ := http.NewRequest(http.MethodGet, base+"/api/info", nil)
+		req.SetBasicAuth("opencode", pass)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == 200 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for real opencode serve")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	inv, err := NewOpencodeInvestigator(inventory.Server{
+		Name: "live-1",
+		OS:   "linux",
+		Access: inventory.AccessSpec{
+			Type:            "opencode",
+			URL:             base,
+			Credential:      "env:OC",
+			ReadOnlyAccount: true,
+		},
+	}, pass, &http.Client{}, redact.NewScrubber())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err = inv.Investigate(ctx, "只读查看当前目录")
+	if err == nil {
+		t.Fatal("live investigate without a model should not report success")
+	}
+	if !strings.Contains(err.Error(), "no assistant reply") && !strings.Contains(err.Error(), "context deadline exceeded") && !strings.Contains(err.Error(), "investigate wait") {
+		t.Fatalf("unexpected live investigate error: %v", err)
+	}
+}
+
 func findOpencodeBin() string {
 	if p := strings.TrimSpace(os.Getenv("OPENCODE_BIN")); p != "" {
 		return p

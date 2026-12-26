@@ -35,6 +35,36 @@ describe('DeployMatrix', () => {
     expect(capsule.shadowRoot?.textContent).toContain('健康');
   });
 
+  it('shows a missing credential as 未配置, not as a machine failure', () => {
+    render(
+      <DeployMatrix
+        cells={[
+          {
+            project: 'portal',
+            server: 'prod-01',
+            os: 'linux',
+            accessType: 'ssh',
+            dir: '/srv/portal',
+            tags: [],
+            keepReleases: 3,
+            version: 'unknown',
+            status: 'unreachable',
+            weakVerify: false,
+            diskUsedPct: 0,
+            serviceStatus: '',
+            error: 'env var "DEMO_SSH_KEY" for credential is empty',
+          },
+        ]}
+      />,
+    );
+
+    expect(screen.getByText('未配置')).toBeInTheDocument();
+    expect(screen.getByText('凭据未配置（DEMO_SSH_KEY），无法探测这台机器')).toBeInTheDocument();
+    expect(screen.getByText(/未配置凭据 1/)).toBeInTheDocument();
+    expect(screen.getByText(/异常\/不可达 0/)).toBeInTheDocument();
+    expect(screen.getByTestId('live-status-unknown').shadowRoot?.textContent).toContain('未知');
+  });
+
   it('renders unhealthy, unreachable, and unknown capsules with text labels', () => {
     render(
       <DeployMatrix

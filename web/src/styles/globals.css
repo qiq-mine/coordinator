@@ -4,7 +4,7 @@
 /* DeepSeek DESIGN.md（VoltAgent/awesome-design-md 收录的 getdesign.md 第三方分析，非官方） */
 @theme {
   --color-primary: #4176e6;
-  --color-primary-active: #0a0a0a;
+  --color-primary-active: #2f5cc0;
   --color-primary-disabled: #eae9e9;
 
   --color-ink: #121c31;
@@ -27,7 +27,7 @@
 
   --color-on-primary: #ffffff;
   --color-on-dark: #f9f8f8;
-  --color-on-dark-soft: #575757;
+  --color-on-dark-soft: #9aa3b2;
 
   --color-accent-teal: #5db8a6;
   --color-accent-amber: #e8a55a;
@@ -117,7 +117,7 @@ select {
 .claude-terminal-bar {
   background-color: #1e293a;
   border-bottom: 1px solid #232a38;
-  color: #575757;
+  color: #9aa3b2;
 }
 
 .claude-terminal-inner {
@@ -139,7 +139,7 @@ select {
 }
 
 .btn-coral:active:not(:disabled) {
-  background-color: #0a0a0a;
+  background-color: #2f5cc0;
 }
 
 .btn-coral:disabled {
@@ -226,7 +226,9 @@ select:focus-visible,
 .ds-chip-prompt:hover:not(:disabled) { background: #dbe5f4; border-color: #4176e6; }
 [data-theme="dark"] .ds-chip-prompt { background: #15181e; border-color: #262c38; color: #e8eef7; }
 [data-theme="dark"] .ds-chip-prompt:hover:not(:disabled) { background: #1b1f27; border-color: #4176e6; }
-div:has(> .ds-tab) { background: transparent !important; box-shadow: none !important; padding: 0 !important; }
+/* Scoped to the board tabs only: the unscoped div:has(> .ds-tab) rule
+   matched every div containing a tab anywhere in the app. */
+.ds-board-tabs div:has(> .ds-tab) { background: transparent !important; box-shadow: none !important; padding: 0 !important; }
 
-[data-theme="dark"] div:has(> .ds-tab),
-[data-theme="dark"] div:has(.ds-tab) { background-color: transparent !important; }
+[data-theme="dark"] .ds-board-tabs div:has(> .ds-tab),
+[data-theme="dark"] .ds-board-tabs div:has(.ds-tab) { background-color: transparent !important; }

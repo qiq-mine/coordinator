@@ -36,6 +36,10 @@ func NewSSHChannel(server inventory.Server, secret string, knownHosts *KnownHost
 }
 
 func (c *SSHChannel) Exec(ctx context.Context, cmd string, timeout time.Duration) (ExecResult, error) {
+	return c.exec(ctx, cmd, timeout, true)
+}
+
+func (c *SSHChannel) exec(ctx context.Context, cmd string, timeout time.Duration, recoverKill bool) (ExecResult, error) {
 	start := time.Now()
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -138,6 +142,11 @@ func (c *SSHChannel) Exec(ctx context.Context, cmd string, timeout time.Duration
 
 	raw := c.scrubber.Scrub(buf.String())
 	out, rc, found := ParseExitCode(raw, nonce)
+	if !found && recoverKill {
+		_ = sess.Signal(ssh.SIGKILL)
+		_ = sess.Close()
+		c.killRemoteByNonce(nonce)
+	}
 	if timedOut {
 		return ExecResult{
 			Output:   out,
@@ -180,6 +189,15 @@ func (b *safeBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return string(b.buf)
+}
+
+func (c *SSHChannel) killRemoteByNonce(nonce string) {
+	if c.server.OS == "windows" || nonce == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_, _ = c.exec(ctx, LinuxKillByNonce(nonce), 8*time.Second, false)
 }
 
 func buildSSHAuth(secret string) ([]ssh.AuthMethod, error) {

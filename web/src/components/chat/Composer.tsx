@@ -43,7 +43,7 @@ export function Composer({ onSend, disabled, sending = false }: ComposerProps) {
             }
           }}
           rows={2}
-          placeholder="输入指令，例如：「发布 portal 到 v1.2.3」…（⌘K 聚焦，Enter 发送）"
+          placeholder="输入指令，例如：「发布 portal 到 v1.2.3」…（⌘K / Ctrl+K 聚焦，Enter 发送）"
           className="flex-1 resize-none bg-transparent px-2 py-1 text-sm text-[var(--text-ink)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
         <button

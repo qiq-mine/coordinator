@@ -228,7 +228,7 @@ export function App() {
         </div>
 
         <aside className="flex min-h-0 flex-col overflow-y-auto bg-[var(--bg-soft)]/50 p-4 lg:col-span-7">
-          <Tabs defaultSelectedKey="matrix" className="w-full">
+          <Tabs defaultSelectedKey="matrix" className="ds-board-tabs w-full">
             <Tabs.ListContainer>
               <Tabs.List aria-label="看板视图" className="mb-4 flex flex-wrap gap-2 pb-1">
                 <Tabs.Tab id="matrix" className="ds-tab">

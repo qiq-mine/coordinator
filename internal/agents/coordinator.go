@@ -255,6 +255,15 @@ func (r *Runtime) planWithCachedProbes(
 		p, err := plan.BuildFromIntent(intent, inv, probes, r.rb, artifactMeta, parentID, rev)
 		if err != nil {
 			lastErrs = []plan.ValidationError{{Field: "build", Message: err.Error()}}
+			if attempt == 2 {
+				blocked := blockedPlanFromIntent(intent, project, version, parentID, rev)
+				if r.plans != nil {
+					_ = r.plans.CreateDraft(ctx, blocked)
+					_ = r.plans.MarkBlocked(ctx, blocked.ID)
+					blocked.Status = plan.StatusBlocked
+				}
+				return blocked, lastErrs, nil
+			}
 			continue
 		}
 
@@ -276,16 +285,58 @@ func (r *Runtime) planWithCachedProbes(
 		}
 		lastErrs = errs
 
-		// 最后一次仍失败则落库 blocked
-		if attempt == 2 && r.plans != nil {
-			_ = r.plans.CreateDraft(ctx, p)
-			_ = r.plans.MarkBlocked(ctx, p.ID)
+		// 最后一次仍失败则落库 blocked，并把具体校验错误返回给调用方
+		if attempt == 2 {
+			if r.plans != nil {
+				_ = r.plans.CreateDraft(ctx, p)
+				_ = r.plans.MarkBlocked(ctx, p.ID)
+			}
 			p.Status = plan.StatusBlocked
 			return p, lastErrs, nil
 		}
 	}
 
-	return nil, lastErrs, fmt.Errorf("plan validation failed after retries")
+	return nil, lastErrs, fmt.Errorf("plan validation failed after retries: %s", formatValidationErrors(lastErrs))
+}
+
+func formatValidationErrors(errs []plan.ValidationError) string {
+	if len(errs) == 0 {
+		return "unknown validation error"
+	}
+	parts := make([]string, 0, len(errs))
+	for _, e := range errs {
+		parts = append(parts, e.Error())
+	}
+	return strings.Join(parts, "；")
+}
+
+func blockedPlanFromIntent(intent plan.Intent, project, version, parentID string, rev int) *plan.Plan {
+	now := time.Now().UTC()
+	p := &plan.Plan{
+		ID:            "plan-blocked-" + strings.ReplaceAll(now.Format("150405.000"), ".", ""),
+		Title:         intent.Title,
+		Request:       intent.Request,
+		Revision:      rev,
+		ParentID:      parentID,
+		Project:       project,
+		Ref:           intent.Ref,
+		Version:       version,
+		Untouched:     intent.Untouched,
+		FailurePlan:   intent.FailurePlan,
+		Risks:         intent.Risks,
+		Uncertainties: intent.Uncertainties,
+		Impact:        intent.Impact,
+		Status:        plan.StatusBlocked,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if p.Title == "" {
+		p.Title = "规划失败 " + project
+	}
+	if p.Version == "" {
+		p.Version = intent.Version
+	}
+	return p
 }
 
 // Diagnose 收集停下计划的现场只读证据并生成诊断报告。
@@ -555,7 +606,14 @@ func (r *Runtime) ChatStreamSession(ctx context.Context, sessionID, message stri
 				},
 			)
 			if planErr != nil {
-				emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(planErr.Error())})
+				msg := planErr.Error()
+				if detail := formatValidationErrors(valErrs); detail != "" && detail != "unknown validation error" {
+					msg = msg + "：" + detail
+				}
+				emit(StreamEvent{Type: "error", Error: r.scrubber.Scrub(msg)})
+				if p != nil {
+					emit(StreamEvent{Type: "plan_card", PlanCard: p})
+				}
 				emit(StreamEvent{Type: "done"})
 				return planErr
 			}

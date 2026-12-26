@@ -3,9 +3,10 @@ import { useState, type FormEvent } from 'react';
 interface ComposerProps {
   onSend: (text: string) => void;
   disabled?: boolean;
+  sending?: boolean;
 }
 
-export function Composer({ onSend, disabled }: ComposerProps) {
+export function Composer({ onSend, disabled, sending = false }: ComposerProps) {
   const [text, setText] = useState('');
 
   const handleSubmit = (e: FormEvent) => {
@@ -32,8 +33,8 @@ export function Composer({ onSend, disabled }: ComposerProps) {
           placeholder="输入指令，例如：「发布 portal 到 v1.2.3」或「批准 plan-xxxx」…"
           className="flex-1 resize-none bg-transparent px-2 py-1 text-sm text-[var(--text-ink)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
-        <button type="submit" disabled={disabled || !text.trim()} className="btn-coral shrink-0 px-4 py-2 text-sm">
-          发送
+        <button type="submit" disabled={disabled || !text.trim()} className="btn-coral shrink-0 px-4 py-2 text-sm" aria-busy={sending}>
+          {sending ? '发送中' : '发送'}
         </button>
       </div>
     </form>

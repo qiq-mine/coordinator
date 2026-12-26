@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { PlanCardView, StepRecord } from '../../api/types';
+import { ReleaseTrack } from '../../mose/ReleaseTrack';
 import { PlanCard } from '../plan/PlanCard';
 import { RunTerminal } from './RunTerminal';
 
@@ -27,8 +28,45 @@ export function RunsPane({ plans, liveStepsByPlan, onCancel, onResolve }: RunsPa
     );
   }
 
+  const STATUS_LABELS: Record<string, string> = {
+    approved: '已批准',
+    running: '执行中',
+    succeeded: '已成功',
+    halted: '已停下',
+    failed: '回滚失败',
+    resolved: '已闭环',
+    cancelled: '已撤回',
+    rejected: '已驳回',
+  };
+
+  const running = historyPlans.find((p) => p.id === activeId && p.status === 'running');
+  const progress = running
+    ? Math.min(100, Math.round(((liveStepsByPlan[running.id] ?? []).filter((s) => s.status === 'succeeded').length /
+        Math.max(1, (liveStepsByPlan[running.id] ?? []).length)) * 100))
+    : 0;
+
   return (
     <div className="space-y-4">
+      <ReleaseTrack
+        items={historyPlans.map((p) => ({
+          id: p.id,
+          label: `${p.project} ${p.version}`,
+          meta: STATUS_LABELS[p.status] ?? p.status,
+        }))}
+        selected={activeId}
+        onSelect={setSelectedPlanId}
+      />
+      {running && (
+        <div className="claude-card p-3" data-testid="run-progress">
+          <div className="mb-1 flex items-center justify-between text-xs">
+            <span>执行进度 · {running.id}</span>
+            <span className="font-code">{(liveStepsByPlan[running.id] ?? []).length === 0 ? '等待步骤回报' : `${progress}%`}</span>
+          </div>
+          <div className="h-1.5 overflow-hidden rounded-full bg-[var(--bg-soft)]" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100} aria-label="执行进度">
+            <div className="h-full bg-[#cc785c]" style={{ width: `${progress}%` }} />
+          </div>
+        </div>
+      )}
       {activeId && <RunTerminal title={`RUN STREAM · ${activeId}`} steps={activeSteps} />}
       <div className="space-y-3">
         {historyPlans.map((p) => (

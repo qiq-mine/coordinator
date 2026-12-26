@@ -15,6 +15,7 @@ export interface ChatMessage {
 interface ChatPaneProps {
   messages: ChatMessage[];
   busy: boolean;
+  sending?: boolean;
   onSend: (text: string) => void;
   onApprove: (id: string, hash: string) => void;
   onReject: (id: string, reason: string) => void;
@@ -25,6 +26,7 @@ interface ChatPaneProps {
 export function ChatPane({
   messages,
   busy,
+  sending = false,
   onSend,
   onApprove,
   onReject,
@@ -40,6 +42,7 @@ export function ChatPane({
             <p className="mx-auto mt-2 max-w-md text-sm text-[var(--text-muted)]">
               智能体只读探测与规划；改动目标机器必须经你批准锁定快照后，由纯 Go 执行器执行。
             </p>
+            <p className="mx-auto mt-3 max-w-md text-xs text-[var(--text-muted)]">当前没有对话。发送指令后，探测轨迹和计划卡会出现在这里。</p>
           </div>
         )}
         {messages.map((m) => (
@@ -73,7 +76,7 @@ export function ChatPane({
           </div>
         ))}
       </div>
-      <Composer onSend={onSend} disabled={busy} />
+      <Composer onSend={onSend} disabled={busy} sending={sending} />
     </section>
   );
 }

@@ -44,5 +44,37 @@ describe('PlanCard', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '批准计划' }));
     expect(onApprove).toHaveBeenCalledWith('plan-101', samplePlan.hash);
+    const badge = screen.getByTestId('status-badge-pending_approval');
+    expect(badge.shadowRoot?.textContent).toContain('待批准');
+    expect(badge.shadowRoot?.querySelector('path')?.getAttribute('d')).toContain('M12 9v5');
+  });
+
+  it('renders all 12 plan statuses as read-only badges with text', () => {
+    const cases: Array<[PlanCardView['status'], string]> = [
+      ['draft', '草稿'],
+      ['pending_approval', '待批准'],
+      ['blocked', '已阻断'],
+      ['approved', '已批准'],
+      ['superseded', '已替代'],
+      ['rejected', '已驳回'],
+      ['cancelled', '已撤回'],
+      ['running', '执行中'],
+      ['succeeded', '已成功'],
+      ['halted', '已停下'],
+      ['failed', '回滚失败'],
+      ['resolved', '已闭环'],
+    ];
+    for (const [status, label] of cases) {
+      const { unmount } = render(<PlanCard plan={{ ...samplePlan, status }} />);
+      expect(screen.getByTestId(`status-badge-${status}`).shadowRoot?.textContent).toContain(label);
+      unmount();
+    }
+  });
+
+  it('shows explicit busy text on approve and reject while a write is in flight', () => {
+    render(<PlanCard plan={samplePlan} busy onApprove={() => {}} onReject={() => {}} />);
+    expect(screen.getByRole('button', { name: '正在提交批准…' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '正在提交…' })).toBeDisabled();
+    expect(screen.getByText(/不可逆步骤/)).toBeInTheDocument();
   });
 });

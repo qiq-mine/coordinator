@@ -10,6 +10,7 @@ import { RunsPane } from './components/board/RunsPane';
 import { SuggestionsPane } from './components/board/SuggestionsPane';
 import { ChatPane, type ChatMessage } from './components/chat/ChatPane';
 import { PlanCard } from './components/plan/PlanCard';
+import { ToastStack, type ToastMessage } from './mose/ToastStack';
 
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
@@ -20,11 +21,17 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [liveStepsByPlan, setLiveStepsByPlan] = useState<Record<string, StepRecord[]>>({});
   const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(false);
 
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [tokenDraft, setTokenDraft] = useState('');
   const [hasToken, setHasToken] = useState(Boolean(getOperatorToken()));
-  const [toast, setToast] = useState('');
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const pushToast = (kind: ToastMessage['kind'], title: string, body?: string) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, kind, title, body }]);
+  };
 
   const refresh = useCallback(async () => {
     try {
@@ -74,10 +81,10 @@ export function App() {
   const handleActionError = (err: unknown) => {
     if (err instanceof AuthRequiredError) {
       setTokenModalOpen(true);
-      setToast('请先设置操作口令后再执行写操作');
+      pushToast('info', '需要操作口令', '请先设置操作口令后再执行写操作');
       return;
     }
-    setToast(err instanceof Error ? err.message : String(err));
+    pushToast('error', '操作失败', err instanceof Error ? err.message : String(err));
   };
 
   const handleSend = async (text: string) => {
@@ -86,6 +93,7 @@ export function App() {
     const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', traces: [], text: '' };
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
     setBusy(true);
+    setSending(true);
     try {
       await streamChat(text, {
         onTrace: (trace) => {
@@ -113,6 +121,7 @@ export function App() {
       );
     } finally {
       setBusy(false);
+      setSending(false);
     }
   };
 
@@ -120,6 +129,7 @@ export function App() {
     setBusy(true);
     try {
       await api.approvePlan(id, hash);
+      pushToast('success', '计划已批准', '执行器将按锁定快照开始发布');
       await refresh();
     } catch (err) {
       handleActionError(err);
@@ -182,7 +192,7 @@ export function App() {
       const res = await api.planSuggestion(id);
       await refresh();
       if (res.plan) {
-        setToast(`已生成待批准计划 ${res.plan.id}（建议已标记为 planned）`);
+        pushToast('success', '已生成待批准计划', `${res.plan.id}（建议已标记为 planned）`);
       }
     } catch (err) {
       handleActionError(err);
@@ -208,6 +218,7 @@ export function App() {
           <ChatPane
             messages={messages}
             busy={busy}
+            sending={sending}
             onSend={(t) => void handleSend(t)}
             onApprove={(id, h) => void handleApprove(id, h)}
             onReject={(id, r) => void handleReject(id, r)}
@@ -217,15 +228,6 @@ export function App() {
         </div>
 
         <aside className="flex min-h-0 flex-col overflow-y-auto bg-[var(--bg-soft)]/50 p-4 lg:col-span-7">
-          {toast && (
-            <div className="mb-3 flex items-center justify-between rounded-[8px] border border-[#cc785c]/50 bg-[#cc785c]/10 px-3 py-2 text-xs">
-              <span>{toast}</span>
-              <button type="button" onClick={() => setToast('')} className="text-[var(--text-muted)]">
-                关闭
-              </button>
-            </div>
-          )}
-
           <Tabs defaultSelectedKey="matrix" className="w-full">
             <Tabs.ListContainer>
               <Tabs.List aria-label="看板视图" className="mb-4 flex gap-1.5 border-b border-[var(--border-hairline)] pb-2">
@@ -290,6 +292,8 @@ export function App() {
           </Tabs>
         </aside>
       </div>
+
+      <ToastStack messages={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
 
       {tokenModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">

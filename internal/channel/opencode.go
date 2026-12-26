@@ -14,6 +14,9 @@ import (
 	"github.com/qiq-mine/coordinator/internal/redact"
 )
 
+// TargetOpencodeVersion 是协调端锁定的 opencode 服务端版本。内部机需升级到该版本。
+const TargetOpencodeVersion = "2.6.7"
+
 // OpencodeChannel 把 opencode serve 当作纯命令通道使用：创建会话 → 调用 shell 接口（不经过模型）→ 解析 nonce 退出码。
 type OpencodeChannel struct {
 	server   inventory.Server

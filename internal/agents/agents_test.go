@@ -1636,3 +1636,102 @@ os:
         run: echo rollback previous.{{planID}}
 ` + "```\n"
 }
+
+func TestPlanWithRetry_ValidationFailurePersistsBlockedWithDetails(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "blocked.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rb := `# portal
+
+` + "```yaml coordinator-runbook" + `
+os:
+  linux:
+    deploy:
+      - name: pull
+        run: "echo deploy {{version}}"
+    verify:
+      - name: health
+        run: "echo ok"
+    rollback:
+      - name: revert
+        run: "echo rollback"
+` + "```\n"
+	_ = os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(rb), 0o644)
+
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv1.0.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.0.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, runbook.NewStore(repo), prober, nil, nil, ps, nil, redact.NewScrubber())
+	rt := NewRuntime(nil, ro, tools.NewActionToolset(ps), invMgr, runbook.NewStore(repo), ps, redact.NewScrubber())
+
+	p, errs, err := rt.PlanWithRetry(context.Background(), "portal", "v1.1.0", "", nil,
+		func(context.Context, int, []plan.ValidationError) (plan.Intent, error) {
+			return plan.Intent{
+				Title:         "发布 portal v1.1.0",
+				Project:       "portal",
+				Ref:           "v1.1.0",
+				Version:       "v1.1.0",
+				Waves:         []plan.IntentWave{{Name: "正式", Servers: []string{"gz-1"}}},
+				FailurePlan:   plan.FailurePlan{StopAt: "当前波次", RollbackTo: "v1.0.0"},
+				Uncertainties: []string{"无"},
+				Impact:        plan.Impact{EstimatedDuration: time.Minute},
+			}, nil
+		})
+	if err != nil {
+		t.Fatalf("expected blocked plan without generic retry error, got %v", err)
+	}
+	if p == nil || p.Status != plan.StatusBlocked {
+		t.Fatalf("expected blocked plan, got %+v", p)
+	}
+	if len(errs) == 0 {
+		t.Fatal("expected concrete validation errors")
+	}
+	joined := formatValidationErrors(errs)
+	if !strings.Contains(joined, "risks") && !strings.Contains(joined, "Risks") {
+		t.Fatalf("expected risks validation detail, got %q", joined)
+	}
+	stored, getErr := ps.Get(context.Background(), p.ID)
+	if getErr != nil || stored.Status != plan.StatusBlocked {
+		t.Fatalf("blocked plan not persisted: err=%v plan=%+v", getErr, stored)
+	}
+}

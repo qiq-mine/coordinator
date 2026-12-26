@@ -89,6 +89,22 @@ portal-v1.2.3.zip
 		}
 	})
 
+	t.Run("deployment healthUrl overrides project default", func(t *testing.T) {
+		cell := inventory.CellView{
+			Key:        inventory.CellKey{Project: "portal", Server: "gz-1"},
+			Project:    inventory.Project{Name: "portal", HealthURL: "http://127.0.0.1:8080/healthz"},
+			Server:     inventory.Server{Name: "gz-1", OS: "linux"},
+			Deployment: inventory.Deployment{Project: "portal", Server: "gz-1", Dir: "/srv/portal", HealthURL: "http://127.0.0.1:18080/healthz"},
+		}
+		script := buildProbeScript(cell)
+		if !strings.Contains(script, "http://127.0.0.1:18080/healthz") {
+			t.Fatalf("expected deployment healthUrl in script:\n%s", script)
+		}
+		if strings.Contains(script, "http://127.0.0.1:8080/healthz") {
+			t.Fatalf("project healthUrl should be overridden:\n%s", script)
+		}
+	})
+
 	t.Run("without healthUrl sets WeakVerify", func(t *testing.T) {
 		p := NewProber(fakeProvider{ch: fakeChannel{out: `---VERSION---
 unknown

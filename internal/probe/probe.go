@@ -98,7 +98,7 @@ func buildProbeScript(cell inventory.CellView) string {
 	dir := cell.Deployment.Dir
 	port := cell.Deployment.Port
 	svc := cell.Deployment.Service
-	healthURL := cell.Project.HealthURL
+	healthURL := inventory.CellHealthURL(cell.Deployment, cell.Project)
 	verCmd := cell.Project.Probe.VersionCmd
 
 	if cell.Server.OS == "windows" {
@@ -186,7 +186,7 @@ func parseProbeOutput(r *CellReport, raw string, cell inventory.CellView) {
 	}
 
 	health := firstNonEmptyLine(sections["HEALTH"])
-	if strings.TrimSpace(cell.Project.HealthURL) != "" {
+	if inventory.CellHealthURL(cell.Deployment, cell.Project) != "" {
 		r.WeakVerify = false
 		code, err := strconv.Atoi(health)
 		if err == nil && code >= 200 && code < 400 {

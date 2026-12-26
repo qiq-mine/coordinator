@@ -58,8 +58,8 @@ func Validate(p *Plan, inv *inventory.Inventory, depReports map[string][]probe.C
 		}
 	}
 
-	// 2. 无 healthUrl 必须说明弱验证
-	if strings.TrimSpace(proj.HealthURL) == "" {
+	// 2. 无 healthUrl 必须说明弱验证（项目级可被 deployment.healthUrl 覆盖）
+	if planHasWeakHealth(p, inv, proj) {
 		if !containsAny(p.Uncertainties, "验证依据较弱") {
 			add("uncertainties", "未配置 healthUrl 的项目必须在 Uncertainties 中包含「验证依据较弱」说明")
 		}
@@ -210,6 +210,21 @@ func Validate(p *Plan, inv *inventory.Inventory, depReports map[string][]probe.C
 	}
 
 	return errs
+}
+
+func planHasWeakHealth(p *Plan, inv *inventory.Inventory, proj inventory.Project) bool {
+	for _, w := range p.Waves {
+		for _, t := range w.Targets {
+			cell, ok := lookupCell(inv, inventory.CellKey{Project: p.Project, Server: t.Server})
+			if !ok {
+				continue
+			}
+			if inventory.CellHealthURL(cell.Deployment, proj) == "" {
+				return true
+			}
+		}
+	}
+	return inventory.CellHealthURL(inventory.Deployment{}, proj) == "" && len(p.Waves) == 0
 }
 
 func containsAny(items []string, keywords ...string) bool {

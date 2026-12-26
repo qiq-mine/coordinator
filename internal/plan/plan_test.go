@@ -158,6 +158,15 @@ func TestValidate_Rules(t *testing.T) {
 		t.Error("expected error when missing healthUrl lacks weak verify uncertainty")
 	}
 
+	invOverride, pOverride := sampleInvAndPlan(now)
+	invOverride.Projects[0].HealthURL = ""
+	for i := range invOverride.Deployments {
+		invOverride.Deployments[i].HealthURL = "http://127.0.0.1:18080/healthz"
+	}
+	if errs := Validate(pOverride, invOverride, depHealthy, now); len(errs) != 0 {
+		t.Errorf("deployment healthUrl override should satisfy health check requirement, got %v", errs)
+	}
+
 	// 4. 不可逆步骤无失败处理
 	_, pIrr := sampleInvAndPlan(now)
 	pIrr.Waves[0].Targets[0].Deploy[0].Irreversible = true

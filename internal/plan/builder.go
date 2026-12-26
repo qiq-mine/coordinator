@@ -146,7 +146,7 @@ func BuildFromIntent(
 				Service:         cell.Deployment.Service,
 				Ref:             intent.Ref,
 				Version:         intent.Version,
-				HealthURL:       proj.HealthURL,
+				HealthURL:       inventory.CellHealthURL(cell.Deployment, proj),
 				PreviousVersion: prevVer,
 				PlanID:          planID,
 			}
@@ -154,7 +154,7 @@ func BuildFromIntent(
 				vars.ArtifactURL = p.Artifact.URL
 				vars.ArtifactSHA256 = p.Artifact.SHA256
 			}
-			if proj.HealthURL == "" && vars.Port == "0" {
+			if vars.HealthURL == "" && vars.Port == "0" {
 				vars.Port = ""
 			}
 

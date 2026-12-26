@@ -82,6 +82,15 @@ type Deployment struct {
 	Service      string   `yaml:"service,omitempty" json:"service,omitempty"`
 	Tags         []string `yaml:"tags,omitempty" json:"tags,omitempty"`
 	KeepReleases int      `yaml:"keepReleases,omitempty" json:"keepReleases,omitempty"`
+	HealthURL    string   `yaml:"healthUrl,omitempty" json:"healthUrl,omitempty"`
+}
+
+// CellHealthURL 返回格子实际健康检查地址：deployment.healthUrl 覆盖项目级默认值。
+func CellHealthURL(d Deployment, p Project) string {
+	if strings.TrimSpace(d.HealthURL) != "" {
+		return strings.TrimSpace(d.HealthURL)
+	}
+	return strings.TrimSpace(p.HealthURL)
 }
 
 // CellView 是聚合了 Project、Server 与有效标签的只读格子视图。
@@ -301,6 +310,9 @@ func Validate(inv *Inventory) error {
 		}
 		if d.KeepReleases < 1 {
 			return fmt.Errorf("%s.keepReleases: must be >= 1, got %d", prefix, d.KeepReleases)
+		}
+		if u := strings.TrimSpace(d.HealthURL); u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("%s.healthUrl: must start with http:// or https://", prefix)
 		}
 		key := CellKey{Project: d.Project, Server: d.Server}
 		if _, dup := seenCells[key]; dup {

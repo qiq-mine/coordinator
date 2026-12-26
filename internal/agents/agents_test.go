@@ -962,26 +962,26 @@ deployments: []
 	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.1", Authenticated: true})
 
 	// 2. 已认证写入项目经验
-	if err := rt.ChatStream(authCtx, "记一下 项目 portal 发布前先预热缓存", nil); err != nil {
+	if err := rt.ChatStream(authCtx, "记一下 项目 portal 发布前先预热缓存并核对健康检查", nil); err != nil {
 		t.Fatalf("authenticated project note failed: %v", err)
 	}
 	projData, err := os.ReadFile(filepath.Join(dir, "knowledge", "projects", "portal.md"))
 	if err != nil {
 		t.Fatalf("expected project knowledge file: %v", err)
 	}
-	if !strings.Contains(string(projData), "发布前先预热缓存") {
+	if !strings.Contains(string(projData), "发布前先预热缓存并核对健康检查") {
 		t.Fatalf("project knowledge content missing note: %s", string(projData))
 	}
 
 	// 3. 已认证写入机器经验（支持直接识别已知机器名）
-	if err := rt.ChatStream(authCtx, "记一下 gz-prod-1：磁盘根分区空间偏紧", nil); err != nil {
+	if err := rt.ChatStream(authCtx, "记一下 gz-prod-1：磁盘根分区空间偏紧需要观察", nil); err != nil {
 		t.Fatalf("authenticated server note failed: %v", err)
 	}
 	srvData, err := os.ReadFile(filepath.Join(dir, "knowledge", "servers", "gz-prod-1.md"))
 	if err != nil {
 		t.Fatalf("expected server knowledge file: %v", err)
 	}
-	if !strings.Contains(string(srvData), "磁盘根分区空间偏紧") {
+	if !strings.Contains(string(srvData), "磁盘根分区空间偏紧需要观察") {
 		t.Fatalf("server knowledge content missing note: %s", string(srvData))
 	}
 }

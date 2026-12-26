@@ -159,6 +159,48 @@ PORT_UP
 		}
 	})
 
+	t.Run("linux probe script treats missing systemd as unknown", func(t *testing.T) {
+		cell := inventory.CellView{
+			Project:    inventory.Project{Name: "portal"},
+			Server:     inventory.Server{Name: "gz-1", OS: "linux"},
+			Deployment: inventory.Deployment{Dir: "/srv/portal", Service: "portal", Port: 8080},
+		}
+		script := buildProbeScript(cell)
+		if !strings.Contains(script, "command -v systemctl") || !strings.Contains(script, "/run/systemd/system") {
+			t.Fatalf("expected systemd presence guard, script:\n%s", script)
+		}
+		if strings.Contains(script, "echo inactive") {
+			t.Fatalf("missing systemd must not hardcode inactive:\n%s", script)
+		}
+	})
+
+	t.Run("unknown service without healthUrl is not forced unhealthy", func(t *testing.T) {
+		p := NewProber(fakeProvider{ch: fakeChannel{out: `---VERSION---
+v1.0.0
+---DISK---
+10
+---SERVICE---
+unknown
+---HEALTH---
+PORT_UP
+---RELEASES---
+v1.0.0
+`}}, 5*time.Second)
+		cell := inventory.CellView{
+			Key:        inventory.CellKey{Project: "portal", Server: "gz-1"},
+			Project:    inventory.Project{Name: "portal"},
+			Server:     inventory.Server{Name: "gz-1", OS: "linux"},
+			Deployment: inventory.Deployment{Project: "portal", Server: "gz-1", Dir: "/srv/portal", Port: 8080, Service: "portal"},
+		}
+		r := p.ProbeCell(context.Background(), cell)
+		if r.ServiceStatus != "unknown" {
+			t.Fatalf("service status = %q, want unknown", r.ServiceStatus)
+		}
+		if r.Status != StatusHealthy {
+			t.Fatalf("PORT_UP with unknown service should stay healthy via weak verify, got %+v", r)
+		}
+	})
+
 	t.Run("channel error marks unreachable", func(t *testing.T) {
 		p := NewProber(fakeProvider{ch: fakeChannel{err: errors.New("dial timeout")}}, 5*time.Second)
 		cell := inventory.CellView{

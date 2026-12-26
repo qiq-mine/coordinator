@@ -222,7 +222,9 @@ func TestSSHChannel_ExecWithTOFU(t *testing.T) {
 
 func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 	const pass = "oc-super-secret-password"
-	var aborted atomic.Bool
+	var killed atomic.Bool
+	var lastNonce atomic.Value
+	lastNonce.Store("")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, p, ok := r.BasicAuth()
@@ -232,20 +234,13 @@ func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 			return
 		}
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/session":
-			_, _ = w.Write([]byte(`{"id":"sess-1"}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-1/shell":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+			_, _ = w.Write([]byte(`{"data":{"id":"sess-1"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-1/shell":
 			var body struct {
 				Command string `json:"command"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			if strings.Contains(body.Command, "SLEEP") {
-				select {
-				case <-time.After(2 * time.Second):
-				case <-r.Context().Done():
-					return
-				}
-			}
 			marker := "__COORDINATOR_RC_"
 			idx := strings.Index(body.Command, marker)
 			nonce := ""
@@ -255,11 +250,34 @@ func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 					nonce = rest[:end]
 				}
 			}
-			out, _ := json.Marshal(map[string]string{"output": "ok\n" + ExitMarker(nonce) + "0\n"})
-			_, _ = w.Write(out)
-		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-1/abort":
-			aborted.Store(true)
+			lastNonce.Store(nonce)
+			if strings.Contains(body.Command, "SLEEP") {
+				select {
+				case <-time.After(2 * time.Second):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/sess-1/message":
+			nonce, _ := lastNonce.Load().(string)
+			status := "exited"
+			out := "ok\n" + ExitMarker(nonce) + "0\n"
+			if killed.Load() {
+				status = "killed"
+				out = ""
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"type": "shell", "shellID": "sh-1", "status": status, "output": map[string]string{"output": out}},
+				},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/shell/sh-1":
+			killed.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-1/interrupt":
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"interrupted":false}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -273,7 +291,6 @@ func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 		Access: inventory.AccessSpec{Type: "opencode", URL: srv.URL, Credential: "env:OC"},
 	}
 
-	// Success
 	ch := NewOpencodeChannel(server, pass, srv.Client(), scrubber)
 	res, err := ch.Exec(context.Background(), "echo ok", 5*time.Second)
 	if err != nil {
@@ -283,16 +300,14 @@ func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 		t.Fatalf("unexpected opencode result: %+v", res)
 	}
 
-	// Timeout calls abort
 	res, err = ch.Exec(context.Background(), "SLEEP", 150*time.Millisecond)
 	if err == nil || !res.TimedOut {
 		t.Fatalf("expected timeout result, got res=%+v err=%v", res, err)
 	}
-	if !aborted.Load() {
-		t.Fatal("expected opencode abort endpoint to be called on timeout")
+	if !killed.Load() {
+		t.Fatal("expected DELETE /api/shell/:id to kill the remote shell on timeout")
 	}
 
-	// Auth failure redacts password
 	badCh := NewOpencodeChannel(server, "wrong-password-123", srv.Client(), scrubber)
 	_, err = badCh.Exec(context.Background(), "echo hi", 2*time.Second)
 	if err == nil || strings.Contains(err.Error(), pass) {

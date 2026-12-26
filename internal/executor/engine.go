@@ -660,6 +660,11 @@ func (e *Engine) finishRun(ctx context.Context, runID string, p *plan.Plan, stat
 		Status:  string(status),
 		Message: errMsg,
 	})
+	if status == plan.StatusHalted || status == plan.StatusFailed {
+		if latest, err := e.plans.Get(ctx, p.ID); err == nil {
+			e.publishReconcile(latest, phase, e.ReconcileVersions(ctx, latest))
+		}
+	}
 }
 
 func (e *Engine) recordStep(ctx context.Context, r StepRecord) {

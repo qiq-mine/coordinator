@@ -55,7 +55,7 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 
-		// 重启恢复后执行只读探测并落库，确保现场状态可见
+		// 重启恢复后执行只读探测并落库，确保现场状态可见；不自动续跑。
 		if p, getErr := e.plans.Get(ctx, id); getErr == nil {
 			if e.prober != nil && e.inv != nil {
 				cells := e.inv.CellsForProject(p.Project)
@@ -74,6 +74,7 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) ([]string, error) {
 					})
 				}
 			}
+			e.publishReconcile(p, "process_restarted", e.ReconcileVersions(ctx, p))
 			e.events.Publish(Event{
 				Type:    "plan_halted",
 				PlanID:  id,

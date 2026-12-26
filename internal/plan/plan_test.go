@@ -172,6 +172,12 @@ func TestValidate_Rules(t *testing.T) {
 		t.Error("expected error when basis is stale")
 	}
 
+	_, pUnreach := sampleInvAndPlan(now)
+	pUnreach.Basis[0].Status = probe.StatusUnreachable
+	pUnreach.Basis[0].Version = probe.StatusUnknown
+	if errs := Validate(pUnreach, inv, depHealthy, now); len(errs) == 0 {
+		t.Error("expected error when basis is unreachable or version unknown")
+	}
 
 	// 5b. untouched 与 waves 重叠必须硬拦
 	_, pTouch := sampleInvAndPlan(now)

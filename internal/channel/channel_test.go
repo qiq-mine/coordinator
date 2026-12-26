@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func TestWrapAndParseExitCode(t *testing.T) {
 
 	t.Run("linux wrapper format", func(t *testing.T) {
 		w := WrapLinux("echo hi", nonce)
-		if !strings.Contains(w, ExitMarker(nonce)+"$?") {
+		if !strings.Contains(w, ExitMarker(nonce)+"$rc") || !strings.Contains(w, LinuxPIDFile(nonce)) {
 			t.Errorf("unexpected linux wrapper: %s", w)
 		}
 	})
@@ -186,6 +187,130 @@ func startMockSSHServer(t *testing.T, expectedPass string) (addr string, closeFn
 		}
 	}()
 	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func TestSSHChannel_DisconnectKillsRemoteCommand(t *testing.T) {
+	var mu sync.Mutex
+	var killSeen bool
+	started := make(chan struct{})
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == "ssh-secret-123" {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("bad password")
+		},
+	}
+	cfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					if ch.ChannelType() != "session" {
+						_ = ch.Reject(ssh.UnknownChannelType, "only session")
+						continue
+					}
+					sc, sreqs, err := ch.Accept()
+					if err != nil {
+						continue
+					}
+					go func() {
+						defer sc.Close()
+						for r := range sreqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							cmd := string(r.Payload[4:])
+							_ = r.Reply(true, nil)
+							if strings.Contains(cmd, "kill -9") {
+								mu.Lock()
+								killSeen = true
+								mu.Unlock()
+								_, _ = sc.Write([]byte(ExitMarker("deadbeefdeadbeef") + "0\n"))
+								_, _ = sc.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							}
+							close(started)
+							time.Sleep(3 * time.Second)
+							return
+						}
+					}()
+				}
+			}(conn)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
+	db, err := store.Open(filepath.Join(t.TempDir(), "ssh-kill.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ch := NewSSHChannel(inventory.Server{
+		Name:    "ext-1",
+		Address: host,
+		OS:      "linux",
+		Access:  inventory.AccessSpec{Type: "ssh", User: "deploy", Port: port, Credential: "env:TEST_SSH"},
+	}, "ssh-secret-123", NewKnownHostsStore(db), redact.NewScrubber())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_, _ = ch.Exec(ctx, "sleep 30", 5*time.Second)
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("remote command did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Exec did not return after disconnect")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		seen := killSeen
+		mu.Unlock()
+		if seen {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("expected a follow-up SSH kill after the command channel dropped")
 }
 
 func TestSSHChannel_ExecWithTOFU(t *testing.T) {

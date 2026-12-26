@@ -178,3 +178,55 @@ select:focus-visible,
     transition: none !important;
   }
 }
+
+/* DeepSeek 组件层：玻璃输入框 / 药丸切换 / 圆形发送键 */
+.ds-glass-composer {
+  background: color-mix(in srgb, #ebf2f9 72%, transparent);
+  border: 1px solid #c3ccd9;
+  border-radius: 24px;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 28px rgba(21, 36, 67, 0.08);
+}
+[data-theme="dark"] .ds-glass-composer {
+  background: color-mix(in srgb, #171b22 78%, transparent);
+  border-color: #2a3140;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(65, 118, 230, 0.12);
+}
+.ds-send {
+  width: 36px; height: 36px; border-radius: 999px; border: none;
+  background: #4176e6; color: #fff; font-size: 16px; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; transition: background-color 120ms ease, transform 120ms ease;
+}
+.ds-send:hover:not(:disabled) { background: #3568d4; }
+.ds-send:active:not(:disabled) { transform: scale(0.96); }
+.ds-send:disabled { background: #c0d0ee; cursor: not-allowed; }
+.ds-pill {
+  border-radius: 999px; background: #e9eef7; color: #121c31;
+  border: 1px solid transparent; font-weight: 500; cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.ds-pill:hover:not(:disabled) { background: #dbe5f4; }
+[data-theme="dark"] .ds-pill { background: #1b1f27; color: #e8eef7; }
+[data-theme="dark"] .ds-pill:hover:not(:disabled) { background: #232833; }
+.ds-tab {
+  height: 34px; padding: 0 14px; border-radius: 999px;
+  flex: 0 0 auto; width: auto; justify-content: center; white-space: nowrap;
+  background: #ebf2f9; color: #1e232c; font-size: 13px; font-weight: 500;
+  display: inline-flex; align-items: center; cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.ds-tab[data-selected="true"] { background: #c0d0ee; color: #4176e6; }
+[data-theme="dark"] .ds-tab { background: #171b22; color: #c3cad6; }
+[data-theme="dark"] .ds-tab[data-selected="true"] { background: #254163; color: #a9c4f5; }
+.ds-chip-prompt {
+  border-radius: 999px; background: #e9eef7; border: 1px solid #bac5d6;
+  color: #121c31; transition: background-color 120ms ease, border-color 120ms ease;
+}
+.ds-chip-prompt:hover:not(:disabled) { background: #dbe5f4; border-color: #4176e6; }
+[data-theme="dark"] .ds-chip-prompt { background: #15181e; border-color: #262c38; color: #e8eef7; }
+[data-theme="dark"] .ds-chip-prompt:hover:not(:disabled) { background: #1b1f27; border-color: #4176e6; }
+div:has(> .ds-tab) { background: transparent !important; box-shadow: none !important; padding: 0 !important; }
+
+[data-theme="dark"] div:has(> .ds-tab),
+[data-theme="dark"] div:has(.ds-tab) { background-color: transparent !important; }

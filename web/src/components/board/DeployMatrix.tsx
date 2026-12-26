@@ -24,6 +24,16 @@ export function DeployMatrix({ cells }: { cells: MatrixCell[] }) {
     const badB = cells.some((c) => c.project === b && rank(c) === 0) ? 0 : 1;
     return badA - badB || a.localeCompare(b);
   });
+  const checkedLabel = (iso?: string) => {
+    if (!iso) return '';
+    const t = new Date(iso).getTime();
+    if (Number.isNaN(t)) return '';
+    const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
+    if (mins < 1) return '刚刚探测';
+    if (mins < 60) return `${mins} 分钟前探测`;
+    if (mins < 1440) return `${Math.round(mins / 60)} 小时前探测`;
+    return `${Math.round(mins / 1440)} 天前探测`;
+  };
 
   const counts = {
     healthy: cells.filter((c) => c.status === 'healthy').length,
@@ -94,6 +104,7 @@ export function DeployMatrix({ cells }: { cells: MatrixCell[] }) {
                     <span>磁盘 {cell.diskUsedPct}%</span>
                   </>
                 )}
+                {cell.checkedAt && <span>{checkedLabel(cell.checkedAt)}</span>}
                 {cell.weakVerify && <span className="rounded-[4px] bg-[#d4a017]/20 px-1 text-[#d4a017]">弱验证</span>}
                 {cell.tags?.map((t) => (
                   <span key={t} className="rounded-full bg-[var(--bg-soft)] px-1.5 py-0.5">

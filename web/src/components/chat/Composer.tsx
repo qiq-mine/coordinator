@@ -31,7 +31,7 @@ export function Composer({ onSend, disabled, sending = false }: ComposerProps) {
 
   return (
     <form onSubmit={handleSubmit} className="border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-      <div className="flex items-end gap-2 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-card)] p-2">
+      <div className="ds-glass-composer flex items-end gap-2 p-2.5 pl-4">
         <textarea
           ref={inputRef}
           value={text}
@@ -43,11 +43,18 @@ export function Composer({ onSend, disabled, sending = false }: ComposerProps) {
             }
           }}
           rows={2}
-          placeholder="输入指令，例如：「发布 portal 到 v1.2.3」或「批准 plan-xxxx」…"
+          placeholder="输入指令，例如：「发布 portal 到 v1.2.3」…（⌘K 聚焦，Enter 发送）"
           className="flex-1 resize-none bg-transparent px-2 py-1 text-sm text-[var(--text-ink)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
-        <button type="submit" disabled={disabled || !text.trim()} className="btn-coral shrink-0 px-4 py-2 text-sm" aria-busy={sending}>
-          {sending ? '发送中' : '发送'}
+        <button
+          type="submit"
+          disabled={disabled || !text.trim()}
+          className="ds-send shrink-0"
+          aria-busy={sending}
+          aria-label={sending ? '发送中' : '发送'}
+          title={sending ? '发送中' : '发送（Enter）'}
+        >
+          {sending ? '…' : '↑'}
         </button>
       </div>
     </form>

@@ -94,6 +94,28 @@ func TestKnowledge_AppendScrubAndReadRecent(t *testing.T) {
 	}
 }
 
+func TestKnowledge_RejectsLowQualityEntries(t *testing.T) {
+	repo, bare := setupGitRepo(t)
+	st := NewStore(repo, redact.NewScrubber())
+	ctx := context.Background()
+	before := commitCount(t, bare)
+
+	for _, text := range []string{"太短", "不知道", "诊断结论：无法判断", "aaaaaaaaaaaa"} {
+		if err := st.Append(ctx, ScopeProjects, "portal", text, "diag"); err == nil {
+			t.Fatalf("expected quality rejection for %q", text)
+		}
+	}
+	if err := st.Append(ctx, ScopeProjects, "portal", "gz-prod-1 发布后 healthz 返回 503，回滚后恢复", "diag"); err != nil {
+		t.Fatalf("expected concrete diagnosis to pass: %v", err)
+	}
+	if got := commitCount(t, bare); got != before && got != "2" {
+		// init + 1 successful append
+		if got != "2" {
+			t.Fatalf("expected only the valid append to commit, got %s (before %s)", got, before)
+		}
+	}
+}
+
 func TestKnowledge_ExecutorHooks_NormalSuccessDoesNotCommit(t *testing.T) {
 	repo, bare := setupGitRepo(t)
 	st := NewStore(repo, redact.NewScrubber())
@@ -130,12 +152,12 @@ func TestKnowledge_FormatContext_EnforcesCaps(t *testing.T) {
 	ctx := context.Background()
 
 	for i := 1; i <= 18; i++ {
-		if err := st.Append(ctx, ScopeProjects, "portal", "proj-note", "manual"); err != nil {
+		if err := st.Append(ctx, ScopeProjects, "portal", "proj-note 发布前先核对健康检查", "manual"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 1; i <= 12; i++ {
-		if err := st.Append(ctx, ScopeServers, "gz-prod-1", "srv-note", "manual"); err != nil {
+		if err := st.Append(ctx, ScopeServers, "gz-prod-1", "srv-note 磁盘水位需要观察", "manual"); err != nil {
 			t.Fatal(err)
 		}
 	}

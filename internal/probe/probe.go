@@ -151,7 +151,7 @@ func buildProbeScript(cell inventory.CellView) string {
 	b.WriteString("echo '---HEALTH---'\n")
 	if healthURL != "" {
 		qURL := "'" + strings.ReplaceAll(healthURL, "'", `'\''`) + "'"
-		fmt.Fprintf(&b, "curl -fsS -o /dev/null -w '%%{http_code}' --max-time 10 %s 2>/dev/null || echo 0\n", qURL)
+		fmt.Fprintf(&b, "curl -fsS -o /dev/null -w '%%{http_code}\\n' --max-time 10 %s 2>/dev/null || echo 0\n", qURL)
 	} else if port > 0 {
 		fmt.Fprintf(&b, "(ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -q ':%d ' && echo PORT_UP || echo PORT_DOWN\n", port)
 	} else {
@@ -231,9 +231,13 @@ func splitSections(raw string) map[string]string {
 	}
 	for _, line := range strings.Split(raw, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "---") && strings.HasSuffix(trimmed, "---") && len(trimmed) > 6 {
+		if name, rest, ok := splitSectionMarker(trimmed); ok {
+			if rest != "" && cur != "" {
+				buf.WriteString(rest)
+				buf.WriteByte('\n')
+			}
 			flush()
-			cur = strings.TrimSuffix(strings.TrimPrefix(trimmed, "---"), "---")
+			cur = name
 			continue
 		}
 		if cur != "" {
@@ -243,6 +247,23 @@ func splitSections(raw string) map[string]string {
 	}
 	flush()
 	return out
+}
+
+// splitSectionMarker 识别探测分段标记。兼容 curl -w 无尾换行时把状态码粘在下一段标记前的情况，
+// 例如 "200---RELEASES---"：前缀写入当前段，标记本身开启新段。
+func splitSectionMarker(trimmed string) (name, rest string, ok bool) {
+	if strings.HasPrefix(trimmed, "---") && strings.HasSuffix(trimmed, "---") && len(trimmed) > 6 {
+		return strings.TrimSuffix(strings.TrimPrefix(trimmed, "---"), "---"), "", true
+	}
+	idx := strings.Index(trimmed, "---")
+	if idx <= 0 {
+		return "", "", false
+	}
+	marker := trimmed[idx:]
+	if strings.HasPrefix(marker, "---") && strings.HasSuffix(marker, "---") && len(marker) > 6 && !strings.Contains(marker[3:len(marker)-3], "-") {
+		return strings.TrimSuffix(strings.TrimPrefix(marker, "---"), "---"), strings.TrimSpace(trimmed[:idx]), true
+	}
+	return "", "", false
 }
 
 func firstNonEmptyLine(s string) string {

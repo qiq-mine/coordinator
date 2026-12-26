@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,6 +79,52 @@ PORT_UP
 		r := p.ProbeCell(context.Background(), cell)
 		if !r.WeakVerify || r.Status != StatusHealthy || r.Version != StatusUnknown {
 			t.Fatalf("unexpected weak report: %+v", r)
+		}
+	})
+
+	t.Run("linux curl status glued to RELEASES marker still healthy", func(t *testing.T) {
+		p := NewProber(fakeProvider{ch: fakeChannel{out: "---VERSION---\nv1.2.3\n---DISK---\n40\n---SERVICE---\nactive\n---HEALTH---\n200---RELEASES---\nv1.2.2\nv1.2.3\n"}}, 5*time.Second)
+		cell := inventory.CellView{
+			Key:        inventory.CellKey{Project: "portal", Server: "gz-1"},
+			Project:    inventory.Project{Name: "portal", HealthURL: "http://127.0.0.1:8080/healthz"},
+			Server:     inventory.Server{Name: "gz-1", OS: "linux"},
+			Deployment: inventory.Deployment{Project: "portal", Server: "gz-1", Dir: "/srv/portal", Port: 8080, Service: "portal"},
+		}
+		r := p.ProbeCell(context.Background(), cell)
+		if r.Status != StatusHealthy || r.WeakVerify {
+			t.Fatalf("glued curl output should still parse healthy, got %+v", r)
+		}
+		if len(r.Releases) != 2 {
+			t.Fatalf("RELEASES section swallowed, got %v", r.Releases)
+		}
+	})
+
+	t.Run("linux curl status glued and unhealthy", func(t *testing.T) {
+		p := NewProber(fakeProvider{ch: fakeChannel{out: "---VERSION---\nv1.2.3\n---DISK---\n40\n---SERVICE---\nactive\n---HEALTH---\n503---RELEASES---\nv1.2.3\n"}}, 5*time.Second)
+		cell := inventory.CellView{
+			Key:        inventory.CellKey{Project: "portal", Server: "gz-1"},
+			Project:    inventory.Project{Name: "portal", HealthURL: "http://127.0.0.1:8080/healthz"},
+			Server:     inventory.Server{Name: "gz-1", OS: "linux"},
+			Deployment: inventory.Deployment{Project: "portal", Server: "gz-1", Dir: "/srv/portal"},
+		}
+		r := p.ProbeCell(context.Background(), cell)
+		if r.Status != StatusUnhealthy {
+			t.Fatalf("expected unhealthy for 503, got %+v", r)
+		}
+		if len(r.Releases) != 1 || r.Releases[0] != "v1.2.3" {
+			t.Fatalf("expected releases preserved, got %v", r.Releases)
+		}
+	})
+
+	t.Run("linux probe script writes newline after http_code", func(t *testing.T) {
+		cell := inventory.CellView{
+			Project:    inventory.Project{Name: "portal", HealthURL: "http://127.0.0.1:8080/healthz"},
+			Server:     inventory.Server{Name: "gz-1", OS: "linux"},
+			Deployment: inventory.Deployment{Dir: "/srv/portal"},
+		}
+		script := buildProbeScript(cell)
+		if !strings.Contains(script, `%{http_code}\n`) {
+			t.Fatalf("linux health curl must emit trailing newline, script:\n%s", script)
 		}
 	})
 

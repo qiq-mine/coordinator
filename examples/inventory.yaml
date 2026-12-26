@@ -84,6 +84,7 @@ deployments:
     dir: /srv/api
     port: 9000
     service: api
+    healthUrl: http://127.0.0.1:9000/healthz
   - project: api
     server: hk-ext-1
     dir: /srv/api

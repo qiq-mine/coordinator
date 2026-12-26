@@ -94,6 +94,11 @@ deployments:
 			wantErr: "keepReleases",
 		},
 		{
+			name:    "deployment healthUrl must be http",
+			yaml:    validYAML + "    healthUrl: file:///etc/passwd\n",
+			wantErr: "healthUrl",
+		},
+		{
 			name:    "observed field forbidden",
 			yaml:    validYAML + "    observed:\n      version: v1\n",
 			wantErr: "观测数据不在清单里",

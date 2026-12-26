@@ -155,6 +155,7 @@ deployments:
     service: portal
     tags: [正式]                 # 可选；默认继承 server.tags，用于同机混合部署（一灰度一正式）
     keepReleases: 3              # 可选；目标机保留的版本目录数，默认 3
+    healthUrl: http://127.0.0.1:8080/healthz   # 可选；覆盖项目级 healthUrl，用于同项目不同端口
 ```
 
 - **观测数据不在这里**：版本、健康、磁盘、服务状态、检查时间由探测写入 `coordinator.db` 的 `observations` 表（`status`：healthy | unhealthy | unreachable | unknown），看板和计划依据都从数据库读。

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/plan"
 	"github.com/qiq-mine/coordinator/internal/runbook"
 )
@@ -151,7 +152,20 @@ func (r *Runtime) annotateWeakVerify(intent plan.Intent) plan.Intent {
 		if p.Name != intent.Project {
 			continue
 		}
-		if strings.TrimSpace(p.HealthURL) == "" {
+		weak := strings.TrimSpace(p.HealthURL) == ""
+		if inv := r.inv.Current(); inv != nil {
+			for _, d := range inv.Deployments {
+				if d.Project != p.Name {
+					continue
+				}
+				if inventory.CellHealthURL(d, p) == "" {
+					weak = true
+					break
+				}
+				weak = false
+			}
+		}
+		if weak {
 			found := false
 			for _, u := range intent.Uncertainties {
 				if strings.Contains(u, "验证依据较弱") {

@@ -770,7 +770,20 @@ func parseChatPlanAction(raw string) (chatPlanAction, bool) {
 		return chatPlanAction{}, false
 	}
 	if act.Action != "plan" && act.Action != "revise" {
-		return chatPlanAction{}, false
+		// 模型有时直接返回完整意图 JSON，没有外包 action 字段。
+		var intent plan.Intent
+		if err := json.Unmarshal([]byte(candidate), &intent); err != nil {
+			return chatPlanAction{}, false
+		}
+		if intent.Project == "" || len(intent.Waves) == 0 {
+			return chatPlanAction{}, false
+		}
+		act = chatPlanAction{
+			Action:  "plan",
+			Project: intent.Project,
+			Version: intent.Version,
+			Intent:  intent,
+		}
 	}
 	if act.Project == "" {
 		act.Project = act.Intent.Project

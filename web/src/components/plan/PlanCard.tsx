@@ -205,7 +205,7 @@ export function PlanCard({
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
                 placeholder="一句话修改计划或填写驳回理由…"
-                className="min-w-[180px] flex-1 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs outline-none focus:border-[#cc785c]"
+                className="min-w-[180px] flex-1 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs outline-none focus:border-[#4176e6]"
               />
               {onReviseRequest && noteInput.trim() && (
                 <button
@@ -234,7 +234,7 @@ export function PlanCard({
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
                 placeholder="填写人工处理闭环备注…"
-                className="flex-1 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs outline-none focus:border-[#cc785c]"
+                className="flex-1 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs outline-none focus:border-[#4176e6]"
               />
               <button
                 type="button"

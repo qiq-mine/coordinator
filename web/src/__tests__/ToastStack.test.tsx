@@ -20,5 +20,9 @@ describe('ToastStack', () => {
     expect(text).toContain('计划已批准');
     expect(text).toContain('操作失败');
     expect(text).toContain('需要操作口令');
+    const paths = [...(host.shadowRoot?.querySelectorAll('path') ?? [])].map((node) => node.getAttribute('d') ?? '');
+    expect(paths.some((d) => d.includes('M8 12.5l2.5 2.5'))).toBe(true);
+    expect(paths.some((d) => d.includes('M12 9v5'))).toBe(true);
+    expect(paths.some((d) => d.includes('M12 11v5'))).toBe(true);
   });
 });

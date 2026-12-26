@@ -3,10 +3,11 @@
   const tag = 'motion-toast-stack';
   if (customElements.get(tag)) return;
 
+  const RING = 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18';
   const ICONS = {
-    success: 'M5 12l4 4 10-10',
-    error: 'M12 4q2-4 4 0l7 13q1 3-2 3H3q-3 0-2-3z',
-    info: 'M12 8h.01M11 12h1v5h1',
+    success: RING + 'M8 12.5l2.5 2.5 5.5-6',
+    error: 'M12 3.5 21 19.5H3L12 3.5zM12 9v5m0 3h.01',
+    info: RING + 'M12 11v5m0-8h.01',
   };
 
   class ToastStack extends HTMLElement {
@@ -60,7 +61,7 @@
           animation: show .28s ease both;
         }
         .ico {
-          width:22px; height:22px; border-radius:8px; display:grid; place-items:center; flex:none;
+          width:24px; height:24px; border-radius:8px; display:grid; place-items:center; flex:none;
         }
         strong { display:block; font:500 13px/1.3 Inter, sans-serif; }
         span { display:block; margin-top:2px; font:400 12px/1.4 Inter, sans-serif; color:${muted}; }
@@ -83,7 +84,7 @@
         card.className = 'card';
         card.dataset.kind = kind;
         card.innerHTML = `<div class="ico" style="background:${tint}22;color:${tint}">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="${ICONS[kind]}"/></svg>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICONS[kind]}"/></svg>
           </div>
           <div><strong></strong><span></span></div>
           <button type="button" aria-label="关闭通知">×</button>`;

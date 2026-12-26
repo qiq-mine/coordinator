@@ -9,7 +9,7 @@ interface AppShellProps {
   children: ReactNode;
 }
 
-/** Anthropic 风格星芒径向标识（遵循 DESIGN.md）。 */
+/** 品牌标识。 */
 function SpikeMark() {
   return (
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -49,10 +49,10 @@ export function AppShell({
         </div>
 
         <div className="flex items-center gap-2">
-          <button type="button" onClick={onToggleTheme} className="btn-hairline px-3 py-1.5 text-xs">
-            {theme === 'light' ? '深色控制台' : '暖米色画布'}
+          <button type="button" onClick={onToggleTheme} className="ds-pill px-3.5 py-1.5 text-xs">
+            {theme === 'light' ? '深色控制台' : '浅色画布'}
           </button>
-          <button type="button" onClick={onOpenTokenModal} className="btn-hairline px-3 py-1.5 text-xs">
+          <button type="button" onClick={onOpenTokenModal} className="ds-pill px-3.5 py-1.5 text-xs">
             {hasToken ? '口令已设置' : '设置操作口令'}
           </button>
         </div>

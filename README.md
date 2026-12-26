@@ -129,4 +129,4 @@ SQLite 使用 WAL。备份前可 `systemctl stop coordinator`，或在停写后�
 | SSH 主机指纹变化 | 机器重装后，用口令调用重置 known_hosts 接口 |
 | 服务起不来 | `journalctl -u coordinator -e`；确认数据目录可写、git 可用 |
 
-V6 模型实测脚本：`go run ./spikes/v6_model_check`。未配置模型环境变量时会明确失败。真实内网验收项见 issue 与 `spikes/README.md`。
+V6 模型实测脚本：`go run ./spikes/v6_model_check`。脚本先连续 10 次检查工具调用，再检查结构化意图与手册起草；未配置模型环境变量时会明确失败。真实内网验收项见 issue 与 `spikes/README.md`。

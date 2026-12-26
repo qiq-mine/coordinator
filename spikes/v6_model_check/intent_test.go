@@ -89,6 +89,19 @@ func TestRun_TenIntentsThenRunbookDraft(t *testing.T) {
 		if strings.Contains(string(body), "sk-should-not-appear") {
 			t.Error("request body leaked API key")
 		}
+		if strings.Contains(string(body), `"tools"`) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{
+						"content": "",
+						"tool_calls": []map[string]any{
+							{"id": "call-1", "type": "function", "function": map[string]string{"name": "read_inventory", "arguments": "{}"}},
+						},
+					}},
+				},
+			})
+			return
+		}
 		content := validIntentJSON
 		if strings.Contains(string(body), "只读探测结果") {
 			content = string(raw)
@@ -111,8 +124,8 @@ func TestRun_TenIntentsThenRunbookDraft(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected success exit 0, got %d stderr=%s", code, stderr.String())
 	}
-	if calls != 11 {
-		t.Fatalf("model calls = %d, want 11 (10 intents + 1 runbook)", calls)
+	if calls != 21 {
+		t.Fatalf("model calls = %d, want 21 (10 tool calls + 10 intents + 1 runbook)", calls)
 	}
 	if strings.Contains(stderr.String(), "sk-should-not-appear") {
 		t.Fatal("stderr leaked API key")

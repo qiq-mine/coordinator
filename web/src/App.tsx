@@ -198,6 +198,19 @@ export function App() {
     }
   };
 
+  const handleReloadInventory = async () => {
+    setBusy(true);
+    try {
+      const res = await api.reloadInventory();
+      await refresh();
+      pushToast('success', '清单已重载', `${res.servers} 台机器 · ${res.deployments} 个格子`);
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handlePlanSuggestion = async (id: string) => {
     setBusy(true);
     try {
@@ -223,6 +236,7 @@ export function App() {
       onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
       hasToken={hasToken}
       onOpenTokenModal={() => setTokenModalOpen(true)}
+      onReloadInventory={() => void handleReloadInventory()}
       activeCount={Object.keys(activeProjects).length}
     >
       <div className="grid h-full min-h-0 grid-cols-1 lg:grid-cols-12">

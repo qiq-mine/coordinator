@@ -40,6 +40,17 @@ func (m *Manager) Load(ctx context.Context) (*Inventory, error) {
 	return inv, nil
 }
 
+// Reload 先拉取远端清单仓库（若配置了 remote），再重新解析 inventory.yaml。
+// 部署手册按文件现读，重载后下一次 Load 即生效。
+func (m *Manager) Reload(ctx context.Context) (*Inventory, error) {
+	if m.repo != nil && m.repo.HasRemote() {
+		if err := m.repo.Pull(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return m.Load(ctx)
+}
+
 // Current 返回最近一次加载的清单副本指针。
 func (m *Manager) Current() *Inventory {
 	m.mu.RLock()

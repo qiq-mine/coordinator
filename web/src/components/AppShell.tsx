@@ -5,6 +5,7 @@ interface AppShellProps {
   onToggleTheme: () => void;
   hasToken: boolean;
   onOpenTokenModal: () => void;
+  onReloadInventory?: () => void;
   activeCount: number;
   children: ReactNode;
 }
@@ -28,6 +29,7 @@ export function AppShell({
   onToggleTheme,
   hasToken,
   onOpenTokenModal,
+  onReloadInventory,
   activeCount,
   children,
 }: AppShellProps) {
@@ -55,6 +57,11 @@ export function AppShell({
           <button type="button" onClick={onOpenTokenModal} className="ds-pill px-3.5 py-1.5 text-xs">
             {hasToken ? '口令已设置' : '设置操作口令'}
           </button>
+          {onReloadInventory && (
+            <button type="button" onClick={onReloadInventory} className="ds-pill px-3.5 py-1.5 text-xs">
+              重载清单
+            </button>
+          )}
         </div>
       </header>
 

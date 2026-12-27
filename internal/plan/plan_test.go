@@ -158,6 +158,15 @@ func TestValidate_Rules(t *testing.T) {
 		t.Error("expected error when missing healthUrl lacks weak verify uncertainty")
 	}
 
+	invOverride, pOverride := sampleInvAndPlan(now)
+	invOverride.Projects[0].HealthURL = ""
+	for i := range invOverride.Deployments {
+		invOverride.Deployments[i].HealthURL = "http://127.0.0.1:18080/healthz"
+	}
+	if errs := Validate(pOverride, invOverride, depHealthy, now); len(errs) != 0 {
+		t.Errorf("deployment healthUrl override should satisfy health check requirement, got %v", errs)
+	}
+
 	// 4. 不可逆步骤无失败处理
 	_, pIrr := sampleInvAndPlan(now)
 	pIrr.Waves[0].Targets[0].Deploy[0].Irreversible = true
@@ -170,6 +179,30 @@ func TestValidate_Rules(t *testing.T) {
 	pOld.Basis[0].CheckedAt = now.Add(-15 * time.Minute)
 	if errs := Validate(pOld, inv, depHealthy, now); len(errs) == 0 {
 		t.Error("expected error when basis is stale")
+	}
+
+	_, pUnreach := sampleInvAndPlan(now)
+	pUnreach.Basis[0].Status = probe.StatusUnreachable
+	pUnreach.Basis[0].Version = probe.StatusUnknown
+	if errs := Validate(pUnreach, inv, depHealthy, now); len(errs) == 0 {
+		t.Error("expected error when basis is unreachable or version unknown")
+	}
+
+	// 5b. untouched 与 waves 重叠必须硬拦
+	_, pTouch := sampleInvAndPlan(now)
+	pTouch.Untouched = []UntouchedItem{{Cell: inventory.CellKey{Project: "portal", Server: "gz-1"}, Reason: "按人工要求不动"}}
+	if errs := Validate(pTouch, inv, depHealthy, now); len(errs) == 0 {
+		t.Error("expected error when untouched cell also appears in waves")
+	} else {
+		found := false
+		for _, e := range errs {
+			if e.Field == "untouched" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("expected untouched overlap error, got %v", errs)
+		}
 	}
 
 	// 6. 灰度不在第一波

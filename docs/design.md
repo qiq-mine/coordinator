@@ -155,6 +155,7 @@ deployments:
     service: portal
     tags: [正式]                 # 可选；默认继承 server.tags，用于同机混合部署（一灰度一正式）
     keepReleases: 3              # 可选；目标机保留的版本目录数，默认 3
+    healthUrl: http://127.0.0.1:8080/healthz   # 可选；覆盖项目级 healthUrl，用于同项目不同端口
 ```
 
 - **观测数据不在这里**：版本、健康、磁盘、服务状态、检查时间由探测写入 `coordinator.db` 的 `observations` 表（`status`：healthy | unhealthy | unreachable | unknown），看板和计划依据都从数据库读。
@@ -469,11 +470,11 @@ type Investigator interface {
   - Linux：`( 命令 ) 2>&1; echo "__COORDINATOR_RC_<nonce>__=$?"`
   - Windows：PowerShell 脚本以 **UTF-16LE Base64** 经 `-EncodedCommand` 传入；脚本内强制 `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` 与 `$ErrorActionPreference = 'Stop'`，同时捕获原生命令 `$LASTEXITCODE` 和 PowerShell cmdlet 异常，统一在 `finally` 中输出 nonce 退出码。大输出做流式截断（避免 OOM）。
 - **SSH**：`golang.org/x/crypto/ssh`，私钥或密码来自凭据引用；配置连接超时与 keepalive。采用 TOFU 记录主机指纹到 `coordinator.db` 的 `known_hosts` 表，指纹变化立即拒绝连接；机器重装后通过受口令保护的接口重置该主机指纹。
-- **opencode 执行**：按 V3 确认的服务端版本与鉴权方式，创建会话并调用会话的 shell 接口执行包装命令（不经过模型），解析带 nonce 的退出码。记录 `sessionID`；若 HTTP 调用超时，主动调用 abort/interrupt 接口（若该版本支持）并在日志中标注，降低“远端进程仍在跑却开始回滚”的竞态风险。
+- **opencode 执行**：锁定 opencode **2.6.7** 的 v2 API。创建 `POST /api/session`，再 `POST /api/session/:id/shell` 执行包装命令（不经过模型）；该请求阻塞到命令结束并返回 204，输出从 `GET /api/session/:id/message` 读取后解析 nonce 退出码。记录 `sessionID`。若 HTTP 调用超时，先根据会话消息找到 `shellID` 并 `DELETE /api/shell/:id` 杀掉远端进程（实测 `POST .../interrupt` 不能停止后台 shell），降低“远端进程仍在跑却开始回滚”的竞态风险。
 - **现场只读排查（`Investigator`）**：
   - 接口先行解耦，支持通过环境变量 `COORDINATOR_INVESTIGATE_MODE=opencode|allowlist|disabled` 切换，**默认 `allowlist`**。
   - **安全警示**：OpenCode 的 `plan` 模式主要是提示词与默认 edit 限制，并非完整 OS 级沙箱；`opencode.json` 的 bash allowlist 对重定向（`>`、`>>`）、命令替换（`$()`）、`find -delete`、`sed -i` 等存在已知绕过风险。因此：
-    1. 若使用 `opencode` 模式，目标机必须以受限只读 OS 用户运行排查服务，协调端客户端遇到未预期的 `permission` 请求一律自动 `deny` 并记录，排查完成后清理临时会话；
+    1. 若使用 `opencode` 模式，目标机必须声明 `access.readOnlyAccount: true` 并以受限只读 OS 用户运行排查服务；未声明时协调端拒绝启用该模式。客户端遇到未预期的 `permission` 请求一律自动拒绝并记录，排查完成后清理临时会话。模拟实测表明 plan 模式本身不能拦住重定向与 `find -delete`，因此默认保持 `allowlist`；
     2. **默认模式**：`allowlist` 模式由协调端程序硬校验只读命令白名单（拒绝 `;`、`&&`、`||`、`>`、`>>`、`$()`、反引号及危险参数），通过执行通道逐条发送并汇总脱敏证据（验证项 V4）。
 - **选择规则**：按服务器的 `access.type` 选择通道；计划步骤本身不含通道信息。
 
@@ -545,7 +546,7 @@ type Investigator interface {
   - 巡检间隔（默认 `30m`）、单步默认超时（`5m`）、看门狗最小阈值（`5m`）、回滚超时（`5m`）；
   - `COORDINATOR_INVESTIGATE_MODE`（`opencode | allowlist | disabled`）；
   - 各通道凭据变量。
-- **无模型 / 模型宕机降级**：看板、手动探测、巡检基础告警、已批准计划的回滚仍正常工作；验证判定遇到模型不可用一律兜底 `doubt` 并停下。
+- **无模型 / 模型宕机降级**：看板、手动探测、巡检基础告警、已批准计划的回滚仍正常工作；验证判定遇到模型不可用一律兜底 `doubt` 并停下。无模型时发布不能成功，因为 verify 无法得到 `pass`。
 - **优雅停机**：收到 SIGTERM/SIGINT 时停收新请求、等待当前 DB/git 写入结束、通知运行中执行器安全中止并置 `halted`。
 - **自身发布**：第一阶段手动更新；稳定后再考虑纳入清单。
 
@@ -557,8 +558,8 @@ type Investigator interface {
 | --- | --- | --- |
 | V1 | *（非阻塞，主路径已改为 React 内联确定性 `<PlanCard />` 按钮与 `approve_plan` 工具）* 仅作备选了解 ADK Go `RequireConfirmation` 行为 | 直接采用对话流内联确定性计划卡片 + 持久化 `ApprovePlan` |
 | V2 | *（非阻塞，主路径已定为纯 Go 状态机）* 仅作备选了解 `workflow.DynamicNode` 行为 | 直接采用纯 Go 状态机编排执行器，仅判定与诊断调智能体 |
-| V3 | 内部机 opencode 实际版本、`/session` 与 `/session/:id/shell` / abort 路径、返回格式与鉴权（`OPENCODE_SERVER_PASSWORD`） | 按实际版本写适配代码；必要时统一升级并锁版本 |
-| V4 | opencode `plan` 模式 + `opencode.json` 能否拦截：`edit`/`write`、`cat /etc/hostname > /tmp/pwn`、`echo $(touch /tmp/pwn)`、`find /tmp -name pwn -delete`、`sed -i` | 默认启用 `allowlist` 退路：由程序硬校验白名单只读命令，经执行通道逐条执行 |
+| V3 | 内部机 opencode 实际版本与 v2 API：`POST /api/session`、`POST /api/session/:id/shell`（阻塞至结束并返回 204，输出经 `GET /api/session/:id/message`）、超时后 `DELETE /api/shell/:id`（`interrupt` 不能杀掉后台 shell）、鉴权 `OPENCODE_SERVER_PASSWORD`。目标版本锁定 **2.6.7** | 内部机统一升级并锁定 2.6.7；1.x 旧路径不再兼容 |
+| V4 | opencode `plan` 模式 + `opencode.json` 能否拦截：`edit`/`write`、`cat /etc/hostname > /tmp/pwn`、`echo $(touch /tmp/pwn)`、`find /tmp -name pwn -delete`、`sed -i`。模拟实测：1.19.6 与 v2.5.1 均出现重定向/`find -delete` 等未拦截执行 | 维持默认 `allowlist`；`opencode` 模式仅在只读账号已声明且五条逃逸重测全拦后启用，未确认只读账号时拒绝启用 |
 | V5 | *（已移除：前端已定为 React 19 + HeroUI v3，不引入 A2UI）* | — |
 | V6 | **（阻断，第一个做）** 选定模型在 `openaimodel` Chat Completions 下工具调用与 `ResponseSchema` 连续 10 次稳定性；能否根据只读探测起草可用的部署手册 | 换模型；规划已拆为结构化意图 + 程序渲染，本身已显著降低模型负担 |
 | V7 | 每台内部机能否通过 HTTP 访问 GitLab、协调端或其他内网存储；Windows 内部机能否出网、代理怎么配；现有 Jenkins 是怎么把文件送进内部机的 | 小文件经通道 base64 兜底；大文件必须先打通一条内网拉取路径，否则该机器暂不纳入产物分发，只能用现场构建兜底 |

@@ -52,6 +52,36 @@ func NewStore(repo *inventory.GitRepo, scrubber *redact.Scrubber) *Store {
 	}
 }
 
+// CheckQuality 拒绝过短、套话或缺少具体事实的经验文本，避免低质量诊断污染清单仓。
+func CheckQuality(text string) error {
+	clean := strings.TrimSpace(text)
+	if clean == "" {
+		return fmt.Errorf("knowledge entry text is empty")
+	}
+	runes := []rune(clean)
+	if len(runes) < 12 {
+		return fmt.Errorf("knowledge entry too short")
+	}
+	lower := strings.ToLower(clean)
+	for _, bad := range []string{"不知道", "无法判断", "随便", "测试一下", "asdf", "lorem ipsum", "todo", "placeholder"} {
+		if lower == bad || strings.TrimPrefix(lower, "诊断结论：") == bad {
+			return fmt.Errorf("knowledge entry looks like placeholder text")
+		}
+	}
+	uniq := map[rune]struct{}{}
+	letters := 0
+	for _, r := range runes {
+		uniq[r] = struct{}{}
+		if r > 32 {
+			letters++
+		}
+	}
+	if letters > 0 && len(uniq) < 4 {
+		return fmt.Errorf("knowledge entry lacks distinct content")
+	}
+	return nil
+}
+
 func validateTarget(scope, name string) (string, error) {
 	switch scope {
 	case ScopeProjects, ScopeServers:
@@ -76,8 +106,8 @@ func (s *Store) Append(ctx context.Context, scope, name, text, source string) er
 	}
 	cleanText := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", " "), "\n", " "))
 	cleanText = s.scrubber.Scrub(cleanText)
-	if cleanText == "" {
-		return fmt.Errorf("knowledge entry text is empty")
+	if err := CheckQuality(cleanText); err != nil {
+		return err
 	}
 	source = strings.TrimSpace(source)
 	if source == "" {

@@ -53,8 +53,12 @@ func (r *Registry) InvestigatorForServer(srv inventory.Server) (Investigator, er
 	case "disabled":
 		return DisabledInvestigator{}, nil
 	case "opencode":
-		// 仅当显式配置 COORDINATOR_INVESTIGATE_MODE=opencode 且目标机满足只读账号前置条件时切换为 OpencodeInvestigator。
-		if srv.Access.Type == "opencode" && srv.Access.ReadOnlyAccount {
+		// 仅当显式配置 COORDINATOR_INVESTIGATE_MODE=opencode 且目标机声明只读账号时启用。
+		// 未确认只读账号时拒绝启用，禁止静默回落到 allowlist 假装已开启 opencode 排查。
+		if srv.Access.Type == "opencode" {
+			if !srv.Access.ReadOnlyAccount {
+				return nil, fmt.Errorf("%w (server=%s)", ErrReadOnlyAccountRequired, srv.Name)
+			}
 			secret, err := r.creds.Resolve(srv.Access.Credential)
 			if err != nil {
 				return nil, err

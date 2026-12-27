@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func TestWrapAndParseExitCode(t *testing.T) {
 
 	t.Run("linux wrapper format", func(t *testing.T) {
 		w := WrapLinux("echo hi", nonce)
-		if !strings.Contains(w, ExitMarker(nonce)+"$?") {
+		if !strings.Contains(w, ExitMarker(nonce)+"$rc") || !strings.Contains(w, LinuxPIDFile(nonce)) {
 			t.Errorf("unexpected linux wrapper: %s", w)
 		}
 	})
@@ -188,6 +189,130 @@ func startMockSSHServer(t *testing.T, expectedPass string) (addr string, closeFn
 	return ln.Addr().String(), func() { _ = ln.Close() }
 }
 
+func TestSSHChannel_DisconnectKillsRemoteCommand(t *testing.T) {
+	var mu sync.Mutex
+	var killSeen bool
+	started := make(chan struct{})
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == "ssh-secret-123" {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("bad password")
+		},
+	}
+	cfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+				if err != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					if ch.ChannelType() != "session" {
+						_ = ch.Reject(ssh.UnknownChannelType, "only session")
+						continue
+					}
+					sc, sreqs, err := ch.Accept()
+					if err != nil {
+						continue
+					}
+					go func() {
+						defer sc.Close()
+						for r := range sreqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							cmd := string(r.Payload[4:])
+							_ = r.Reply(true, nil)
+							if strings.Contains(cmd, "kill -9") {
+								mu.Lock()
+								killSeen = true
+								mu.Unlock()
+								_, _ = sc.Write([]byte(ExitMarker("deadbeefdeadbeef") + "0\n"))
+								_, _ = sc.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							}
+							close(started)
+							time.Sleep(3 * time.Second)
+							return
+						}
+					}()
+				}
+			}(conn)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
+	db, err := store.Open(filepath.Join(t.TempDir(), "ssh-kill.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ch := NewSSHChannel(inventory.Server{
+		Name:    "ext-1",
+		Address: host,
+		OS:      "linux",
+		Access:  inventory.AccessSpec{Type: "ssh", User: "deploy", Port: port, Credential: "env:TEST_SSH"},
+	}, "ssh-secret-123", NewKnownHostsStore(db), redact.NewScrubber())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_, _ = ch.Exec(ctx, "sleep 30", 5*time.Second)
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("remote command did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Exec did not return after disconnect")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		seen := killSeen
+		mu.Unlock()
+		if seen {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("expected a follow-up SSH kill after the command channel dropped")
+}
+
 func TestSSHChannel_ExecWithTOFU(t *testing.T) {
 	addr, closeFn := startMockSSHServer(t, "ssh-secret-123")
 	defer closeFn()
@@ -222,7 +347,9 @@ func TestSSHChannel_ExecWithTOFU(t *testing.T) {
 
 func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 	const pass = "oc-super-secret-password"
-	var aborted atomic.Bool
+	var killed atomic.Bool
+	var lastNonce atomic.Value
+	lastNonce.Store("")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, p, ok := r.BasicAuth()
@@ -232,20 +359,13 @@ func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 			return
 		}
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/session":
-			_, _ = w.Write([]byte(`{"id":"sess-1"}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-1/shell":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+			_, _ = w.Write([]byte(`{"data":{"id":"sess-1"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-1/shell":
 			var body struct {
 				Command string `json:"command"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			if strings.Contains(body.Command, "SLEEP") {
-				select {
-				case <-time.After(2 * time.Second):
-				case <-r.Context().Done():
-					return
-				}
-			}
 			marker := "__COORDINATOR_RC_"
 			idx := strings.Index(body.Command, marker)
 			nonce := ""
@@ -255,11 +375,34 @@ func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 					nonce = rest[:end]
 				}
 			}
-			out, _ := json.Marshal(map[string]string{"output": "ok\n" + ExitMarker(nonce) + "0\n"})
-			_, _ = w.Write(out)
-		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-1/abort":
-			aborted.Store(true)
+			lastNonce.Store(nonce)
+			if strings.Contains(body.Command, "SLEEP") {
+				select {
+				case <-time.After(2 * time.Second):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/sess-1/message":
+			nonce, _ := lastNonce.Load().(string)
+			status := "exited"
+			out := "ok\n" + ExitMarker(nonce) + "0\n"
+			if killed.Load() {
+				status = "killed"
+				out = ""
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"type": "shell", "shellID": "sh-1", "status": status, "output": map[string]string{"output": out}},
+				},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/shell/sh-1":
+			killed.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-1/interrupt":
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"interrupted":false}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -273,7 +416,6 @@ func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 		Access: inventory.AccessSpec{Type: "opencode", URL: srv.URL, Credential: "env:OC"},
 	}
 
-	// Success
 	ch := NewOpencodeChannel(server, pass, srv.Client(), scrubber)
 	res, err := ch.Exec(context.Background(), "echo ok", 5*time.Second)
 	if err != nil {
@@ -283,16 +425,14 @@ func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 		t.Fatalf("unexpected opencode result: %+v", res)
 	}
 
-	// Timeout calls abort
 	res, err = ch.Exec(context.Background(), "SLEEP", 150*time.Millisecond)
 	if err == nil || !res.TimedOut {
 		t.Fatalf("expected timeout result, got res=%+v err=%v", res, err)
 	}
-	if !aborted.Load() {
-		t.Fatal("expected opencode abort endpoint to be called on timeout")
+	if !killed.Load() {
+		t.Fatal("expected DELETE /api/shell/:id to kill the remote shell on timeout")
 	}
 
-	// Auth failure redacts password
 	badCh := NewOpencodeChannel(server, "wrong-password-123", srv.Client(), scrubber)
 	_, err = badCh.Exec(context.Background(), "echo hi", 2*time.Second)
 	if err == nil || strings.Contains(err.Error(), pass) {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/redact"
@@ -33,30 +34,36 @@ func TestOpencodeInvestigator_AutoDeniesPermission_CleansSession_ScrubsReport(t 
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/session":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"sess-ro-1"}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-ro-1/message":
+			_, _ = w.Write([]byte(`{"data":{"id":"sess-ro-1"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-ro-1/prompt":
 			w.Header().Set("Content-Type", "application/json")
-			longText := strings.Repeat("log line ok\n", 150) + "leaked=sk-1234567890abcdef"
-			resp, _ := json.Marshal(map[string]any{
-				"parts": []map[string]string{{"type": "text", "text": longText}},
-				"permissions": []map[string]string{
-					{"id": "perm-1", "permission": "edit", "resource": "/etc/passwd"},
+			_, _ = w.Write([]byte(`{"data":{"id":"msg-user","type":"user"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/sess-ro-1/permission":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "perm-1", "sessionID": "sess-ro-1", "action": "edit", "resources": []string{"/etc/passwd"}},
 				},
 			})
-			_, _ = w.Write(resp)
-		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-ro-1/permissions/perm-1":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/sess-ro-1/message":
+			longText := strings.Repeat("log line ok\n", 150) + "leaked=sk-1234567890abcdef"
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"type": "assistant", "text": longText, "time": map[string]any{"completed": 1}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-ro-1/permission/perm-1/reply":
 			var body struct {
-				Response string `json:"response"`
+				Decision string `json:"decision"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
 			deniedIDs = append(deniedIDs, "perm-1")
-			receivedDenyBody = body.Response
+			receivedDenyBody = body.Decision
 			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodDelete && r.URL.Path == "/session/sess-ro-1":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/session/sess-ro-1":
 			mu.Lock()
 			deletedIDs = append(deletedIDs, "sess-ro-1")
 			mu.Unlock()
@@ -93,11 +100,11 @@ func TestOpencodeInvestigator_AutoDeniesPermission_CleansSession_ScrubsReport(t 
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(deniedIDs) != 1 || deniedIDs[0] != "perm-1" || receivedDenyBody != "deny" {
-		t.Fatalf("expected auto-deny of perm-1 with response=deny, got ids=%v body=%q", deniedIDs, receivedDenyBody)
+	if len(deniedIDs) != 1 || deniedIDs[0] != "perm-1" || receivedDenyBody != "reject" {
+		t.Fatalf("expected auto-deny of perm-1 with decision=reject, got ids=%v body=%q", deniedIDs, receivedDenyBody)
 	}
 	if len(deletedIDs) != 1 || deletedIDs[0] != "sess-ro-1" {
-		t.Fatalf("expected session cleanup DELETE /session/sess-ro-1, got %v", deletedIDs)
+		t.Fatalf("expected session cleanup DELETE /api/session/sess-ro-1, got %v", deletedIDs)
 	}
 
 	if strings.Contains(rep.Summary, "sk-1234567890abcdef") {
@@ -160,13 +167,13 @@ func TestRegistry_InvestigatorSelection(t *testing.T) {
 		t.Fatalf("opencode mode with readOnlyAccount=true should return OpencodeInvestigator, got %T", got)
 	}
 
-	// opencode 模式 + readOnlyAccount=false -> 保持 AllowlistInvestigator
+	// opencode 模式 + readOnlyAccount=false -> 拒绝启用，禁止静默回落
 	got, err = regOC.InvestigatorForServer(noROSrv)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatalf("opencode mode without readOnlyAccount must refuse, got %T", got)
 	}
-	if _, ok := got.(*AllowlistInvestigator); !ok {
-		t.Fatalf("opencode mode without readOnlyAccount should fall back to AllowlistInvestigator, got %T", got)
+	if !errors.Is(err, ErrReadOnlyAccountRequired) {
+		t.Fatalf("expected ErrReadOnlyAccountRequired, got %v", err)
 	}
 }
 
@@ -177,30 +184,39 @@ func TestOpencodeInvestigator_AutoDeniesSubsequentEventStreamPermissions(t *test
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/session":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"sess-stream-1"}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/event":
+			_, _ = w.Write([]byte(`{"data":{"id":"sess-stream-1"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
 			w.Header().Set("Content-Type", "text/event-stream")
 			flusher, _ := w.(http.Flusher)
-			// 后续事件里发出 permission.updated 询问
-			_, _ = w.Write([]byte("data: {\"type\":\"permission.updated\",\"properties\":{\"id\":\"perm-stream-1\",\"sessionID\":\"sess-stream-1\",\"type\":\"bash\",\"resource\":\"rm -rf /\"}}\n\n"))
+			_, _ = w.Write([]byte("data: {\"type\":\"permission.asked\",\"data\":{\"id\":\"perm-stream-1\",\"sessionID\":\"sess-stream-1\",\"action\":\"bash\",\"resources\":[\"rm -rf /\"]}}\n\n"))
 			if flusher != nil {
 				flusher.Flush()
 			}
 			<-r.Context().Done()
-		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-stream-1/message":
-			// 等待 SSE 中的权限询问被自动 deny 后再返回最终响应
-			<-deniedCh
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-stream-1/prompt":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":{"id":"msg-user","type":"user"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/sess-stream-1/permission":
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/sess-stream-1/message":
+			select {
+			case <-deniedCh:
+			case <-time.After(2 * time.Second):
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"summary":"done"}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/session/sess-stream-1/permissions/perm-stream-1":
+			_, _ = w.Write([]byte(`{"data":[{"type":"assistant","text":"done","time":{"completed":1}}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-stream-1/permission/perm-stream-1/reply":
 			mu.Lock()
 			deniedIDs = append(deniedIDs, "perm-stream-1")
 			mu.Unlock()
-			deniedCh <- "perm-stream-1"
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodDelete && r.URL.Path == "/session/sess-stream-1":
+			select {
+			case deniedCh <- "perm-stream-1":
+			default:
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/session/sess-stream-1":
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)

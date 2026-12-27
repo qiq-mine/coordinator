@@ -446,6 +446,46 @@ func TestEngine_RecoverOnStartup(t *testing.T) {
 	}
 }
 
+func TestEngine_RecoverOnStartup_ReconcileAlertsVersionDrift(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.3"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-reconcile", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+		}}},
+	}, nil)
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
+		t.Fatal(err)
+	}
+	ch, cancel := eng.Events().Subscribe()
+	defer cancel()
+	if _, err := eng.RecoverOnStartup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "reconcile_alert" && strings.Contains(ev.Message, "v1.2.3") {
+				got, _ := ps.Get(context.Background(), p.ID)
+				if got.Status != plan.StatusHalted {
+					t.Fatalf("status = %s, want halted", got.Status)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("expected reconcile_alert after restart when actual version drifted")
+		}
+	}
+}
+
 func TestEngine_PreflightMismatchTriggersOnHalted(t *testing.T) {
 	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
 		// 模拟批准后人为改了线上版本：v1.2.2 -> v9.9.9
@@ -729,5 +769,130 @@ func TestEngine_DBProjectLockAcrossInstancesAndRecoveryProbe(t *testing.T) {
 	busy, err = eng2.IsProjectBusy(context.Background(), "portal")
 	if err != nil || busy {
 		t.Fatalf("expected stale DB lock cleared after recovery, got busy=%v err=%v", busy, err)
+	}
+}
+
+func TestEngine_DisposeRollbackAndContinueGate(t *testing.T) {
+	var rolledBack bool
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			rolledBack = true
+		}
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-dispose", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Dispose(context.Background(), p.ID, "rollback"); err != nil {
+		t.Fatalf("rollback dispose: %v", err)
+	}
+	if !rolledBack {
+		t.Fatal("expected dispose rollback to run locked rollback steps")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusResolved {
+		t.Fatalf("status = %s, want resolved", got.Status)
+	}
+
+	p2 := makeApprovedPlan(t, ps, "plan-dispose-continue", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := ps.SetStatus(context.Background(), p2.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Dispose(context.Background(), p2.ID, "continue"); err != nil {
+		t.Fatalf("continue with unchanged versions should resume: %v", err)
+	}
+
+	engDrift, psDrift, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.3"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+	p3 := makeApprovedPlan(t, psDrift, "plan-dispose-drift", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := psDrift.SetStatus(context.Background(), p3.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	if err := engDrift.Dispose(context.Background(), p3.ID, "continue"); err == nil {
+		t.Fatal("continue must refuse when actual versions drifted")
+	}
+}
+
+func TestEngine_RecordsInFlightStepBeforeCompletion(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "echo deploy") {
+			close(started)
+			<-release
+		}
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-inflight", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	done := make(chan error, 1)
+	go func() { done <- eng.Execute(context.Background(), p.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deploy step did not start")
+	}
+
+	runs, err := eng.ListRuns(context.Background(), p.ID)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("expected in-flight run, err=%v runs=%v", err, runs)
+	}
+	steps, err := eng.ListSteps(context.Background(), runs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, st := range steps {
+		if st.StepName == "d1" && st.Status == "started" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected started deploy step while command is in flight, got %+v", steps)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Execute: %v", err)
 	}
 }

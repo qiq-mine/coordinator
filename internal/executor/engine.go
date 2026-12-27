@@ -384,6 +384,11 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 
 			// Verify（硬门控 + 判定智能体）
 			for _, st := range target.Verify {
+				e.recordStep(context.Background(), StepRecord{
+					RunID: runID, PlanID: p.ID, WaveIndex: wave.Index, Server: target.Server,
+					Phase: "verify", StepName: st.Name, Command: st.Run, Status: "started",
+				})
+				e.publishStep(p, runID, wave.Index, target.Server, "verify", st.Name, "started", 0, "", "")
 				res, err := e.execStepRaw(watchCtx, ch, st)
 				scrubOut := e.scrubber.Scrub(res.Output)
 				status := "succeeded"
@@ -498,6 +503,19 @@ func (e *Engine) runStep(
 	st runbook.Step,
 	deployStarted bool,
 ) error {
+	e.recordStep(context.Background(), StepRecord{
+		RunID:         runID,
+		PlanID:        p.ID,
+		WaveIndex:     waveIdx,
+		Server:        server,
+		Phase:         phase,
+		StepName:      st.Name,
+		Command:       st.Run,
+		DeployStarted: deployStarted,
+		Status:        "started",
+	})
+	e.publishStep(p, runID, waveIdx, server, phase, st.Name, "started", 0, "", "")
+
 	res, err := e.execStepRaw(ctx, ch, st)
 	scrubOut := e.scrubber.Scrub(res.Output)
 	status := "succeeded"
@@ -642,6 +660,11 @@ func (e *Engine) finishRun(ctx context.Context, runID string, p *plan.Plan, stat
 		Status:  string(status),
 		Message: errMsg,
 	})
+	if status == plan.StatusHalted || status == plan.StatusFailed {
+		if latest, err := e.plans.Get(ctx, p.ID); err == nil {
+			e.publishReconcile(latest, phase, e.ReconcileVersions(ctx, latest))
+		}
+	}
 }
 
 func (e *Engine) recordStep(ctx context.Context, r StepRecord) {

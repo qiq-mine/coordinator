@@ -26,10 +26,22 @@ func ExitMarker(nonce string) string {
 	return "__COORDINATOR_RC_" + nonce + "__="
 }
 
-// WrapLinux 用 subshell + 随机 nonce 标记包装 Linux shell 命令。
+// LinuxPIDFile 返回该 nonce 对应的远端 PID 文件路径，供断线后二次连接杀进程。
+func LinuxPIDFile(nonce string) string {
+	return "/tmp/coordinator-" + nonce + ".pid"
+}
+
+// WrapLinux 用 subshell + 随机 nonce 标记包装 Linux shell 命令，并记录子进程 PID。
 func WrapLinux(cmd, nonce string) string {
 	marker := ExitMarker(nonce)
-	return fmt.Sprintf("( %s ) 2>&1; echo \"%s$?\"", cmd, marker)
+	pidFile := LinuxPIDFile(nonce)
+	return fmt.Sprintf("( %s ) & echo $! > %s; wait $!; rc=$?; rm -f %s; echo \"%s$rc\"", cmd, pidFile, pidFile, marker)
+}
+
+// LinuxKillByNonce 生成按 nonce PID 文件杀掉残留进程的命令。
+func LinuxKillByNonce(nonce string) string {
+	pidFile := LinuxPIDFile(nonce)
+	return fmt.Sprintf("if [ -f %s ]; then pid=$(cat %s); kill -9 \"$pid\" 2>/dev/null; pkill -9 -P \"$pid\" 2>/dev/null; rm -f %s; fi", pidFile, pidFile, pidFile)
 }
 
 // WrapWindows 生成经 UTF-16LE Base64 编码的 PowerShell -EncodedCommand 调用。

@@ -48,7 +48,7 @@ set -a && source .env && set +a
 | `COORDINATOR_MODEL_NAME` | 否 | 空 | 模型名；与 Base URL 同时配置才启用对话规划 |
 | `COORDINATOR_ARTIFACT_STORE_URL` | 否 | 空 | 产物存储根 URL；协调端只用来读元数据 |
 | `COORDINATOR_ARTIFACT_STORE_CREDENTIAL` | 否 | 空 | 产物存储凭据，或 `env:VAR` / `file:/path` 引用 |
-| `COORDINATOR_INVESTIGATE_MODE` | 否 | `allowlist` | `allowlist` \| `opencode` \| `disabled` |
+| `COORDINATOR_INVESTIGATE_MODE` | 否 | `allowlist` | `allowlist` \| `opencode` \| `disabled`。`opencode` 仅在目标机声明 `access.readOnlyAccount: true` 时可用，否则拒绝启用 |
 | `COORDINATOR_PATROL_INTERVAL` | 否 | `30m` | 巡检间隔 |
 | `COORDINATOR_MIN_WATCHDOG_THRESHOLD` | 否 | `5m` | 看门狗最小阈值 |
 | `COORDINATOR_STEP_DEFAULT_TIMEOUT` | 否 | `5m` | 单步默认超时 |
@@ -56,7 +56,9 @@ set -a && source .env && set +a
 
 清单里的通道凭据（如 `env:OC_GZ_PROD_1`）也通过环境变量提供。产物下载凭据预置在目标机，不写进协调端命令。
 
-未配置模型时，看板、手动探测、批准执行与回滚仍可用；验证判定会兜底为 `doubt` 并停下。
+内部机 opencode 锁定 **2.6.7**（v2 API：`/api/session`、`/api/session/:id/shell`）。旧版 1.x `/session` 路径不再兼容。
+
+未配置模型时，看板、手动探测、手动批准与确定性步骤执行仍可用；验证判定会兜底为 `doubt` 并停下回滚，因此无模型时发布不能成功。
 
 ## 清单仓库结构
 
@@ -70,6 +72,8 @@ knowledge/servers/<name>.md    机器经验
 ```
 
 可参考 [examples/inventory.yaml](examples/inventory.yaml) 与 [examples/runbooks/](examples/runbooks/)。`inventory.yaml` 必须通过加载校验：凭据只写 `env:` / `file:`，`build.where` 不是 `target` 时必须有 `artifact`。部署手册必须包含唯一的 ` ```yaml coordinator-runbook ` 代码块，并能通过 `runbook.Parse` 与 `runbook.LintSafety`。
+
+清单默认在启动时加载。改完远端清单后，用看板「重载清单」或 `POST /api/inventory/reload`（需操作口令）拉取并重新解析，无需重启进程。部署手册按文件现读，重载后下一次规划即使用新内容。
 
 ## systemd 部署
 
@@ -129,4 +133,4 @@ SQLite 使用 WAL。备份前可 `systemctl stop coordinator`，或在停写后�
 | SSH 主机指纹变化 | 机器重装后，用口令调用重置 known_hosts 接口 |
 | 服务起不来 | `journalctl -u coordinator -e`；确认数据目录可写、git 可用 |
 
-V6 模型实测脚本：`go run ./spikes/v6_model_check`。未配置模型环境变量时会明确失败。真实内网验收项见 issue 与 `spikes/README.md`。
+V6 模型实测脚本：`go run ./spikes/v6_model_check`。脚本先连续 10 次检查工具调用，再检查结构化意图与手册起草；未配置模型环境变量时会明确失败。真实内网验收项见 issue 与 `spikes/README.md`。

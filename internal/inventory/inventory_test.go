@@ -94,6 +94,11 @@ deployments:
 			wantErr: "keepReleases",
 		},
 		{
+			name:    "deployment healthUrl must be http",
+			yaml:    validYAML + "    healthUrl: file:///etc/passwd\n",
+			wantErr: "healthUrl",
+		},
+		{
 			name:    "observed field forbidden",
 			yaml:    validYAML + "    observed:\n      version: v1\n",
 			wantErr: "观测数据不在清单里",
@@ -267,6 +272,60 @@ func TestGitRepo_ConflictResetsClean(t *testing.T) {
 	}
 	if strings.TrimSpace(string(status)) != "" {
 		t.Errorf("expected clean working tree after conflict, got:\n%s", string(status))
+	}
+}
+
+func TestManager_ReloadPicksUpInventoryChanges(t *testing.T) {
+	dir := t.TempDir()
+	first := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: ssh
+      user: deploy
+      credential: env:SSH1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(first), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(NewGitRepo(dir, "", "main", "", redact.NewScrubber()))
+	inv, err := mgr.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inv.Servers) != 1 {
+		t.Fatalf("servers = %d, want 1", len(inv.Servers))
+	}
+	second := strings.Replace(first, "gz-1", "gz-2", -1)
+	second = strings.Replace(second, "10.0.0.1", "10.0.0.2", 1)
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(second), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.Current().Servers[0].Name != "gz-1" {
+		t.Fatal("Current should stay stale until Reload")
+	}
+	reloaded, err := mgr.Reload(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Servers) != 1 || reloaded.Servers[0].Name != "gz-2" {
+		t.Fatalf("reload did not pick up new inventory: %+v", reloaded.Servers)
 	}
 }
 

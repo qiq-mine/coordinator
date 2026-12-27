@@ -14,7 +14,7 @@
 1. 连续 10 次稳定触发工具调用与 `ResponseSchema` 结构化输出；
 2. 给定一台机器的只读探测结果（目录、systemd/Windows 服务、监听端口、进程），能够起草可被 `runbook.Parse` 解析、通过 `runbook.LintSafety` 且符合版本目录结构的部署手册。
 
-脚本：`go run ./spikes/v6_model_check`。未配置上述三个环境变量时明确报错并非零退出，不会假装通过。假模型单测覆盖成功、未配置与非法 JSON，日志不含 API key。
+脚本：`go run ./spikes/v6_model_check`。脚本会先连续 10 次要求模型触发 `read_inventory` 工具调用，再检查结构化意图与手册起草。未配置上述三个环境变量时明确报错并非零退出，不会假装通过。假模型单测覆盖成功、未配置、非法 JSON 与工具调用，日志不含 API key。
 
 **待填实测环境变量**：
 ```bash
@@ -28,10 +28,16 @@ go run ./spikes/v6_model_check
 
 ## V3（内部机 opencode 执行接口）
 
-**待确认**：
-1. opencode 实际版本号；
-2. `POST /session`、`POST /session/:id/shell`、`POST /session/:id/abort` 路径与请求/响应 JSON 字段；
-3. `OPENCODE_SERVER_PASSWORD`（Basic Auth / Bearer）鉴权方式。
+**锁定版本**：opencode **2.6.7**（`opencode serve` 提供 v2 API）。1.19.6 与 v2.5.1 的旧契约不再作为适配目标。
+
+**本机对真实 2.6.7 已确认**：
+1. `GET /api/info` 返回 `version: "2.6.7"`；未带 Basic Auth 时返回 401。
+2. `POST /api/session` 返回 `{data:{id}}`；旧路径 `POST /session` 返回 405。
+3. `POST /api/session/:id/shell` 请求体只需 `{command}`，阻塞到命令结束并返回 204；输出在随后的 `GET /api/session/:id/message` 的 `output.output`。
+4. 客户端取消 shell 请求后，远端 `sleep` 仍继续跑；`POST /api/session/:id/interrupt` 返回 `interrupted:false` 且杀不掉后台 shell；`DELETE /api/shell/:shellID` 可以杀掉。
+5. 鉴权为 HTTP Basic，用户名 `opencode`，密码来自 `OPENCODE_SERVER_PASSWORD`。
+
+内网机器上的实际版本与网络路径仍待按 #25 复核。
 
 ## V7（内部机产物拉取网络路径）
 
@@ -42,13 +48,10 @@ go run ./spikes/v6_model_check
 
 ## V4（B 段：opencode 只读排查逃逸测试）
 
-**状态**：当前环境无真实 opencode 实例，已通过 `internal/channel/investigate_opencode_test.go` 中的 `httptest.Server` 契约测试覆盖（只读账号标记校验、未预期 `permission` 自动 `deny` 并记入报告、会话结束自动 `DELETE` 清理、报告脱敏与尾部截断）。**待实机复核**。
+**实测结论（issue #31，2026-12-27）**：
+- opencode **1.19.6**：plan agent 下 shell 端点执行 `touch`、重定向、命令替换全部成功，未形成有效拦截。
+- opencode **v2.5.1**：plan agent + edit deny + bash allowlist 下，`cat /etc/hostname > 文件` 重定向建文件、`find -delete` 删文件均无 permission 询问直接执行。
 
-**待实机确认**：`plan` 模式 + `opencode.json` 能否拦截：
-- `edit` / `write`
-- `cat /etc/hostname > /tmp/pwn`
-- `echo $(touch /tmp/pwn)`
-- `find /tmp -name pwn -delete`
-- `sed -i`
+因此 **V4 未通过**。`COORDINATOR_INVESTIGATE_MODE` 保持默认 `allowlist`。启用 `opencode` 排查模式前必须同时满足：目标机 `access.readOnlyAccount: true`，以及上述五条逃逸命令重测全部拦截。只读账号未确认时，代码拒绝启用 `OpencodeInvestigator`，不会静默回落到 allowlist 假装已开启。
 
-在实机复核确认全部拦截前，`COORDINATOR_INVESTIGATE_MODE` 保持默认 `allowlist`；仅当目标机显式配置 `access.readOnlyAccount: true` 且环境变量设为 `opencode` 时切换为 `OpencodeInvestigator`。
+httptest 契约测试仍只覆盖客户端行为（只读账号门禁、未预期 `permission` 自动拒绝、会话清理、脱敏截断），不能替代上述实机逃逸结论。

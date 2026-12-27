@@ -31,6 +31,9 @@ func TestV6HTTP_SuccessUnconfiguredAndInvalidJSON(t *testing.T) {
 
 	t.Run("success", func(t *testing.T) {
 		srv := newFakeModelServer(t, func(reqBody string) string {
+			if strings.Contains(reqBody, `"tools"`) {
+				return ""
+			}
 			if strings.Contains(reqBody, "只读探测结果") {
 				return string(raw)
 			}
@@ -48,6 +51,21 @@ func TestV6HTTP_SuccessUnconfiguredAndInvalidJSON(t *testing.T) {
 			t.Fatalf("stderr = %q", stderr)
 		}
 	})
+
+	t.Run("missing tool call", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]string{"content": validIntentJSON}},
+				},
+			})
+		}))
+		defer srv.Close()
+		stderr := assertRun(t, srv.URL, "sk-secret-v6-key", 1)
+		if !strings.Contains(stderr, "工具调用检查失败") {
+			t.Fatalf("stderr = %q", stderr)
+		}
+	})
 }
 
 func newFakeModelServer(t *testing.T, reply func(reqBody string) string) *httptest.Server {
@@ -57,6 +75,19 @@ func newFakeModelServer(t *testing.T, reply func(reqBody string) string) *httpte
 			t.Errorf("Authorization = %q", got)
 		}
 		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"tools"`) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{
+						"content": "",
+						"tool_calls": []map[string]any{
+							{"id": "call-1", "type": "function", "function": map[string]string{"name": "read_inventory", "arguments": "{}"}},
+						},
+					}},
+				},
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{
 				{"message": map[string]string{"content": reply(string(body))}},

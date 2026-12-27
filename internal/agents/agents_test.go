@@ -122,6 +122,18 @@ func TestChatStream_EmitsToolTraceAndTextAndChecksAuth(t *testing.T) {
 	if len(events) < 2 || events[0].Type != "tool_trace" {
 		t.Fatalf("expected tool_trace first, got %+v", events)
 	}
+	var offlineText string
+	for _, ev := range events {
+		if ev.Type == "text" {
+			offlineText += ev.Text
+		}
+	}
+	if !strings.Contains(offlineText, "doubt") || !strings.Contains(offlineText, "发布不能成功") {
+		t.Fatalf("offline copy must admit verify doubt and failed deploys, got %q", offlineText)
+	}
+	if strings.Contains(offlineText, "确定性执行与自动回滚均正常工作") {
+		t.Fatalf("offline copy still overclaims successful deploys: %q", offlineText)
+	}
 
 	// 未认证说「批准」必须失败
 	p := &plan.Plan{
@@ -950,26 +962,26 @@ deployments: []
 	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.1", Authenticated: true})
 
 	// 2. 已认证写入项目经验
-	if err := rt.ChatStream(authCtx, "记一下 项目 portal 发布前先预热缓存", nil); err != nil {
+	if err := rt.ChatStream(authCtx, "记一下 项目 portal 发布前先预热缓存并核对健康检查", nil); err != nil {
 		t.Fatalf("authenticated project note failed: %v", err)
 	}
 	projData, err := os.ReadFile(filepath.Join(dir, "knowledge", "projects", "portal.md"))
 	if err != nil {
 		t.Fatalf("expected project knowledge file: %v", err)
 	}
-	if !strings.Contains(string(projData), "发布前先预热缓存") {
+	if !strings.Contains(string(projData), "发布前先预热缓存并核对健康检查") {
 		t.Fatalf("project knowledge content missing note: %s", string(projData))
 	}
 
 	// 3. 已认证写入机器经验（支持直接识别已知机器名）
-	if err := rt.ChatStream(authCtx, "记一下 gz-prod-1：磁盘根分区空间偏紧", nil); err != nil {
+	if err := rt.ChatStream(authCtx, "记一下 gz-prod-1：磁盘根分区空间偏紧需要观察", nil); err != nil {
 		t.Fatalf("authenticated server note failed: %v", err)
 	}
 	srvData, err := os.ReadFile(filepath.Join(dir, "knowledge", "servers", "gz-prod-1.md"))
 	if err != nil {
 		t.Fatalf("expected server knowledge file: %v", err)
 	}
-	if !strings.Contains(string(srvData), "磁盘根分区空间偏紧") {
+	if !strings.Contains(string(srvData), "磁盘根分区空间偏紧需要观察") {
 		t.Fatalf("server knowledge content missing note: %s", string(srvData))
 	}
 }
@@ -1623,4 +1635,190 @@ os:
       - name: 切回上一版
         run: echo rollback previous.{{planID}}
 ` + "```\n"
+}
+
+func TestParseChatPlanAction_FallsBackToBareIntentJSON(t *testing.T) {
+	raw := `{"title":"发布 portal","project":"portal","ref":"v1.2.0","version":"v1.2.0","waves":[{"name":"正式","servers":["gz-1"]}],"risks":["无"],"uncertainties":["无"],"impact":{"estimatedDuration":60000000000}}`
+	act, ok := parseChatPlanAction(raw)
+	if !ok {
+		t.Fatal("expected bare intent JSON to parse as a plan action")
+	}
+	if act.Project != "portal" || act.Version != "v1.2.0" || len(act.Intent.Waves) != 1 {
+		t.Fatalf("unexpected fallback action: %+v", act)
+	}
+}
+
+func TestChatStream_BareIntentJSONEmitsPlanCard(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "bare.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	_ = os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644)
+	rb := `# portal
+
+` + "```yaml coordinator-runbook" + `
+os:
+  linux:
+    deploy:
+      - name: pull
+        run: "echo deploy {{version}}"
+    verify:
+      - name: health
+        run: "echo ok"
+    rollback:
+      - name: revert
+        run: "echo rollback"
+` + "```\n"
+	_ = os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(rb), 0o644)
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv1.0.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.0.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, runbook.NewStore(repo), prober, nil, nil, ps, nil, redact.NewScrubber())
+	bare := `{"title":"发布 portal v1.2.0","project":"portal","ref":"v1.2.0","version":"v1.2.0","waves":[{"name":"正式","servers":["gz-1"]}],"failurePlan":{"stopAt":"当前波次","rollbackTo":"v1.0.0"},"risks":["在正式机现场构建（build.where=target）"],"uncertainties":["无"],"impact":{"estimatedDuration":60000000000}}`
+	rt := NewRuntime(&fakeModel{reply: bare}, ro, tools.NewActionToolset(ps), invMgr, runbook.NewStore(repo), ps, redact.NewScrubber())
+	var sawCard bool
+	if err := rt.ChatStream(context.Background(), "发一下 portal v1.2.0", func(ev StreamEvent) {
+		if ev.Type == "plan_card" {
+			sawCard = true
+		}
+	}); err != nil {
+		t.Fatalf("ChatStream bare intent: %v", err)
+	}
+	if !sawCard {
+		t.Fatal("expected plan card from bare intent JSON")
+	}
+}
+
+func TestPlanWithRetry_ValidationFailurePersistsBlockedWithDetails(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "blocked.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `
+servers:
+  - name: gz-1
+    address: 10.0.0.1
+    os: linux
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rb := `# portal
+
+` + "```yaml coordinator-runbook" + `
+os:
+  linux:
+    deploy:
+      - name: pull
+        run: "echo deploy {{version}}"
+    verify:
+      - name: health
+        run: "echo ok"
+    rollback:
+      - name: revert
+        run: "echo rollback"
+` + "```\n"
+	_ = os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(rb), 0o644)
+
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	prober := probe.NewProber(fakeProbeProvider{ch: fakeProbeChannel{
+		out: "---VERSION---\nv1.0.0\n---DISK---\n20\n---SERVICE---\nactive\n---HEALTH---\n200\n---RELEASES---\nv1.0.0\n",
+	}}, 5*time.Second)
+	ro := tools.NewReadOnlyToolset(invMgr, runbook.NewStore(repo), prober, nil, nil, ps, nil, redact.NewScrubber())
+	rt := NewRuntime(nil, ro, tools.NewActionToolset(ps), invMgr, runbook.NewStore(repo), ps, redact.NewScrubber())
+
+	p, errs, err := rt.PlanWithRetry(context.Background(), "portal", "v1.1.0", "", nil,
+		func(context.Context, int, []plan.ValidationError) (plan.Intent, error) {
+			return plan.Intent{
+				Title:         "发布 portal v1.1.0",
+				Project:       "portal",
+				Ref:           "v1.1.0",
+				Version:       "v1.1.0",
+				Waves:         []plan.IntentWave{{Name: "正式", Servers: []string{"gz-1"}}},
+				FailurePlan:   plan.FailurePlan{StopAt: "当前波次", RollbackTo: "v1.0.0"},
+				Uncertainties: []string{"无"},
+				Impact:        plan.Impact{EstimatedDuration: time.Minute},
+			}, nil
+		})
+	if err != nil {
+		t.Fatalf("expected blocked plan without generic retry error, got %v", err)
+	}
+	if p == nil || p.Status != plan.StatusBlocked {
+		t.Fatalf("expected blocked plan, got %+v", p)
+	}
+	if len(errs) == 0 {
+		t.Fatal("expected concrete validation errors")
+	}
+	joined := formatValidationErrors(errs)
+	if !strings.Contains(joined, "risks") && !strings.Contains(joined, "Risks") {
+		t.Fatalf("expected risks validation detail, got %q", joined)
+	}
+	stored, getErr := ps.Get(context.Background(), p.ID)
+	if getErr != nil || stored.Status != plan.StatusBlocked {
+		t.Fatalf("blocked plan not persisted: err=%v plan=%+v", getErr, stored)
+	}
 }

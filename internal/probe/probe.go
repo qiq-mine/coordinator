@@ -98,7 +98,7 @@ func buildProbeScript(cell inventory.CellView) string {
 	dir := cell.Deployment.Dir
 	port := cell.Deployment.Port
 	svc := cell.Deployment.Service
-	healthURL := cell.Project.HealthURL
+	healthURL := inventory.CellHealthURL(cell.Deployment, cell.Project)
 	verCmd := cell.Project.Probe.VersionCmd
 
 	if cell.Server.OS == "windows" {
@@ -144,21 +144,21 @@ func buildProbeScript(cell inventory.CellView) string {
 	b.WriteString("echo '---SERVICE---'\n")
 	if svc != "" {
 		qSvc := "'" + strings.ReplaceAll(svc, "'", `'\''`) + "'"
-		fmt.Fprintf(&b, "systemctl is-active %s 2>/dev/null || echo unknown\n", qSvc)
+		fmt.Fprintf(&b, "if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl is-active %s 2>/dev/null || echo unknown; else echo unknown; fi\n", qSvc)
 	} else {
 		b.WriteString("echo unknown\n")
 	}
 	b.WriteString("echo '---HEALTH---'\n")
 	if healthURL != "" {
 		qURL := "'" + strings.ReplaceAll(healthURL, "'", `'\''`) + "'"
-		fmt.Fprintf(&b, "curl -fsS -o /dev/null -w '%%{http_code}' --max-time 10 %s 2>/dev/null || echo 0\n", qURL)
+		fmt.Fprintf(&b, "curl -fsS -o /dev/null -w '%%{http_code}\\n' --max-time 10 %s 2>/dev/null || echo 0\n", qURL)
 	} else if port > 0 {
 		fmt.Fprintf(&b, "(ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -q ':%d ' && echo PORT_UP || echo PORT_DOWN\n", port)
 	} else {
 		b.WriteString("echo NO_HEALTH\n")
 	}
 	b.WriteString("echo '---RELEASES---'\n")
-	fmt.Fprintf(&b, "ls -1 %s/releases 2>/dev/null || true\n", qDir)
+	fmt.Fprintf(&b, "if [ -d %s/releases ]; then find %s/releases -mindepth 1 -maxdepth 1 -type d -exec basename {} \\; ; fi\n", qDir, qDir)
 	return b.String()
 }
 
@@ -180,13 +180,13 @@ func parseProbeOutput(r *CellReport, raw string, cell inventory.CellView) {
 	}
 	for _, line := range strings.Split(sections["RELEASES"], "\n") {
 		line = strings.TrimSpace(line)
-		if line != "" && !strings.HasSuffix(line, ".part") && !strings.HasSuffix(line, ".tmp") {
+		if line != "" && isReleaseDirName(line) {
 			r.Releases = append(r.Releases, line)
 		}
 	}
 
 	health := firstNonEmptyLine(sections["HEALTH"])
-	if strings.TrimSpace(cell.Project.HealthURL) != "" {
+	if inventory.CellHealthURL(cell.Deployment, cell.Project) != "" {
 		r.WeakVerify = false
 		code, err := strconv.Atoi(health)
 		if err == nil && code >= 200 && code < 400 {
@@ -231,9 +231,13 @@ func splitSections(raw string) map[string]string {
 	}
 	for _, line := range strings.Split(raw, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "---") && strings.HasSuffix(trimmed, "---") && len(trimmed) > 6 {
+		if name, rest, ok := splitSectionMarker(trimmed); ok {
+			if rest != "" && cur != "" {
+				buf.WriteString(rest)
+				buf.WriteByte('\n')
+			}
 			flush()
-			cur = strings.TrimSuffix(strings.TrimPrefix(trimmed, "---"), "---")
+			cur = name
 			continue
 		}
 		if cur != "" {
@@ -243,6 +247,33 @@ func splitSections(raw string) map[string]string {
 	}
 	flush()
 	return out
+}
+
+// splitSectionMarker 识别探测分段标记。兼容 curl -w 无尾换行时把状态码粘在下一段标记前的情况，
+// 例如 "200---RELEASES---"：前缀写入当前段，标记本身开启新段。
+func splitSectionMarker(trimmed string) (name, rest string, ok bool) {
+	if strings.HasPrefix(trimmed, "---") && strings.HasSuffix(trimmed, "---") && len(trimmed) > 6 {
+		return strings.TrimSuffix(strings.TrimPrefix(trimmed, "---"), "---"), "", true
+	}
+	idx := strings.Index(trimmed, "---")
+	if idx <= 0 {
+		return "", "", false
+	}
+	marker := trimmed[idx:]
+	if strings.HasPrefix(marker, "---") && strings.HasSuffix(marker, "---") && len(marker) > 6 && !strings.Contains(marker[3:len(marker)-3], "-") {
+		return strings.TrimSuffix(strings.TrimPrefix(marker, "---"), "---"), strings.TrimSpace(trimmed[:idx]), true
+	}
+	return "", "", false
+}
+
+func isReleaseDirName(name string) bool {
+	lower := strings.ToLower(name)
+	for _, suf := range []string{".part", ".tmp", ".tar.gz", ".tgz", ".zip", ".tar", ".gz"} {
+		if strings.HasSuffix(lower, suf) {
+			return false
+		}
+	}
+	return true
 }
 
 func firstNonEmptyLine(s string) string {

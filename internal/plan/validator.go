@@ -58,8 +58,8 @@ func Validate(p *Plan, inv *inventory.Inventory, depReports map[string][]probe.C
 		}
 	}
 
-	// 2. 无 healthUrl 必须说明弱验证
-	if strings.TrimSpace(proj.HealthURL) == "" {
+	// 2. 无 healthUrl 必须说明弱验证（项目级可被 deployment.healthUrl 覆盖）
+	if planHasWeakHealth(p, inv, proj) {
 		if !containsAny(p.Uncertainties, "验证依据较弱") {
 			add("uncertainties", "未配置 healthUrl 的项目必须在 Uncertainties 中包含「验证依据较弱」说明")
 		}
@@ -140,6 +140,21 @@ func Validate(p *Plan, inv *inventory.Inventory, depReports map[string][]probe.C
 				add("basis", "格子 "+key.String()+" 缺少本次规划的实时探测 Basis")
 			} else if b.CheckedAt.IsZero() || now.Sub(b.CheckedAt) > MaxBasisAge {
 				add("basis", "格子 "+key.String()+" 的探测 Basis 已过期（>10 分钟）")
+			} else if b.Status == probe.StatusUnreachable || strings.EqualFold(strings.TrimSpace(b.Version), probe.StatusUnknown) || strings.TrimSpace(b.Version) == "" {
+				add("basis", "格子 "+key.String()+" 现状不可达或版本未知，禁止进入待批准")
+			}
+		}
+	}
+
+	untouched := make(map[inventory.CellKey]string, len(p.Untouched))
+	for _, u := range p.Untouched {
+		untouched[u.Cell] = u.Reason
+	}
+	for _, w := range p.Waves {
+		for _, t := range w.Targets {
+			key := inventory.CellKey{Project: p.Project, Server: t.Server}
+			if _, hit := untouched[key]; hit {
+				add("untouched", "格子 "+key.String()+" 同时出现在 waves 与 untouched，禁止改动被要求不动的机器")
 			}
 		}
 	}
@@ -195,6 +210,21 @@ func Validate(p *Plan, inv *inventory.Inventory, depReports map[string][]probe.C
 	}
 
 	return errs
+}
+
+func planHasWeakHealth(p *Plan, inv *inventory.Inventory, proj inventory.Project) bool {
+	for _, w := range p.Waves {
+		for _, t := range w.Targets {
+			cell, ok := lookupCell(inv, inventory.CellKey{Project: p.Project, Server: t.Server})
+			if !ok {
+				continue
+			}
+			if inventory.CellHealthURL(cell.Deployment, proj) == "" {
+				return true
+			}
+		}
+	}
+	return inventory.CellHealthURL(inventory.Deployment{}, proj) == "" && len(p.Waves) == 0
 }
 
 func containsAny(items []string, keywords ...string) bool {

@@ -104,4 +104,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ note }),
     }, true),
+  disposePlan: (id: string, action: 'rollback' | 'continue') =>
+    request<PlanCardView>(`/api/plans/${encodeURIComponent(id)}/dispose`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }, true),
 };

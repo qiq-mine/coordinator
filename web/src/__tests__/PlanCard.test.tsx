@@ -71,6 +71,15 @@ describe('PlanCard', () => {
     }
   });
 
+  it('offers rollback and continue actions for a halted plan', () => {
+    const onDispose = vi.fn();
+    render(<PlanCard plan={{ ...samplePlan, status: 'halted' }} onDispose={onDispose} />);
+    fireEvent.click(screen.getByRole('button', { name: '回滚到上一版本' }));
+    fireEvent.click(screen.getByRole('button', { name: '版本未变时继续' }));
+    expect(onDispose).toHaveBeenNthCalledWith(1, 'plan-101', 'rollback');
+    expect(onDispose).toHaveBeenNthCalledWith(2, 'plan-101', 'continue');
+  });
+
   it('shows explicit busy text on approve and reject while a write is in flight', () => {
     render(<PlanCard plan={samplePlan} busy onApprove={() => {}} onReject={() => {}} />);
     expect(screen.getByRole('button', { name: '正在提交批准…' })).toBeDisabled();

@@ -111,6 +111,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/plans/{id}/reject", s.guard.RequireToken(s.handleRejectPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/cancel", s.guard.RequireToken(s.handleCancelPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/resolve", s.guard.RequireToken(s.handleResolvePlan))
+	s.mux.HandleFunc("POST /api/plans/{id}/dispose", s.guard.RequireToken(s.handleDisposePlan))
 	s.mux.HandleFunc("POST /api/suggestions/{id}/dismiss", s.guard.RequireToken(s.handleDismissSuggestion))
 	s.mux.HandleFunc("POST /api/suggestions/{id}/plan", s.guard.RequireToken(s.handlePlanSuggestion))
 	s.mux.HandleFunc("DELETE /api/known-hosts/{host}", s.guard.RequireToken(s.handleResetKnownHost))
@@ -391,6 +392,30 @@ func (s *Server) handleCancelPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := s.plans.Get(r.Context(), id)
+	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
+}
+
+func (s *Server) handleDisposePlan(w http.ResponseWriter, r *http.Request) {
+	if s.exec == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "executor not configured"})
+		return
+	}
+	id := r.PathValue("id")
+	var body struct {
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	go func(planID, action string) {
+		_ = s.exec.Dispose(context.Background(), planID, action)
+	}(id, body.Action)
+	p, err := s.plans.Get(r.Context(), id)
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
 }
 

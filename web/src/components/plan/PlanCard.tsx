@@ -9,6 +9,7 @@ interface PlanCardProps {
   onReject?: (id: string, reason: string) => void;
   onCancel?: (id: string) => void;
   onResolve?: (id: string, note: string) => void;
+  onDispose?: (id: string, action: 'rollback' | 'continue') => void;
   onReviseRequest?: (planId: string, instruction: string) => void;
   busy?: boolean;
 }
@@ -26,6 +27,7 @@ export function PlanCard({
   onReject,
   onCancel,
   onResolve,
+  onDispose,
   onReviseRequest,
   busy = false,
 }: PlanCardProps) {
@@ -34,6 +36,7 @@ export function PlanCard({
   const canApprove = plan.status === 'pending_approval';
   const canCancel = plan.status === 'approved';
   const canResolve = plan.status === 'failed';
+  const canDispose = plan.status === 'halted' || plan.status === 'failed';
 
   return (
     <article
@@ -179,7 +182,7 @@ export function PlanCard({
       )}
 
       {/* 操作栏 */}
-      {(canApprove || canCancel || canResolve) && (
+      {(canApprove || canCancel || canResolve || canDispose) && (
         <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-hairline)] pt-3">
           {canApprove && (
             <>
@@ -226,6 +229,28 @@ export function PlanCard({
             <button type="button" disabled={busy} onClick={() => onCancel?.(plan.id)} className="btn-hairline px-3 py-2 text-xs">
               撤回已批准计划
             </button>
+          )}
+          {canDispose && (
+            <div className="flex w-full flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onDispose?.(plan.id, 'rollback')}
+                className="btn-hairline px-3 py-2 text-xs"
+              >
+                回滚到上一版本
+              </button>
+              {plan.status === 'halted' && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onDispose?.(plan.id, 'continue')}
+                  className="btn-hairline px-3 py-2 text-xs"
+                >
+                  版本未变时继续
+                </button>
+              )}
+            </div>
           )}
           {canResolve && (
             <div className="flex w-full items-center gap-2">

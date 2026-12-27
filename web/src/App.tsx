@@ -162,6 +162,18 @@ export function App() {
     }
   };
 
+  const handleDispose = async (id: string, action: 'rollback' | 'continue') => {
+    setBusy(true);
+    try {
+      await api.disposePlan(id, action);
+      await refresh();
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleResolve = async (id: string, note: string) => {
     setBusy(true);
     try {
@@ -224,6 +236,7 @@ export function App() {
             onReject={(id, r) => void handleReject(id, r)}
             onCancel={(id) => void handleCancel(id)}
             onResolve={(id, n) => void handleResolve(id, n)}
+            onDispose={(id, action) => void handleDispose(id, action)}
           />
         </div>
 
@@ -268,6 +281,7 @@ export function App() {
                     onReject={(id, r) => void handleReject(id, r)}
                     onCancel={(id) => void handleCancel(id)}
                     onResolve={(id, n) => void handleResolve(id, n)}
+                    onDispose={(id, action) => void handleDispose(id, action)}
                     onReviseRequest={(id, inst) => void handleSend(`修改计划 ${id}：${inst}`)}
                   />
                 ))
@@ -280,6 +294,7 @@ export function App() {
                 liveStepsByPlan={liveStepsByPlan}
                 onCancel={(id) => void handleCancel(id)}
                 onResolve={(id, n) => void handleResolve(id, n)}
+                onDispose={(id, action) => void handleDispose(id, action)}
               />
             </Tabs.Panel>
 

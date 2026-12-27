@@ -21,6 +21,7 @@ interface ChatPaneProps {
   onReject: (id: string, reason: string) => void;
   onCancel: (id: string) => void;
   onResolve: (id: string, note: string) => void;
+  onDispose?: (id: string, action: 'rollback' | 'continue') => void;
 }
 
 export function ChatPane({
@@ -32,6 +33,7 @@ export function ChatPane({
   onReject,
   onCancel,
   onResolve,
+  onDispose,
 }: ChatPaneProps) {
   return (
     <section className="flex h-full min-h-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
@@ -87,6 +89,7 @@ export function ChatPane({
                     onReject={onReject}
                     onCancel={onCancel}
                     onResolve={onResolve}
+                    onDispose={onDispose}
                   />
                 )}
               </div>

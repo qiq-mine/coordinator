@@ -772,6 +772,76 @@ func TestEngine_DBProjectLockAcrossInstancesAndRecoveryProbe(t *testing.T) {
 	}
 }
 
+func TestEngine_DisposeRollbackAndContinueGate(t *testing.T) {
+	var rolledBack bool
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			rolledBack = true
+		}
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-dispose", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Dispose(context.Background(), p.ID, "rollback"); err != nil {
+		t.Fatalf("rollback dispose: %v", err)
+	}
+	if !rolledBack {
+		t.Fatal("expected dispose rollback to run locked rollback steps")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusResolved {
+		t.Fatalf("status = %s, want resolved", got.Status)
+	}
+
+	p2 := makeApprovedPlan(t, ps, "plan-dispose-continue", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := ps.SetStatus(context.Background(), p2.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Dispose(context.Background(), p2.ID, "continue"); err != nil {
+		t.Fatalf("continue with unchanged versions should resume: %v", err)
+	}
+
+	engDrift, psDrift, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.3"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+	p3 := makeApprovedPlan(t, psDrift, "plan-dispose-drift", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := psDrift.SetStatus(context.Background(), p3.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	if err := engDrift.Dispose(context.Background(), p3.ID, "continue"); err == nil {
+		t.Fatal("continue must refuse when actual versions drifted")
+	}
+}
+
 func TestEngine_RecordsInFlightStepBeforeCompletion(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})

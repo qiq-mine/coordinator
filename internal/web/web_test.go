@@ -516,3 +516,74 @@ deployments:
 		t.Fatalf("expected generated plan pending_approval, got %s", resp.Plan.Status)
 	}
 }
+
+func TestReloadInventory_RequiresTokenAndPicksUpChanges(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "reload.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	_ = store.Migrate(context.Background(), db)
+
+	invYAML := `servers:
+  - name: gz-1
+    os: linux
+    address: 10.0.0.1
+    access:
+      type: opencode
+      url: http://10.0.0.1:4096
+      credential: env:OC1
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: smoke
+deployments:
+  - project: portal
+    server: gz-1
+    dir: /srv/portal
+    port: 8080
+    service: portal
+`
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := inventory.NewGitRepo(dir, "", "main", "", redact.NewScrubber())
+	invMgr := inventory.NewManager(repo)
+	if _, err := invMgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Inventory:     invMgr,
+		Plans:         plan.NewStore(db),
+	})
+	h := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/inventory/reload", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("reload without token = %d, want 401", rec.Code)
+	}
+
+	updated := strings.Replace(invYAML, "gz-1", "gz-9", -1)
+	if err := os.WriteFile(filepath.Join(dir, "inventory.yaml"), []byte(updated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/inventory/reload", nil)
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reload = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if invMgr.Current().Servers[0].Name != "gz-9" {
+		t.Fatalf("expected reloaded server gz-9, got %s", invMgr.Current().Servers[0].Name)
+	}
+}

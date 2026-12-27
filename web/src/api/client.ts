@@ -104,6 +104,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ note }),
     }, true),
+  reloadInventory: () =>
+    request<{ status: string; servers: number; projects: number; deployments: number }>(
+      '/api/inventory/reload',
+      { method: 'POST' },
+      true,
+    ),
   disposePlan: (id: string, action: 'rollback' | 'continue') =>
     request<PlanCardView>(`/api/plans/${encodeURIComponent(id)}/dispose`, {
       method: 'POST',

@@ -73,6 +73,8 @@ knowledge/servers/<name>.md    机器经验
 
 可参考 [examples/inventory.yaml](examples/inventory.yaml) 与 [examples/runbooks/](examples/runbooks/)。`inventory.yaml` 必须通过加载校验：凭据只写 `env:` / `file:`，`build.where` 不是 `target` 时必须有 `artifact`。部署手册必须包含唯一的 ` ```yaml coordinator-runbook ` 代码块，并能通过 `runbook.Parse` 与 `runbook.LintSafety`。
 
+清单默认在启动时加载。改完远端清单后，用看板「重载清单」或 `POST /api/inventory/reload`（需操作口令）拉取并重新解析，无需重启进程。部署手册按文件现读，重载后下一次规划即使用新内容。
+
 ## systemd 部署
 
 单元模板见 [deploy/coordinator.service](deploy/coordinator.service)。

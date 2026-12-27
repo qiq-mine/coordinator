@@ -52,6 +52,11 @@ func (g *GitRepo) Dir() string {
 	return g.dir
 }
 
+// HasRemote 表示该仓库配置了可拉取的远端。
+func (g *GitRepo) HasRemote() bool {
+	return g != nil && strings.TrimSpace(g.remote) != ""
+}
+
 // EnsureCloned 若本地目录尚未克隆则执行 git clone；否则执行 git pull --rebase。
 func (g *GitRepo) EnsureCloned(ctx context.Context) error {
 	g.mu.Lock()

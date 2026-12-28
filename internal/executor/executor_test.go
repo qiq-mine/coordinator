@@ -726,13 +726,16 @@ func TestEngine_RollbackUsesLockedSnapshotAfterInventoryChange(t *testing.T) {
 }
 
 func TestEngine_DisposeRollbackUsesLockedSnapshotAfterInventoryChange(t *testing.T) {
-	var rolledBack bool
+	var rollbackCalls atomic.Int32
 	eng, ps, invMgr, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
 		if strings.Contains(cmd, "---VERSION---") {
 			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
 		}
+		if cmd == "echo deploy-fail" {
+			return channel.ExecResult{ExitCode: 1}, nil
+		}
 		if strings.Contains(cmd, "echo rollback") {
-			rolledBack = true
+			rollbackCalls.Add(1)
 		}
 		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
 	}, PassThroughVerifier{})
@@ -745,17 +748,20 @@ func TestEngine_DisposeRollbackUsesLockedSnapshotAfterInventoryChange(t *testing
 			AccessURL:  "http://10.0.0.66:4096",
 			Credential: "env:OC-SNAP",
 			Dir:        "/srv/portal",
-			Deploy:     []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Deploy:     []runbook.Step{{Name: "d1", Run: "echo deploy-fail"}},
 			Verify:     []runbook.Step{{Name: "v1", Run: "echo verify"}},
 			Rollback:   []runbook.Step{{Name: "r1", Run: "echo rollback"}},
 		}}},
 	}, nil)
-	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
-		t.Fatal(err)
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected setup deploy failure to produce halted state")
 	}
-	releasePlanLock(t, eng, p.ID)
+	if got, _ := ps.Get(context.Background(), p.ID); got.Status != plan.StatusHalted {
+		t.Fatalf("setup status = %s, want halted", got.Status)
+	}
+	beforeDispose := rollbackCalls.Load()
 
-	// 清单中移除 gz-1 整个服务器；回滚仍须使用锁定快照成功。
+	// 清单中移除 gz-1 整个服务器；Dispose 回滚仍须使用锁定快照成功。
 	removed := `servers: []
 projects:
   - name: portal
@@ -777,7 +783,7 @@ deployments: []
 	if err := eng.Dispose(context.Background(), p.ID, "rollback"); err != nil {
 		t.Fatalf("dispose rollback must use locked snapshot: %v", err)
 	}
-	if !rolledBack {
+	if rollbackCalls.Load() <= beforeDispose {
 		t.Fatal("expected dispose rollback to execute using snapshot")
 	}
 	got, _ := ps.Get(context.Background(), p.ID)
@@ -908,6 +914,9 @@ func TestEngine_DisposeRollbackAndContinueGate(t *testing.T) {
 		if strings.Contains(cmd, "---VERSION---") {
 			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
 		}
+		if cmd == "echo deploy-fail" {
+			return channel.ExecResult{ExitCode: 1}, nil
+		}
 		if strings.Contains(cmd, "echo rollback") {
 			rolledBack = true
 		}
@@ -916,15 +925,15 @@ func TestEngine_DisposeRollbackAndContinueGate(t *testing.T) {
 	p := makeApprovedPlan(t, ps, "plan-dispose", []plan.Wave{
 		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
 			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
-			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy-fail"}},
 			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
 			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
 		}}},
 	}, nil)
-	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
-		t.Fatal(err)
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected setup deploy failure to produce halted state")
 	}
-	releasePlanLock(t, eng, p.ID)
+	rolledBack = false
 	if err := eng.Dispose(context.Background(), p.ID, "rollback"); err != nil {
 		t.Fatalf("rollback dispose: %v", err)
 	}
@@ -1432,13 +1441,16 @@ func TestEngine_RollbackExcludesOnlyIrreversibleTargets(t *testing.T) {
 }
 
 func TestEngine_DisposeRollbackRejectsIrreversibleTarget(t *testing.T) {
-	var rollbackRan bool
+	var rollbackRan atomic.Bool
 	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
 		if strings.Contains(cmd, "---VERSION---") {
 			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
 		}
+		if cmd == "echo verify" {
+			return channel.ExecResult{ExitCode: 1}, nil
+		}
 		if strings.Contains(cmd, "echo rollback") {
-			rollbackRan = true
+			rollbackRan.Store(true)
 		}
 		return channel.ExecResult{ExitCode: 0}, nil
 	}, PassThroughVerifier{})
@@ -1450,30 +1462,18 @@ func TestEngine_DisposeRollbackRejectsIrreversibleTarget(t *testing.T) {
 			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
 		}}},
 	}, []plan.Irreversible{{Step: "migrate", Server: "gz-1", FailureHandling: "人工恢复数据"}})
-	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
-		t.Fatal(err)
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected verify failure after irreversible deploy")
 	}
-	releasePlanLock(t, eng, p.ID)
-	if _, err := eng.db.ExecContext(context.Background(), `
-INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
-VALUES(?, ?, ?, ?, ?, ?)`,
-		"run-dispose-irrev", p.ID, p.Project, string(plan.StatusHalted), "deploy", time.Now().UTC().Format(time.RFC3339Nano),
-	); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.db.ExecContext(context.Background(), `
-INSERT INTO run_steps(run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, irreversible, status, created_at)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		"run-dispose-irrev", p.ID, 0, "gz-1", "deploy", "migrate", "migrate-schema", 1, 1, "started", time.Now().UTC().Format(time.RFC3339Nano),
-	); err != nil {
-		t.Fatal(err)
+	if got, _ := ps.Get(context.Background(), p.ID); got.Status != plan.StatusHalted {
+		t.Fatalf("setup status = %s, want halted", got.Status)
 	}
 
 	err := eng.Dispose(context.Background(), p.ID, "rollback")
 	if err == nil || !strings.Contains(err.Error(), "人工恢复数据") {
 		t.Fatalf("dispose rollback must reject irreversible target with guidance, got %v", err)
 	}
-	if rollbackRan {
+	if rollbackRan.Load() {
 		t.Fatal("dispose rollback must not execute rollback steps for irreversible target")
 	}
 	got, _ := ps.Get(context.Background(), p.ID)
@@ -1993,5 +1993,189 @@ func TestEngine_RecordStartupFailureKeepsReservationForRetryableErrors(t *testin
 	}
 	if runStatus != string(plan.StatusFailed) || runPhase != "execute_start" {
 		t.Fatalf("run record = (%s,%s), want failed/execute_start", runStatus, runPhase)
+	}
+}
+
+func TestEngine_DisposeRollbackPreflightHaltedDoesNotRollbackAllTargets(t *testing.T) {
+	var rollbackRan atomic.Bool
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v9.9.9"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			rollbackRan.Store(true)
+		}
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-dispose-preflight-halted", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected preflight mismatch to halt before deploy")
+	}
+	if got, _ := ps.Get(context.Background(), p.ID); got.Status != plan.StatusHalted {
+		t.Fatalf("setup status = %s, want halted", got.Status)
+	}
+	if err := eng.Dispose(context.Background(), p.ID, "rollback"); err != nil {
+		t.Fatalf("dispose rollback with no deploy record should resolve without action: %v", err)
+	}
+	if rollbackRan.Load() {
+		t.Fatal("preflight-halted plan without deploy record must not rollback all targets")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusResolved {
+		t.Fatalf("status = %s, want resolved", got.Status)
+	}
+	var runStatus, finished string
+	if err := eng.db.QueryRow(`
+SELECT status, finished_at FROM plan_runs WHERE plan_id = ? AND phase = 'dispose_rollback'`, p.ID).Scan(&runStatus, &finished); err != nil {
+		t.Fatalf("expected dispose rollback run record: %v", err)
+	}
+	if runStatus != string(plan.StatusResolved) || finished == "" {
+		t.Fatalf("dispose run not finalized: status=%s finished=%q", runStatus, finished)
+	}
+}
+
+func TestEngine_DisposeRollbackFinalizesRunAndUsesUniqueIDs(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if cmd == "echo deploy-fail" || strings.Contains(cmd, "echo rollback") {
+			return channel.ExecResult{ExitCode: 1}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-dispose-run-unique", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d1", Run: "echo deploy-fail"}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected deploy and auto rollback failure")
+	}
+	if got, _ := ps.Get(context.Background(), p.ID); got.Status != plan.StatusFailed {
+		t.Fatalf("setup status = %s, want failed", got.Status)
+	}
+	for i := 0; i < 2; i++ {
+		if err := eng.Dispose(context.Background(), p.ID, "rollback"); err == nil {
+			t.Fatalf("dispose rollback attempt %d should fail on rollback recipe failure", i+1)
+		}
+	}
+	rows, err := eng.db.Query(`
+SELECT id, status, finished_at FROM plan_runs
+WHERE plan_id = ? AND phase = 'dispose_rollback'
+ORDER BY started_at ASC, id ASC`, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	count := 0
+	for rows.Next() {
+		var id, status, finished string
+		if err := rows.Scan(&id, &status, &finished); err != nil {
+			t.Fatal(err)
+		}
+		if seen[id] {
+			t.Fatalf("dispose rollback reused run id %q", id)
+		}
+		seen[id] = true
+		count++
+		if status != string(plan.StatusFailed) || finished == "" {
+			t.Fatalf("dispose run %s not terminally failed: status=%s finished=%q", id, status, finished)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("dispose rollback run count = %d, want 2 distinct runs", count)
+	}
+}
+
+func TestEngine_DisposeRollbackReportsOlderRunIrreversible(t *testing.T) {
+	var pcCalls atomic.Int32
+	var mu sync.Mutex
+	rollbackServers := map[string]bool{}
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, server, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		switch cmd {
+		case "pc":
+			if pcCalls.Add(1) == 1 {
+				return channel.ExecResult{ExitCode: 0}, nil
+			}
+			return channel.ExecResult{ExitCode: 1}, nil
+		case "fail-gz3":
+			return channel.ExecResult{ExitCode: 1}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			mu.Lock()
+			rollbackServers[server] = true
+			mu.Unlock()
+		}
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-dispose-older-irrev", []plan.Wave{
+		{Index: 0, Name: "前置", Targets: []plan.TargetSnapshot{{
+			Server: "gz-2", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d2", Run: "deploy-gz2"}},
+			Verify:   []runbook.Step{{Name: "v2", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r2", Run: "echo rollback"}},
+		}}},
+		{Index: 1, Name: "不可逆灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Precheck: []runbook.Step{{Name: "pc", Run: "pc"}},
+			Deploy:   []runbook.Step{{Name: "migrate", Run: "migrate-schema", Irreversible: true}},
+			Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+		{Index: 2, Name: "后续失败", Targets: []plan.TargetSnapshot{{
+			Server: "gz-3", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d3", Run: "fail-gz3"}},
+			Verify:   []runbook.Step{{Name: "v3", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r3", Run: "echo rollback"}},
+		}}},
+	}, []plan.Irreversible{{Step: "migrate", Server: "gz-1", FailureHandling: "人工恢复灰度数据库"}})
+
+	// 第一次 run 进入 gz-1 不可逆步骤，随后 gz-3 失败 -> halted。
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected first run failure after irreversible step")
+	}
+	if got, _ := ps.Get(context.Background(), p.ID); got.Status != plan.StatusHalted {
+		t.Fatalf("first run status = %s, want halted", got.Status)
+	}
+	// continue 创建最新一次 run：gz-2 已部署，但 gz-1 在 precheck 失败，未再次触达不可逆步骤。
+	if err := eng.Dispose(context.Background(), p.ID, "continue"); err == nil {
+		t.Fatal("expected continue run precheck failure")
+	}
+	if got, _ := ps.Get(context.Background(), p.ID); got.Status != plan.StatusHalted {
+		t.Fatalf("second run status = %s, want halted", got.Status)
+	}
+
+	err := eng.Dispose(context.Background(), p.ID, "rollback")
+	if err == nil || !strings.Contains(err.Error(), "人工恢复灰度数据库") {
+		t.Fatalf("dispose rollback must report older-run irreversible step with manual note, got %v", err)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("status = %s, want failed (never silently resolved) while older irreversible step exists", got.Status)
+	}
+	mu.Lock()
+	gz1RolledBack := rollbackServers["gz-1"]
+	mu.Unlock()
+	if gz1RolledBack {
+		t.Fatal("gz-1 entered an irreversible step in an older run and must never be auto-rolled back")
 	}
 }

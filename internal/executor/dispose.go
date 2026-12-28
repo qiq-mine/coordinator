@@ -3,8 +3,12 @@ package executor
 import (
 	"context"
 	"fmt"
+	"log"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/qiq-mine/coordinator/internal/plan"
 )
@@ -143,25 +147,36 @@ func (e *Engine) Dispose(ctx context.Context, planID, action string) error {
 }
 
 func (e *Engine) disposeRollback(ctx context.Context, p *plan.Plan) error {
-	runs, err := e.ListRuns(ctx, p.ID)
+	start := time.Now()
+	// 只统计真正部署阶段的 deploy_started（排除 rollback 阶段，尤其是上一次 Dispose 回滚自身
+	// 记录的 deploy_started=true，不能把它误当作可回滚目标）；无任何部署记录（如 preflight
+	// halted）时不回滚任何目标，而不是退化为“回滚全部目标”。
+	started := map[string]bool{}
+	startedRows, err := e.db.QueryContext(ctx, `
+SELECT DISTINCT server FROM run_steps
+WHERE plan_id = ? AND deploy_started = 1 AND phase <> 'rollback'`, p.ID)
 	if err != nil {
 		return err
 	}
-	started := map[string]bool{}
-	if len(runs) > 0 {
-		steps, err := e.ListSteps(ctx, runs[0].ID)
-		if err != nil {
+	for startedRows.Next() {
+		var server string
+		if err := startedRows.Scan(&server); err != nil {
+			_ = startedRows.Close()
 			return err
 		}
-		for _, st := range steps {
-			if st.DeployStarted {
-				started[st.Server] = true
-			}
-		}
+		started[server] = true
 	}
+	if err := startedRows.Err(); err != nil {
+		_ = startedRows.Close()
+		return err
+	}
+	_ = startedRows.Close()
+
+	// 不可逆步骤检查跨越该计划的全部历史 run/run_step：即使最近一次运行未触达某台机器，
+	// 只要历史 run 中该机器进入过不可逆步骤，就必须保留人工处置提示，绝不静默 resolved。
 	irreversibleByServer := map[string]map[string]bool{}
 	irrRows, err := e.db.QueryContext(ctx,
-		`SELECT server, step_name FROM run_steps WHERE plan_id = ? AND irreversible = 1`, p.ID)
+		`SELECT DISTINCT server, step_name FROM run_steps WHERE plan_id = ? AND irreversible = 1`, p.ID)
 	if err != nil {
 		return err
 	}
@@ -181,25 +196,51 @@ func (e *Engine) disposeRollback(ctx context.Context, p *plan.Plan) error {
 		return err
 	}
 	_ = irrRows.Close()
-	runID := "dispose-" + p.ID
+
+	runID := "dispose-" + uuid.NewString()
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
-	_, _ = e.db.ExecContext(ctx, `
+	if _, err := e.db.ExecContext(ctx, `
 INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
 VALUES(?, ?, ?, ?, ?, ?)`,
 		runID, p.ID, p.Project, string(plan.StatusRunning), "dispose_rollback", nowStr,
-	)
+	); err != nil {
+		return fmt.Errorf("create dispose rollback run: %w", err)
+	}
+	finishDisposeRun := func(status plan.PlanStatus, msg string) error {
+		finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		finished := time.Now().UTC()
+		_, err := e.db.ExecContext(finishCtx,
+			`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ?, duration_ms = ? WHERE id = ?`,
+			string(status), "dispose_rollback", e.scrubber.Scrub(msg),
+			finished.Format(time.RFC3339Nano), finished.Sub(start).Milliseconds(), runID,
+		)
+		if err != nil {
+			log.Printf("finalize dispose rollback run %s failed: %v", runID, err)
+		}
+		return err
+	}
+
 	rbCtx, cancel := context.WithTimeout(ctx, e.cfg.RollbackTimeout)
 	defer cancel()
 	var errs []string
+	irrServers := make([]string, 0, len(irreversibleByServer))
+	for server := range irreversibleByServer {
+		irrServers = append(irrServers, server)
+	}
+	sort.Strings(irrServers)
+	for _, server := range irrServers {
+		notes := manualHandlingNotes(p, server, irreversibleByServer[server])
+		errs = append(errs, fmt.Sprintf("%s: 已进入不可逆步骤，禁止自动回滚，请人工处置: %s", server, strings.Join(notes, "; ")))
+	}
 	for _, wave := range p.Waves {
 		for i := len(wave.Targets) - 1; i >= 0; i-- {
 			target := wave.Targets[i]
-			if len(started) > 0 && !started[target.Server] {
+			if !started[target.Server] {
 				continue
 			}
-			if steps := irreversibleByServer[target.Server]; len(steps) > 0 {
-				notes := manualHandlingNotes(p, target.Server, steps)
-				errs = append(errs, fmt.Sprintf("%s: 已进入不可逆步骤，禁止自动回滚，请人工处置: %s", target.Server, strings.Join(notes, "; ")))
+			if irreversibleByServer[target.Server] != nil {
+				// 已在上面加入全历史人工处置提示，禁止自动回滚该机器。
 				continue
 			}
 			srv := serverFromSnapshot(target)
@@ -216,9 +257,25 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 			}
 		}
 	}
+
+	finalStatus := plan.StatusResolved
 	if len(errs) > 0 {
-		_ = e.plans.SetStatus(ctx, p.ID, []plan.PlanStatus{plan.StatusHalted, plan.StatusFailed}, plan.StatusFailed)
-		return fmt.Errorf("dispose rollback failed: %v", errs)
+		finalStatus = plan.StatusFailed
 	}
-	return e.plans.SetStatus(ctx, p.ID, []plan.PlanStatus{plan.StatusHalted, plan.StatusFailed}, plan.StatusResolved)
+	if err := e.plans.SetStatus(ctx, p.ID, []plan.PlanStatus{plan.StatusHalted, plan.StatusFailed}, finalStatus); err != nil {
+		_ = finishDisposeRun(plan.StatusFailed, "update plan status: "+err.Error())
+		return err
+	}
+	finishErr := finishDisposeRun(finalStatus, strings.Join(errs, "; "))
+	if len(errs) > 0 {
+		rollbackErr := fmt.Errorf("dispose rollback failed: %v", errs)
+		if finishErr != nil {
+			return fmt.Errorf("%w (finalize dispose run: %v)", rollbackErr, finishErr)
+		}
+		return rollbackErr
+	}
+	if finishErr != nil {
+		return fmt.Errorf("dispose rollback completed but finalize run failed: %w", finishErr)
+	}
+	return nil
 }

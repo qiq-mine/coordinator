@@ -22,18 +22,19 @@ import (
 
 // Server 提供 coordinator HTTP API、SSE 与静态前端托管。
 type Server struct {
-	guard    *TokenGuard
-	scrubber *redact.Scrubber
-	inv      *inventory.Manager
-	obs      *observe.Store
-	kh       *channel.KnownHostsStore
-	plans    *plan.Store
-	exec     *executor.Engine
-	agents   *agents.Runtime
-	suggest  *suggest.Store
-	patrol   *patrol.Patrol
-	staticFS fs.FS
-	mux      *http.ServeMux
+	guard       *TokenGuard
+	scrubber    *redact.Scrubber
+	inv         *inventory.Manager
+	obs         *observe.Store
+	kh          *channel.KnownHostsStore
+	plans       *plan.Store
+	exec        *executor.Engine
+	agents      *agents.Runtime
+	suggest     *suggest.Store
+	patrol      *patrol.Patrol
+	staticFS    fs.FS
+	mux         *http.ServeMux
+	shutdownCtx context.Context
 }
 
 // Config 汇总 Web Server 依赖。
@@ -49,6 +50,7 @@ type Config struct {
 	Suggestions   *suggest.Store
 	Patrol        *patrol.Patrol
 	StaticFS      fs.FS
+	ShutdownCtx   context.Context
 }
 
 // NewServer 创建 HTTP 服务并注册全部路由。
@@ -57,19 +59,24 @@ func NewServer(cfg Config) *Server {
 	if scrubber == nil {
 		scrubber = redact.NewScrubber()
 	}
+	shutdownCtx := cfg.ShutdownCtx
+	if shutdownCtx == nil {
+		shutdownCtx = context.Background()
+	}
 	s := &Server{
-		guard:    NewTokenGuard(cfg.OperatorToken),
-		scrubber: scrubber,
-		inv:      cfg.Inventory,
-		obs:      cfg.Observe,
-		kh:       cfg.KnownHosts,
-		plans:    cfg.Plans,
-		exec:     cfg.Executor,
-		agents:   cfg.Agents,
-		suggest:  cfg.Suggestions,
-		patrol:   cfg.Patrol,
-		staticFS: cfg.StaticFS,
-		mux:      http.NewServeMux(),
+		guard:       NewTokenGuard(cfg.OperatorToken),
+		scrubber:    scrubber,
+		inv:         cfg.Inventory,
+		obs:         cfg.Observe,
+		kh:          cfg.KnownHosts,
+		plans:       cfg.Plans,
+		exec:        cfg.Executor,
+		agents:      cfg.Agents,
+		suggest:     cfg.Suggestions,
+		patrol:      cfg.Patrol,
+		staticFS:    cfg.StaticFS,
+		mux:         http.NewServeMux(),
+		shutdownCtx: shutdownCtx,
 	}
 	if s.agents != nil && s.exec != nil {
 		s.agents.SetOnPlanApproved(s.startApprovedPlan)
@@ -585,7 +592,10 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.exec == nil {
 		writeSSE(w, flusher, "ping", map[string]string{"status": "ok"})
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-s.shutdownCtx.Done():
+		}
 		return
 	}
 	ch, cancel := s.exec.Events().Subscribe()
@@ -593,8 +603,13 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 
 	writeSSE(w, flusher, "connected", map[string]string{"status": "ok"})
 	for {
+		if s.shutdownCtx.Err() != nil {
+			return
+		}
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.shutdownCtx.Done():
 			return
 		case ev, open := <-ch:
 			if !open {

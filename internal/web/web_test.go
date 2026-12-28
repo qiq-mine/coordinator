@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -585,5 +586,84 @@ deployments:
 	}
 	if invMgr.Current().Servers[0].Name != "gz-9" {
 		t.Fatalf("expected reloaded server gz-9, got %s", invMgr.Current().Servers[0].Name)
+	}
+}
+
+func TestEventsSSE_ClosesWhenShutdownSignalFires(t *testing.T) {
+	for _, withExecutor := range []bool{false, true} {
+		name := "without-executor"
+		if withExecutor {
+			name = "connected-executor"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := store.Open(filepath.Join(dir, "sse.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if err := store.Migrate(context.Background(), db); err != nil {
+				t.Fatal(err)
+			}
+			ps := plan.NewStore(db)
+			cfg := Config{
+				OperatorToken: "secret-operator-token",
+				Scrubber:      redact.NewScrubber(),
+				Plans:         ps,
+			}
+			stopCtx, cancel := context.WithCancel(context.Background())
+			cfg.ShutdownCtx = stopCtx
+			if withExecutor {
+				cfg.Executor = newDummyExecutor(db, ps)
+			}
+			srv := NewServer(cfg)
+			ts := httptest.NewServer(srv.Handler())
+			t.Cleanup(ts.Close)
+
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/events", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			br := bufio.NewReader(resp.Body)
+			// Wait until the handler has registered the stream and flushed the initial event (through its blank line).
+			wantEvent := "event: ping"
+			if withExecutor {
+				wantEvent = "event: connected"
+			}
+			sawEvent := false
+			for {
+				line, readErr := br.ReadString('\n')
+				if readErr != nil {
+					t.Fatalf("SSE stream closed before initial event: %v", readErr)
+				}
+				if strings.TrimSpace(line) == wantEvent {
+					sawEvent = true
+					continue
+				}
+				if sawEvent && strings.TrimSpace(line) == "" {
+					break
+				}
+			}
+
+			cancel()
+			eof := make(chan error, 1)
+			go func() {
+				_, readErr := br.ReadByte()
+				eof <- readErr
+			}()
+			select {
+			case readErr := <-eof:
+				if readErr == nil {
+					t.Fatal("expected SSE stream to close on shutdown signal")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("SSE stream stayed open after shutdown signal")
+			}
+		})
 	}
 }

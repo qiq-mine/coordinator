@@ -210,6 +210,10 @@ func main() {
 		log.Fatalf("load embedded web dist: %v", err)
 	}
 
+	// 优雅停机信号上下文：同时注入 SSE，使停机时优先关闭 /api/events 长连接。
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
 	webSrv := web.NewServer(web.Config{
 		OperatorToken: cfg.OperatorToken,
 		Scrubber:      scrubber,
@@ -222,6 +226,7 @@ func main() {
 		Suggestions:   suggestStore,
 		Patrol:        patrolScheduler,
 		StaticFS:      staticFS,
+		ShutdownCtx:   sigCtx,
 	})
 
 	httpSrv := &http.Server{
@@ -230,9 +235,6 @@ func main() {
 	}
 
 	// 优雅停机
-	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-
 	go patrolScheduler.Start(sigCtx)
 
 	go func() {
@@ -244,10 +246,14 @@ func main() {
 
 	<-sigCtx.Done()
 	log.Println("shutting down coordinator...")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
-	if err := execEngine.Shutdown(shutdownCtx); err != nil {
+	// HTTP 停机与执行器回滚使用独立超时，避免 SSE/HTTP 等待耗尽执行器回滚预算。
+	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), 15*time.Second)
+	_ = httpSrv.Shutdown(httpShutdownCtx)
+	cancelHTTP()
+
+	execShutdownCtx, cancelExec := context.WithTimeout(context.Background(), cfg.RollbackTimeout+30*time.Second)
+	if err := execEngine.Shutdown(execShutdownCtx); err != nil {
 		log.Printf("executor shutdown timed out: %v", err)
 	}
+	cancelExec()
 }

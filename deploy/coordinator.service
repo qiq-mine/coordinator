@@ -13,7 +13,8 @@ ExecStart=/opt/coordinator/coordinator
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
-TimeoutStopSec=30
+# 必须覆盖独立 HTTP 停机(15s) + RollbackTimeout(默认 5m) + 收尾余量。
+TimeoutStopSec=6min
 
 NoNewPrivileges=true
 PrivateTmp=true

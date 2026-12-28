@@ -192,3 +192,55 @@ func TestValidateReadOnlyCommand_R1ProcessNetworkArgAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateReadOnlyCommand_R8SymlinkFlagsAndSensitiveFilenames(t *testing.T) {
+	for _, cmd := range []string{
+		"ls -la /srv/portal",
+		"ls -lah /srv/portal",
+		"du -sh /srv/portal",
+		"cat /srv/portal/VERSION",
+		"head -n 20 /var/log/portal.log",
+		"Get-Content C:\\logs\\portal.log",
+		"Get-ChildItem C:\\srv\\portal",
+	} {
+		osName := "linux"
+		if strings.HasPrefix(cmd, "Get-") {
+			osName = "windows"
+		}
+		if err := ValidateReadOnlyCommand(cmd, osName); err != nil {
+			t.Errorf("expected read-only command allowed: %q, got %v", cmd, err)
+		}
+	}
+
+	blocked := []struct {
+		cmd string
+		os  string
+	}{
+		{"ls -L /srv/portal", "linux"},
+		{"ls -lL /srv/portal", "linux"},
+		{"ls --dereference /srv/portal", "linux"},
+		{"du -L -sh /srv/portal", "linux"},
+		{"du --dereference -sh /srv/portal", "linux"},
+		{"cat /opt/app/.env", "linux"},
+		{"cat /srv/portal/.env.production", "linux"},
+		{"cat /srv/portal/id_rsa", "linux"},
+		{"cat /srv/portal/id_ed25519.pub", "linux"},
+		{"cat /srv/portal/server.key", "linux"},
+		{"cat /opt/app/private.pem", "linux"},
+		{"cat /opt/app/credentials.json", "linux"},
+		{"head -n 10 /srv/portal/.netrc", "linux"},
+		{"ls /srv/portal/.ssh", "linux"},
+		{"ls /opt/app/.ssh/id_ed25519", "linux"},
+		{"Get-Content C:\\srv\\portal\\.env", "windows"},
+		{"Get-Content C:\\portal\\.env.local", "windows"},
+		{"Get-Content C:\\portal\\id_rsa", "windows"},
+		{"Get-Content C:\\logs\\server.pem", "windows"},
+		{"Get-ChildItem C:\\srv\\portal\\.ssh", "windows"},
+		{"Get-Content C:\\portal\\credentials.json", "windows"},
+	}
+	for _, tc := range blocked {
+		if err := ValidateReadOnlyCommand(tc.cmd, tc.os); err == nil {
+			t.Errorf("expected %s command blocked: %q", tc.os, tc.cmd)
+		}
+	}
+}

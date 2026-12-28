@@ -308,7 +308,8 @@ func validatePathCommandReadOnly(cmd string, args []string) error {
 			"-l": true, "-a": true, "-A": true, "-h": true, "-t": true, "-r": true,
 			"-R": true, "-d": true, "-1": true, "-F": true, "-n": true, "-i": true,
 			"-s": true, "-u": true, "-S": true, "-X": true, "-p": true, "-C": true,
-			"-o": true, "-g": true, "-L": true, "-H": true, "-q": true, "--color=never": true,
+			"-o": true, "-g": true, "-H": true, "-q": true, "--color=never": true,
+			// 明确不包含 -L/--dereference：禁止跟随目标机符号链接读取根目录外内容。
 		},
 		"df": {
 			"-h": true, "-H": true, "-P": true, "-k": true, "-m": true, "-g": true,
@@ -316,7 +317,8 @@ func validatePathCommandReadOnly(cmd string, args []string) error {
 		},
 		"du": {
 			"-h": true, "-s": true, "-a": true, "-b": true, "-k": true, "-m": true,
-			"-g": true, "-c": true, "-x": true, "-L": true, "-P": true, "-d": true,
+			"-g": true, "-c": true, "-x": true, "-P": true, "-d": true,
+			// 明确不包含 -L/--dereference：禁止跟随符号链接/junction。
 		},
 	}
 	flags := allowedFlags[cmd]
@@ -659,6 +661,13 @@ func isShortFlagCluster(arg string, allowed map[string]bool) bool {
 	return true
 }
 
+// isAllowedLinuxReadOnlyPath 限定协调端只读排查的可读面为 linuxReadOnlyRoots 六个目录，
+// 不因符号链接风险而自动放宽根目录；同时按文件名拒绝 .env、私钥与凭据文件。
+//
+// 残余风险：这里是协调端词法校验，不会 SSH/HTTP 到目标机解析符号链接。若部署目录内
+// 已有指向根目录外（如 /etc）的符号链接，显式路径 `cat <link>/shadow` 仍可能在目标机
+// 读到根目录外文件。因此已拒绝所有 -L/--dereference，并要求目标机部署目录与只读账号
+// 权限受控；白名单内普通文件内容仍会进入排查报告与模型上下文（仅做密钥脱敏）。
 func isAllowedLinuxReadOnlyPath(p string) bool {
 	if p == "" || !strings.HasPrefix(p, "/") || strings.Contains(p, "\\") {
 		return false
@@ -669,8 +678,50 @@ func isAllowedLinuxReadOnlyPath(p string) bool {
 		}
 	}
 	cleaned := path.Clean(p)
+	if isDeniedReadOnlyPath(cleaned) {
+		return false
+	}
 	for _, root := range linuxReadOnlyRoots {
 		if cleaned == root || strings.HasPrefix(cleaned, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// isDeniedReadOnlyPath 拒绝 .env、私钥、凭据文件名及常见凭据目录段，Linux/Windows 共用。
+func isDeniedReadOnlyPath(p string) bool {
+	norm := strings.ReplaceAll(p, "\\", "/")
+	norm = path.Clean(norm)
+	segs := strings.Split(norm, "/")
+	if len(segs) == 0 {
+		return false
+	}
+	for _, seg := range segs {
+		lowSeg := strings.ToLower(seg)
+		switch lowSeg {
+		case ".ssh", ".aws", ".kube", ".gnupg", ".docker":
+			return true
+		}
+	}
+	base := strings.ToLower(segs[len(segs)-1])
+	if base == ".env" || strings.HasPrefix(base, ".env.") {
+		return true
+	}
+	switch base {
+	case "credentials", "credentials.json", "credentials.yml", "credentials.yaml",
+		"secret", "secrets", "token", "password",
+		".netrc", ".npmrc", ".pypirc", ".git-credentials",
+		"authorized_keys", "known_hosts":
+		return true
+	}
+	for _, prefix := range []string{"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"} {
+		if base == prefix || strings.HasPrefix(base, prefix+".") {
+			return true
+		}
+	}
+	for _, ext := range []string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"} {
+		if strings.HasSuffix(base, ext) {
 			return true
 		}
 	}
@@ -914,8 +965,14 @@ func validateWindowsWinEventReadOnly(args []string) error {
 	return nil
 }
 
+// isAllowedWindowsReadOnlyPath 限定可读面为 windowsReadOnlyTopDirs 顶层目录，并拒绝
+// .env、私钥、凭据文件名；与 Linux 一样，词法校验无法阻止目标机已有 junction/符号链接
+// 指向根外，残余风险见 isAllowedLinuxReadOnlyPath 注释，不通过放宽根目录规避。
 func isAllowedWindowsReadOnlyPath(p string) bool {
 	if p == "" || strings.ContainsAny(p, "*?") {
+		return false
+	}
+	if isDeniedReadOnlyPath(p) {
 		return false
 	}
 	norm := strings.ReplaceAll(p, "/", "\\")

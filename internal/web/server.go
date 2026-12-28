@@ -591,7 +591,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.exec == nil {
-		writeSSE(w, flusher, "ping", map[string]string{"status": "ok"})
+		writeSSE(w, flusher, s.scrubber, "ping", map[string]string{"status": "ok"})
 		select {
 		case <-r.Context().Done():
 		case <-s.shutdownCtx.Done():
@@ -601,7 +601,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	ch, cancel := s.exec.Events().Subscribe()
 	defer cancel()
 
-	writeSSE(w, flusher, "connected", map[string]string{"status": "ok"})
+	writeSSE(w, flusher, s.scrubber, "connected", map[string]string{"status": "ok"})
 	for {
 		if s.shutdownCtx.Err() != nil {
 			return
@@ -615,7 +615,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			writeSSE(w, flusher, ev.Type, ev)
+			writeSSE(w, flusher, s.scrubber, ev.Type, ev)
 		}
 	}
 }
@@ -634,20 +634,20 @@ func (s *Server) handleChatSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.agents == nil {
-		writeSSE(w, flusher, "text", map[string]string{"text": "智能体运行时未配置"})
-		writeSSE(w, flusher, "done", map[string]string{})
+		writeSSE(w, flusher, s.scrubber, "text", map[string]string{"text": "智能体运行时未配置"})
+		writeSSE(w, flusher, s.scrubber, "done", map[string]string{})
 		return
 	}
 	_ = s.agents.ChatStreamSession(r.Context(), body.SessionID, body.Message, func(ev agents.StreamEvent) {
 		switch ev.Type {
 		case "plan_card":
 			if p, ok := ev.PlanCard.(*plan.Plan); ok {
-				writeSSE(w, flusher, "plan_card", BuildPlanCardView(p, nil, s.scrubber))
+				writeSSE(w, flusher, s.scrubber, "plan_card", BuildPlanCardView(p, nil, s.scrubber))
 				return
 			}
-			writeSSE(w, flusher, "plan_card", ev.PlanCard)
+			writeSSE(w, flusher, s.scrubber, "plan_card", ev.PlanCard)
 		default:
-			writeSSE(w, flusher, ev.Type, ev)
+			writeSSE(w, flusher, s.scrubber, ev.Type, ev)
 		}
 	})
 }

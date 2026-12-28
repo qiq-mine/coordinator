@@ -15,6 +15,8 @@ var (
 	rePlanIDSafe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	reSHA256      = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	reServiceSafe = regexp.MustCompile(`^[A-Za-z0-9._@:-]{1,128}$`)
+	reLinuxDir    = regexp.MustCompile(`^/[A-Za-z0-9._@+/-]+$`)
+	reWindowsDir  = regexp.MustCompile(`^[A-Za-z]:[\\/][A-Za-z0-9._@+\\/-]*$`)
 )
 
 // RenderSpec 使用白名单变量与严格格式校验渲染整个 Spec，按目标 OS 执行 single-quote 转义。
@@ -64,6 +66,9 @@ func RenderSpec(spec Spec, vars Vars, osName string) (Spec, error) {
 }
 
 func renderCommand(tmpl string, vars Vars, osName string) (string, error) {
+	if err := rejectQuotedPlaceholders(tmpl); err != nil {
+		return "", err
+	}
 	var renderErr error
 	replaced := rePlaceholder.ReplaceAllStringFunc(tmpl, func(m string) string {
 		if renderErr != nil {
@@ -84,6 +89,57 @@ func renderCommand(tmpl string, vars Vars, osName string) (string, error) {
 		return "", fmt.Errorf("unresolved or malformed template placeholder remaining")
 	}
 	return replaced, nil
+}
+
+func rejectQuotedPlaceholders(tmpl string) error {
+	matches := rePlaceholder.FindAllStringIndex(tmpl, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	matchIdx := 0
+	quote := byte(0)
+	for i := 0; i < len(tmpl); i++ {
+		if matchIdx < len(matches) && i == matches[matchIdx][0] {
+			start, end := matches[matchIdx][0], matches[matchIdx][1]
+			adjacentQuote := (start > 0 && (tmpl[start-1] == '\'' || tmpl[start-1] == '"')) ||
+				(end < len(tmpl) && (tmpl[end] == '\'' || tmpl[end] == '"'))
+			if quote != 0 || adjacentQuote {
+				return fmt.Errorf("template placeholder %s must not be wrapped in quotes or nested inside quotes", tmpl[start:end])
+			}
+			i = end - 1
+			matchIdx++
+			continue
+		}
+		c := tmpl[i]
+		if quote == 0 {
+			switch c {
+			case '\'', '"':
+				quote = c
+			case '\\':
+				if i+1 < len(tmpl) {
+					i++
+				}
+			}
+			continue
+		}
+		if quote == '\'' {
+			if c == '\'' {
+				if i+1 < len(tmpl) && tmpl[i+1] == '\'' {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		// double quoted
+		if c == '"' {
+			quote = 0
+		} else if c == '\\' && i+1 < len(tmpl) {
+			i++
+		}
+	}
+	return nil
 }
 
 func lintErrorSummary(issues []LintIssue) string {
@@ -172,8 +228,8 @@ func validateDir(dir string) error {
 	if strings.ContainsAny(dir, "\x00\r\n\t") {
 		return fmt.Errorf("dir contains control characters")
 	}
-	// 检查路径穿越
 	normalized := strings.ReplaceAll(dir, "\\", "/")
+	// 检查路径穿越
 	for _, seg := range strings.Split(normalized, "/") {
 		if seg == ".." {
 			return fmt.Errorf("dir must not contain '..': %q", dir)
@@ -190,6 +246,13 @@ func validateDir(dir string) error {
 	}
 	if isWinAbs && len(strings.Trim(normalized[2:], "/")) == 0 {
 		return fmt.Errorf("dir must not be drive root: %q", dir)
+	}
+	if isLinuxAbs {
+		if !reLinuxDir.MatchString(dir) {
+			return fmt.Errorf("dir contains forbidden characters: %q", dir)
+		}
+	} else if !reWindowsDir.MatchString(dir) {
+		return fmt.Errorf("dir contains forbidden characters: %q", dir)
 	}
 	return nil
 }
@@ -214,8 +277,8 @@ func validateHTTPURL(field, raw string) error {
 	if raw == "" {
 		return fmt.Errorf("missing variable {{%s}}", field)
 	}
-	if strings.ContainsAny(raw, "\r\n\t ") {
-		return fmt.Errorf("%s contains invalid whitespace: %q", field, raw)
+	if strings.ContainsAny(raw, "\x00\r\n\t \"'`$(){}<>|\\^;") {
+		return fmt.Errorf("%s contains forbidden characters: %q", field, raw)
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {

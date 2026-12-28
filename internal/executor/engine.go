@@ -217,21 +217,6 @@ func (e *Engine) acquireProjectLockDB(ctx context.Context, project, planID strin
 	return err == nil && n == 1
 }
 
-// ensureProjectLockDB 允许执行器沿用批准阶段已为本计划占用的 project_locks，
-// 但仍拒绝任何由其它计划持有的项目锁。
-func (e *Engine) ensureProjectLockDB(ctx context.Context, project, planID string) bool {
-	if e.acquireProjectLockDB(ctx, project, planID) {
-		return true
-	}
-	var owner string
-	if err := e.db.QueryRowContext(ctx,
-		`SELECT plan_id FROM project_locks WHERE project = ?`, project,
-	).Scan(&owner); err != nil {
-		return false
-	}
-	return owner == planID
-}
-
 func (e *Engine) releaseProjectLockDB(project, planID string) {
 	_, _ = e.db.ExecContext(context.Background(),
 		`DELETE FROM project_locks WHERE project = ? AND plan_id = ?`,
@@ -295,10 +280,6 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
 	}
-	if !e.ensureProjectLockDB(parentCtx, p.Project, p.ID) {
-		e.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
-	}
 	execCtx, execCancel := context.WithCancel(parentCtx)
 	e.activeProjects[p.Project] = true
 	e.runningCancels[p.ID] = execCancel
@@ -316,16 +297,22 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 	}()
 
 	runID := "run-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
-	nowStr := start.UTC().Format(time.RFC3339Nano)
-	if _, err := e.db.ExecContext(execCtx, `
-INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
-VALUES(?, ?, ?, ?, ?, ?)`,
-		runID, p.ID, p.Project, string(plan.StatusRunning), "preflight", nowStr,
-	); err != nil {
+	// 1. 原子认领计划并创建 run：approved -> running 与 plan_runs 插入在同一事务完成。
+	// 若期间计划已被 CancelApproved 撤回，认领失败且不产生任何 run，避免 cancelled/halted 分裂。
+	if err := e.claimApprovedForExecution(execCtx, p, runID, start); err != nil {
 		return err
 	}
+	p.Status = plan.StatusRunning
+	e.events.Publish(Event{
+		Type:    "run_started",
+		PlanID:  p.ID,
+		RunID:   runID,
+		Project: p.Project,
+		Status:  string(plan.StatusRunning),
+		Message: "开始执行已批准计划",
+	})
 
-	// 1. 执行前复核现状（若与 Basis 不一致，直接 halted phase=preflight，不回滚，但仍触发经验沉淀与诊断钩子）
+	// 2. 执行前复核现状（若与 Basis 不一致，直接 halted phase=preflight，不回滚，但仍触发经验沉淀与诊断钩子）
 	if e.prober != nil {
 		if mismatch := e.preflightCheck(execCtx, p); mismatch != "" {
 			e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", mismatch, start)
@@ -335,23 +322,6 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 			return fmt.Errorf("preflight mismatch: %s", mismatch)
 		}
 	}
-
-	// 2. 原子置为 running
-	if err := e.plans.SetStatus(execCtx, p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
-		e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", err.Error(), start)
-		if e.hooks.OnHalted != nil {
-			e.hooks.OnHalted(context.Background(), p, "preflight", err.Error())
-		}
-		return err
-	}
-	e.events.Publish(Event{
-		Type:    "run_started",
-		PlanID:  p.ID,
-		RunID:   runID,
-		Project: p.Project,
-		Status:  string(plan.StatusRunning),
-		Message: "开始执行已批准计划",
-	})
 
 	// 3. 启动整体看门狗 ctx（回滚绝不复用此 ctx）
 	watchCtx, watchCancel := context.WithTimeout(execCtx, e.watchdogDuration(p))
@@ -556,6 +526,77 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	if latest, getErr := e.plans.Get(context.Background(), planID); getErr == nil && e.hooks.OnFailed != nil {
 		e.hooks.OnFailed(context.Background(), latest, "execute_start", msg)
 	}
+	return nil
+}
+
+// claimApprovedForExecution 在单个 SQLite 事务内完成项目锁校验/占位、
+// approved -> running 状态认领与 plan_runs 插入，彻底关闭“复核期间仍为 approved
+// 而被 CancelApproved 并发撤回”导致 plans=cancelled 与 plan_runs=halted 分裂的窗口。
+func (e *Engine) claimApprovedForExecution(ctx context.Context, p *plan.Plan, runID string, start time.Time) error {
+	tx, err := e.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE plans SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		string(plan.StatusRunning), nowStr, p.ID, string(plan.StatusApproved),
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		var status string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM plans WHERE id = ?`, p.ID).Scan(&status)
+		if err == sql.ErrNoRows {
+			return plan.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: plan %s status is %s (want approved)", plan.ErrInvalidState, p.ID, status)
+	}
+
+	var project string
+	if err := tx.QueryRowContext(ctx, `SELECT project FROM plans WHERE id = ?`, p.ID).Scan(&project); err != nil {
+		return err
+	}
+
+	// 沿用批准阶段的占位锁；也兼容历史 approved 计划或 Dispose 继续执行时无锁的情况。
+	res, err = tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		project, p.ID, nowStr,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ = res.RowsAffected()
+	if n != 1 {
+		var owner string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT plan_id FROM project_locks WHERE project = ?`, project,
+		).Scan(&owner); err != nil {
+			return err
+		}
+		if owner != p.ID {
+			return fmt.Errorf("%w: %s", ErrProjectBusy, project)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
+VALUES(?, ?, ?, ?, ?, ?)`,
+		runID, p.ID, project, string(plan.StatusRunning), "preflight", start.UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	p.Project = project
 	return nil
 }
 

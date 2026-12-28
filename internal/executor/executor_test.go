@@ -1097,7 +1097,8 @@ func TestEngine_RecoverOnStartup_CleansPreflightApprovedOrphanLockAndRun(t *test
 			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
 		}}},
 	}, nil)
-	// Simulate crash during preflight: approval reservation lock is already held and a run was created.
+	// 模拟旧版本/异常遗留的 preflight 崩溃状态：计划仍为 approved 且已存在运行中 run。
+	// 新实现会在 preflight 前原子认领为 running，此用例继续保障升级与遗留数据可恢复。
 	if _, err := eng.db.ExecContext(context.Background(), `
 INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
 VALUES(?, ?, ?, ?, ?, ?)`,
@@ -1450,5 +1451,130 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	got, _ := ps.Get(context.Background(), p.ID)
 	if got.Status != plan.StatusFailed {
 		t.Fatalf("status after rejected dispose rollback = %s, want failed", got.Status)
+	}
+}
+
+func TestEngine_AtomicClaimBeforePreflightPreventsCancelRace(t *testing.T) {
+	preflightStarted := make(chan struct{})
+	releasePreflight := make(chan struct{})
+	var blockOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releasePreflight) }) }
+	defer release()
+
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			blockOnce.Do(func() {
+				close(preflightStarted)
+				<-releasePreflight
+			})
+			return channel.ExecResult{Output: probeHealthyOut("v9.9.9"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-preflight-race", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	done := make(chan error, 1)
+	go func() { done <- eng.Execute(context.Background(), p.ID) }()
+	select {
+	case <-preflightStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("preflight did not start")
+	}
+
+	// 进入 preflight 前必须已原子认领为 running 并创建 running run，
+	// 此时 CancelApproved 必须失败，不能出现 plans=cancelled 与 plan_runs=halted 分裂。
+	got, err := ps.Get(context.Background(), p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != plan.StatusRunning {
+		t.Fatalf("plan status during preflight = %s, want running", got.Status)
+	}
+	runs, err := eng.ListRuns(context.Background(), p.ID)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("expected exactly one in-flight run during preflight, err=%v runs=%+v", err, runs)
+	}
+	if runs[0].Status != string(plan.StatusRunning) || runs[0].Phase != "preflight" {
+		t.Fatalf("run during preflight = (%s,%s), want running/preflight", runs[0].Status, runs[0].Phase)
+	}
+
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
+	if err := ps.CancelApproved(authCtx, p.ID); !errors.Is(err, plan.ErrInvalidState) {
+		t.Fatalf("CancelApproved during preflight = %v, want ErrInvalidState", err)
+	}
+
+	release()
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "preflight mismatch") {
+		t.Fatalf("Execute error = %v, want preflight mismatch", err)
+	}
+
+	got, err = ps.Get(context.Background(), p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("plan status after preflight mismatch = %s, want halted (never cancelled)", got.Status)
+	}
+	runs, err = eng.ListRuns(context.Background(), p.ID)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("expected halted run after preflight mismatch, err=%v runs=%+v", err, runs)
+	}
+	if runs[0].Status != string(plan.StatusHalted) || runs[0].Phase != "preflight" {
+		t.Fatalf("run after preflight mismatch = (%s,%s), want halted/preflight", runs[0].Status, runs[0].Phase)
+	}
+	var cancelledPlans int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM plans WHERE id = ? AND status = 'cancelled'`, p.ID).Scan(&cancelledPlans); err != nil {
+		t.Fatal(err)
+	}
+	if cancelledPlans != 0 {
+		t.Fatal("plan must not be cancelled after execution claimed it")
+	}
+}
+
+func TestEngine_ClaimRejectsCancelledPlanWithoutRunOrLock(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, nil, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-claim-lost", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
+	if err := ps.CancelApproved(authCtx, p.ID); err != nil {
+		t.Fatalf("CancelApproved: %v", err)
+	}
+	// 模拟 Execute 已读到 approved 快照后、认领前被 CancelApproved 抢先提交。
+	if err := eng.claimApprovedForExecution(context.Background(), p, "run-claim-lost", time.Now()); !errors.Is(err, plan.ErrInvalidState) {
+		t.Fatalf("claim after cancel = %v, want ErrInvalidState", err)
+	}
+
+	got, err := ps.Get(context.Background(), p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != plan.StatusCancelled {
+		t.Fatalf("plan status = %s, want cancelled", got.Status)
+	}
+	var runs, locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM plan_runs WHERE plan_id = ?`, p.ID).Scan(&runs); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 0 || locks != 0 {
+		t.Fatalf("lost claim must not create run or lock: runs=%d locks=%d", runs, locks)
 	}
 }

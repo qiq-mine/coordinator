@@ -151,3 +151,44 @@ func TestValidateReadOnlyCommand_StrictArgvAndPathPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateReadOnlyCommand_R1ProcessNetworkArgAllowlist(t *testing.T) {
+	allowed := []string{
+		"ps aux",
+		"ps -ef",
+		"ps -eo pid,stat,command",
+		"ps -p 1234 -o pid,cmd",
+		"ps -ef --forest",
+		"ss -tulpn",
+		"ss -lntp",
+		"ss -tan",
+		"ss -s",
+		"ss -p -t -a",
+		"ss state established",
+		"ss -A tcp -l",
+		"netstat -tulpn",
+		"netstat -an",
+		"netstat -rn",
+	}
+	for _, cmd := range allowed {
+		if err := ValidateReadOnlyCommand(cmd, "linux"); err != nil {
+			t.Errorf("expected read-only command allowed: %q, got %v", cmd, err)
+		}
+	}
+	blocked := []string{
+		"ss --kill state established",
+		"ss -K dst 10.0.0.1",
+		"ss -tK dst 10.0.0.1",
+		"ss -Ktn state established",
+		"ss --kill",
+		"ps --kill 1234",
+		"ps -K 1234",
+		"netstat -K",
+		"netstat --kill",
+	}
+	for _, cmd := range blocked {
+		if err := ValidateReadOnlyCommand(cmd, "linux"); err == nil {
+			t.Errorf("expected destructive/unknown command blocked: %q", cmd)
+		}
+	}
+}

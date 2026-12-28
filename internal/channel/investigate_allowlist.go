@@ -101,7 +101,7 @@ func validateLinuxReadOnly(args []string) error {
 	case "readlink":
 		return validateReadlinkReadOnly(rest)
 	case "ps", "ss", "netstat":
-		return validateOptionOnlyReadOnly(cmd, rest)
+		return validateProcessNetworkReadOnly(cmd, rest)
 	case "uname":
 		return validateUnameReadOnly(rest)
 	case "uptime":
@@ -381,10 +381,223 @@ func validateReadlinkReadOnly(args []string) error {
 	return nil
 }
 
-func validateOptionOnlyReadOnly(cmd string, args []string) error {
-	for _, a := range args {
+func validateProcessNetworkReadOnly(cmd string, args []string) error {
+	switch cmd {
+	case "ps":
+		return validatePSReadOnly(args)
+	case "ss":
+		return validateSSReadOnly(args)
+	case "netstat":
+		return validateNetstatReadOnly(args)
+	default:
+		return fmt.Errorf("command %q not in process/network read-only allowlist", cmd)
+	}
+}
+
+// shortOptionValue 解析只读命令的短选项簇，返回取值的选项及其值（若有）。
+// 仅允许白名单中的短选项；遇到带值选项且后面没有字符时，从 next 取下一个参数。
+func shortOptionValue(cmd, arg string, allowed map[byte]bool, valueOpts map[byte]bool, next string, hasNext bool) (consumedNext bool, value string, err error) {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
+		return false, "", fmt.Errorf("%s flag %q is not allowed in read-only command", cmd, arg)
+	}
+	for i := 1; i < len(arg); i++ {
+		c := arg[i]
+		if !allowed[c] {
+			return false, "", fmt.Errorf("%s flag %q is not allowed in read-only command", cmd, arg)
+		}
+		if valueOpts[c] {
+			if i+1 < len(arg) {
+				// 值紧随选项字符，仅允许 -oVALUE 这类简单取值。
+				return false, arg[i+1:], nil
+			}
+			if !hasNext {
+				return false, "", fmt.Errorf("%s flag %q requires a value", cmd, arg)
+			}
+			return true, next, nil
+		}
+	}
+	return false, "", nil
+}
+
+func validatePSReadOnly(args []string) error {
+	// ps 的短选项按白名单逐个校验，禁止任何未知/写操作参数。
+	allowed := make(map[byte]bool)
+	for _, c := range []byte("aAcCefFgGjlmMnNoOpPrRsStTuvwWxXyL") {
+		allowed[c] = true
+	}
+	valueOpts := map[byte]bool{
+		'p': true, 'o': true, 'O': true, 'C': true, 'g': true, 'G': true,
+		'U': true, 'u': true, 't': true, 'q': true, 'N': true,
+	}
+	longAllowed := map[string]bool{
+		"--forest": true, "--no-headers": true, "--headers": true,
+	}
+	if len(args) == 0 {
+		return fmt.Errorf("ps requires read-only selection flags")
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "" {
+			return fmt.Errorf("ps empty argument is not allowed")
+		}
+		if strings.HasPrefix(a, "--") {
+			name, val, hasEq := strings.Cut(a, "=")
+			if longAllowed[name] && !hasEq {
+				continue
+			}
+			switch name {
+			case "--sort", "--format", "--cols":
+				if !hasEq {
+					if i+1 >= len(args) {
+						return fmt.Errorf("ps flag %q requires a value", name)
+					}
+					i++
+					val = args[i]
+				}
+				if !reSafeOption.MatchString(val) {
+					return fmt.Errorf("ps flag %q has invalid value %q", name, val)
+				}
+			default:
+				return fmt.Errorf("ps flag %q is not allowed in read-only command", a)
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			hasNext := i+1 < len(args)
+			next := ""
+			if hasNext {
+				next = args[i+1]
+			}
+			consumed, val, err := shortOptionValue("ps", a, allowed, valueOpts, next, hasNext)
+			if err != nil {
+				return err
+			}
+			if consumed {
+				i++
+			}
+			if val != "" && !reSafeOption.MatchString(val) {
+				return fmt.Errorf("ps option value %q is invalid", val)
+			}
+			continue
+		}
+		// BSD 风格组合选项，例如 ps aux / ps axww；仅接受白名单字符。
+		if len(a) > 16 {
+			return fmt.Errorf("ps argument %q is not allowed", a)
+		}
+		for _, r := range a {
+			if r > 127 || !allowed[byte(r)] {
+				return fmt.Errorf("ps argument %q is not allowed", a)
+			}
+		}
+	}
+	return nil
+}
+
+func validateSSReadOnly(args []string) error {
+	allowed := make(map[byte]bool)
+	for _, c := range []byte("tuwxlarpnesmoi406HA") {
+		allowed[c] = true
+	}
+	valueOpts := map[byte]bool{'A': true}
+	longAllowed := map[string]bool{
+		"--tcp": true, "--udp": true, "--raw": true, "--unix": true,
+		"--packet": true, "--listening": true, "--all": true, "--numeric": true,
+		"--processes": true, "--extended": true, "--options": true, "--summary": true,
+		"--info": true, "--memory": true, "--ipv4": true, "--ipv6": true,
+		"--no-header": true, "--no-headers": true, "--diag": true,
+	}
+	queryTables := map[string]bool{
+		"all": true, "tcp": true, "udp": true, "raw": true, "unix": true,
+		"packet": true, "netlink": true, "vsock": true, "dccp": true, "sctp": true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "--") {
+			name, val, hasEq := strings.Cut(a, "=")
+			if name == "--kill" || strings.HasPrefix(name, "--kill") {
+				return fmt.Errorf("ss flag %q is destructive and forbidden", a)
+			}
+			if name == "--query" || name == "--socket" {
+				if !hasEq {
+					if i+1 >= len(args) {
+						return fmt.Errorf("ss flag %q requires a table", name)
+					}
+					i++
+					val = args[i]
+				}
+				for _, table := range strings.Split(val, ",") {
+					if !queryTables[strings.ToLower(table)] {
+						return fmt.Errorf("ss query table %q is not allowed", table)
+					}
+				}
+				continue
+			}
+			if longAllowed[name] && !hasEq {
+				continue
+			}
+			return fmt.Errorf("ss flag %q is not allowed in read-only command", a)
+		}
+		if strings.HasPrefix(a, "-") {
+			hasNext := i+1 < len(args)
+			next := ""
+			if hasNext {
+				next = args[i+1]
+			}
+			consumed, val, err := shortOptionValue("ss", a, allowed, valueOpts, next, hasNext)
+			if err != nil {
+				return err
+			}
+			if consumed {
+				i++
+			}
+			if val != "" {
+				for _, table := range strings.Split(val, ",") {
+					if !queryTables[strings.ToLower(table)] {
+						return fmt.Errorf("ss query table %q is not allowed", table)
+					}
+				}
+			}
+			continue
+		}
+		// ss 过滤表达式（如 state established / dst 10.0.0.1）仅允许无 shell 元字符的安全词。
 		if len(a) > 64 || !reSafeOption.MatchString(a) {
-			return fmt.Errorf("%s argument %q is not allowed", cmd, a)
+			return fmt.Errorf("ss filter argument %q is not allowed", a)
+		}
+	}
+	return nil
+}
+
+func validateNetstatReadOnly(args []string) error {
+	allowed := make(map[byte]bool)
+	for _, c := range []byte("tulnpwaxrseioWFAZ46H") {
+		allowed[c] = true
+	}
+	longAllowed := map[string]bool{
+		"--tcp": true, "--udp": true, "--raw": true, "--unix": true,
+		"--listening": true, "--all": true, "--numeric": true,
+		"--numeric-hosts": true, "--numeric-ports": true, "--numeric-users": true,
+		"--program": true, "--route": true, "--statistics": true,
+		"--interfaces": true, "--extend": true, "--wide": true, "--timers": true,
+		"--tree": true, "--groups": true,
+	}
+	for _, a := range args {
+		if a == "" {
+			return fmt.Errorf("netstat empty argument is not allowed")
+		}
+		if strings.HasPrefix(a, "--") {
+			if longAllowed[a] {
+				continue
+			}
+			return fmt.Errorf("netstat flag %q is not allowed in read-only command", a)
+		}
+		if strings.HasPrefix(a, "-") {
+			if _, _, err := shortOptionValue("netstat", a, allowed, nil, "", false); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(a) > 64 || !reSafeOption.MatchString(a) {
+			return fmt.Errorf("netstat argument %q is not allowed", a)
 		}
 	}
 	return nil

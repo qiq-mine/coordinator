@@ -91,3 +91,18 @@ func TestCredentialResolver_FileSecretRootAndPermissions(t *testing.T) {
 		t.Fatalf("expected missing file rejection")
 	}
 }
+
+func TestCredentialResolver_RejectsHardLinkedSecretFile(t *testing.T) {
+	root := t.TempDir()
+	original := filepath.Join(root, "original-token")
+	writeSecretFile(t, original, "hardlinked-secret\n", 0o600)
+	link := filepath.Join(root, "hardlink-token")
+	if err := os.Link(original, link); err != nil {
+		t.Skipf("hard links not supported on this filesystem: %v", err)
+	}
+	r := NewCredentialResolverWithRoot(redact.NewScrubber(), root)
+	_, err := r.Resolve("file:" + link)
+	if err == nil || !strings.Contains(err.Error(), "hard link") {
+		t.Fatalf("expected hard-linked secret file rejected, got %v", err)
+	}
+}

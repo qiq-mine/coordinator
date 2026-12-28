@@ -2,6 +2,7 @@ package channel
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,6 @@ import (
 // CredentialResolver 解析 env:VAR 或 file:/path 凭据引用，并将解析值自动注册进 Scrubber。
 type CredentialResolver struct {
 	getenv     func(string) string
-	readFile   func(string) ([]byte, error)
 	scrubber   *redact.Scrubber
 	secretRoot string
 }
@@ -27,13 +27,21 @@ func NewCredentialResolver(scrubber *redact.Scrubber) *CredentialResolver {
 func NewCredentialResolverWithRoot(scrubber *redact.Scrubber, secretRoot string) *CredentialResolver {
 	return &CredentialResolver{
 		getenv:     os.Getenv,
-		readFile:   os.ReadFile,
 		scrubber:   scrubber,
 		secretRoot: strings.TrimSpace(secretRoot),
 	}
 }
 
 // Resolve 解析凭据引用并返回明文值（仅在通道认证瞬间使用，同时自动注册进脱敏器）。
+//
+// R10 安全边界：
+//   - file: 凭据要求配置 COORDINATOR_SECRET_ROOT，解析符号链接后必须仍位于根内；
+//   - 仅打开一次 fd，在同一 fd 上 fstat 校验普通文件与 0600/0400 权限，再读取；
+//   - Unix 上拒绝 Nlink != 1 的硬链接文件；不支持链接计数的平台保留残余硬链接风险；
+//   - 逐级校验 secret root 及其上级目录权限被省略：/、/etc、/tmp 等公共祖先通常带
+//     组/其他读或粘滞位，强制检查会拒绝合法部署；根目录由运维通过
+//     COORDINATOR_SECRET_ROOT 指定并用文件系统权限保护，秘密文件本身 0600/0400
+//     已阻止其他用户直接读取，协调端进程仍须以受信账号运行。
 func (r *CredentialResolver) Resolve(ref string) (string, error) {
 	ref = strings.TrimSpace(ref)
 	switch {
@@ -59,7 +67,28 @@ func (r *CredentialResolver) Resolve(ref string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		data, err := r.readFile(resolved)
+		// 只打开一次 fd，并在同一 fd 上 fstat、校验权限/文件类型/链接数后再读取，
+		// 避免旧实现 os.Stat(path) 与 os.ReadFile(path) 两次路径解析之间的 TOCTOU
+		// （校验后被替换为符号链接或权限更宽的文件）。
+		f, err := os.Open(resolved)
+		if err != nil {
+			return "", fmt.Errorf("open credential file %q: %w", path, err)
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return "", fmt.Errorf("stat credential file %q: %w", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("file credential %q is not a regular file", path)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("file credential %q has insecure permissions %#o (group/other access forbidden; require 0600 or 0400)", path, info.Mode().Perm())
+		}
+		if nlink, ok := fileLinkCount(info); ok && nlink != 1 {
+			return "", fmt.Errorf("file credential %q has %d hard links (require exactly 1; hard-linked secret files are rejected)", path, nlink)
+		}
+		data, err := io.ReadAll(f)
 		if err != nil {
 			return "", fmt.Errorf("read credential file %q: %w", path, err)
 		}
@@ -101,16 +130,6 @@ func (r *CredentialResolver) resolveSecretFile(path string) (string, error) {
 	rel, err := filepath.Rel(rootResolved, resolved)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("file credential %q is outside configured secret root", path)
-	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		return "", fmt.Errorf("stat credential file %q: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("file credential %q is not a regular file", path)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("file credential %q has insecure permissions %#o (group/other access forbidden; require 0600 or 0400)", path, info.Mode().Perm())
 	}
 	return resolved, nil
 }

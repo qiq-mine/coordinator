@@ -21,61 +21,7 @@ import (
 	"github.com/qiq-mine/coordinator/internal/store"
 )
 
-type scriptChannel struct {
-	mu      sync.Mutex
-	server  string
-	handler func(ctx context.Context, server, cmd string) (channel.ExecResult, error)
-	cmds    []string
-}
-
-func (s *scriptChannel) Exec(ctx context.Context, cmd string, _ time.Duration) (channel.ExecResult, error) {
-	s.mu.Lock()
-	s.cmds = append(s.cmds, cmd)
-	s.mu.Unlock()
-	if s.handler != nil {
-		return s.handler(ctx, s.server, cmd)
-	}
-	return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
-}
-
-type scriptProvider struct {
-	mu    sync.Mutex
-	chans map[string]*scriptChannel
-	fn    func(ctx context.Context, server, cmd string) (channel.ExecResult, error)
-}
-
-func newScriptProvider(fn func(ctx context.Context, server, cmd string) (channel.ExecResult, error)) *scriptProvider {
-	return &scriptProvider{chans: make(map[string]*scriptChannel), fn: fn}
-}
-
-func (p *scriptProvider) ForServer(srv inventory.Server) (channel.Channel, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if c, ok := p.chans[srv.Name]; ok {
-		return c, nil
-	}
-	c := &scriptChannel{server: srv.Name, handler: p.fn}
-	p.chans[srv.Name] = c
-	return c, nil
-}
-
-func setupTestEnv(t *testing.T, handler func(ctx context.Context, server, cmd string) (channel.ExecResult, error), verifier Verifier) (*Engine, *plan.Store, *inventory.Manager, *scriptProvider) {
-	t.Helper()
-	dir := t.TempDir()
-	db, err := store.Open(filepath.Join(dir, "coord.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	if err := store.Migrate(context.Background(), db); err != nil {
-		t.Fatal(err)
-	}
-
-	repoDir := filepath.Join(dir, "inv")
-	if err := os.MkdirAll(repoDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	invYAML := `
+const inventoryYAMLFixture = `
 servers:
   - name: gz-1
     address: 10.0.0.1
@@ -114,7 +60,70 @@ deployments:
     port: 8080
     service: portal
 `
-	if err := os.WriteFile(filepath.Join(repoDir, "inventory.yaml"), []byte(invYAML), 0o644); err != nil {
+
+type scriptChannel struct {
+	mu      sync.Mutex
+	server  string
+	handler func(ctx context.Context, server, cmd string) (channel.ExecResult, error)
+	cmds    []string
+}
+
+func (s *scriptChannel) Exec(ctx context.Context, cmd string, _ time.Duration) (channel.ExecResult, error) {
+	s.mu.Lock()
+	s.cmds = append(s.cmds, cmd)
+	s.mu.Unlock()
+	if s.handler != nil {
+		return s.handler(ctx, s.server, cmd)
+	}
+	return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+}
+
+type scriptProvider struct {
+	mu      sync.Mutex
+	chans   map[string]*scriptChannel
+	fn      func(ctx context.Context, server, cmd string) (channel.ExecResult, error)
+	servers []inventory.Server
+}
+
+func newScriptProvider(fn func(ctx context.Context, server, cmd string) (channel.ExecResult, error)) *scriptProvider {
+	return &scriptProvider{chans: make(map[string]*scriptChannel), fn: fn}
+}
+
+func (p *scriptProvider) ForServer(srv inventory.Server) (channel.Channel, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.servers = append(p.servers, srv)
+	if c, ok := p.chans[srv.Name]; ok {
+		return c, nil
+	}
+	c := &scriptChannel{server: srv.Name, handler: p.fn}
+	p.chans[srv.Name] = c
+	return c, nil
+}
+
+func (p *scriptProvider) seenServers() []inventory.Server {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]inventory.Server(nil), p.servers...)
+}
+
+func setupTestEnv(t *testing.T, handler func(ctx context.Context, server, cmd string) (channel.ExecResult, error), verifier Verifier) (*Engine, *plan.Store, *inventory.Manager, *scriptProvider) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "coord.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+
+	repoDir := filepath.Join(dir, "inv")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "inventory.yaml"), []byte(inventoryYAMLFixture), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	repo := inventory.NewGitRepo(repoDir, "", "main", "", redact.NewScrubber())
@@ -598,85 +607,180 @@ func TestEngine_RecoverOnStartup_BatchesRestartRecoveryHook(t *testing.T) {
 	}
 }
 
-func TestEngine_HaltsWhenConnectionSnapshotChangedAfterApproval(t *testing.T) {
-	cases := []struct {
-		name   string
-		target plan.TargetSnapshot
-		want   string
-	}{
-		{
-			name: "address changed",
-			target: plan.TargetSnapshot{
-				Server:     "gz-1",
-				Address:    "10.0.0.99",
-				OS:         "linux",
-				AccessType: "opencode",
-				AccessURL:  "http://10.0.0.99:4096",
-				Credential: "env:OC1",
-				Dir:        "/srv/portal",
-				Deploy:     []runbook.Step{{Name: "d", Run: "echo deploy"}},
-				Verify:     []runbook.Step{{Name: "v", Run: "echo verify"}},
-				Rollback:   []runbook.Step{{Name: "r", Run: "echo rollback"}},
-			},
-			want: "address",
-		},
-		{
-			name: "access type changed",
-			target: plan.TargetSnapshot{
-				Server:     "gz-1",
-				Address:    "10.0.0.1",
-				OS:         "linux",
-				AccessType: "ssh",
-				AccessUser: "deploy",
-				Credential: "env:OC1",
-				Dir:        "/srv/portal",
-				Deploy:     []runbook.Step{{Name: "d", Run: "echo deploy"}},
-				Verify:     []runbook.Step{{Name: "v", Run: "echo verify"}},
-				Rollback:   []runbook.Step{{Name: "r", Run: "echo rollback"}},
-			},
-			want: "access.type",
-		},
+func TestEngine_UsesLockedTargetSnapshotNotLiveInventory(t *testing.T) {
+	eng, ps, invMgr, cp := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	}, PassThroughVerifier{})
+
+	target := plan.TargetSnapshot{
+		Server:     "gz-1",
+		Address:    "10.0.0.99",
+		OS:         "linux",
+		AccessType: "opencode",
+		AccessURL:  "http://10.0.0.99:4096",
+		Credential: "env:OC-SNAP",
+		Dir:        "/srv/portal",
+		Deploy:     []runbook.Step{{Name: "d", Run: "echo deploy"}},
+		Verify:     []runbook.Step{{Name: "v", Run: "echo verify"}},
+		Rollback:   []runbook.Step{{Name: "r", Run: "echo rollback"}},
+	}
+	p := makeApprovedPlan(t, ps, "plan-snapshot-exec", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{target}},
+	}, nil)
+
+	// 批准后修改实时清单：地址、URL、凭据全部变化。
+	changed := strings.ReplaceAll(inventoryYAMLFixture, "10.0.0.1", "10.0.0.77")
+	changed = strings.ReplaceAll(changed, "http://10.0.0.77:4096", "http://10.0.0.77:4097")
+	changed = strings.ReplaceAll(changed, "env:OC1", "env:OC-NEW")
+	if err := invMgr.Repo().WriteFile("inventory.yaml", []byte(changed)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invMgr.Reload(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			deployRan := false
-			eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
-				if strings.Contains(cmd, "---VERSION---") {
-					return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
-				}
-				if strings.Contains(cmd, "deploy") {
-					deployRan = true
-				}
-				return channel.ExecResult{ExitCode: 0}, nil
-			}, PassThroughVerifier{})
+	if err := eng.Execute(context.Background(), p.ID); err != nil {
+		t.Fatalf("execution must use locked snapshot and ignore live inventory change: %v", err)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusSucceeded {
+		t.Fatalf("status = %s, want succeeded", got.Status)
+	}
+	sawSnapshot := false
+	for _, srv := range cp.seenServers() {
+		if srv.Name == "gz-1" && srv.Address == "10.0.0.99" && srv.Access.URL == "http://10.0.0.99:4096" && srv.Access.Credential == "env:OC-SNAP" {
+			sawSnapshot = true
+			break
+		}
+	}
+	if !sawSnapshot {
+		t.Fatalf("channel provider never received locked target snapshot: %+v", cp.seenServers())
+	}
+}
 
-			p := makeApprovedPlan(t, ps, "plan-conn-"+strings.ReplaceAll(tc.name, " ", "-"), []plan.Wave{
-				{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{tc.target}},
-			}, nil)
+func TestEngine_RollbackUsesLockedSnapshotAfterInventoryChange(t *testing.T) {
+	var rolledBack bool
+	eng, ps, invMgr, cp := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			rolledBack = true
+			return channel.ExecResult{ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "echo deploy") {
+			return channel.ExecResult{ExitCode: 1}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
 
-			err := eng.Execute(context.Background(), p.ID)
-			if err == nil {
-				t.Fatalf("expected connection snapshot mismatch error")
-			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error %q should mention %q", err.Error(), tc.want)
-			}
-			if deployRan {
-				t.Fatalf("deploy must NOT run when connection snapshot disagrees with inventory")
-			}
-			got, _ := ps.Get(context.Background(), p.ID)
-			if got.Status != plan.StatusHalted {
-				t.Fatalf("status = %s, want halted", got.Status)
-			}
-			runs, err := eng.ListRuns(context.Background(), p.ID)
-			if err != nil || len(runs) == 0 {
-				t.Fatalf("expected run record with diagnostic reason, got runs=%v err=%v", runs, err)
-			}
-			if !strings.Contains(runs[0].Error, "快照不一致") {
-				t.Errorf("expected diagnostic reason in run error, got %q", runs[0].Error)
-			}
-		})
+	target := plan.TargetSnapshot{
+		Server:     "gz-1",
+		Address:    "10.0.0.88",
+		OS:         "linux",
+		AccessType: "opencode",
+		AccessURL:  "http://10.0.0.88:4096",
+		Credential: "env:OC-SNAP",
+		Dir:        "/srv/portal",
+		Deploy:     []runbook.Step{{Name: "d", Run: "echo deploy"}},
+		Verify:     []runbook.Step{{Name: "v", Run: "echo verify"}},
+		Rollback:   []runbook.Step{{Name: "r", Run: "echo rollback"}},
+	}
+	p := makeApprovedPlan(t, ps, "plan-snapshot-rollback", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{target}},
+	}, nil)
+
+	changed := strings.ReplaceAll(inventoryYAMLFixture, "10.0.0.1", "10.0.0.77")
+	if err := invMgr.Repo().WriteFile("inventory.yaml", []byte(changed)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invMgr.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected deploy failure")
+	}
+	if !rolledBack {
+		t.Fatal("rollback must still run using locked target snapshot after inventory changed")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("status = %s, want halted after successful rollback", got.Status)
+	}
+	sawSnapshot := false
+	for _, srv := range cp.seenServers() {
+		if srv.Name == "gz-1" && srv.Address == "10.0.0.88" && srv.Access.URL == "http://10.0.0.88:4096" {
+			sawSnapshot = true
+			break
+		}
+	}
+	if !sawSnapshot {
+		t.Fatalf("rollback/provider never received locked target snapshot: %+v", cp.seenServers())
+	}
+}
+
+func TestEngine_DisposeRollbackUsesLockedSnapshotAfterInventoryChange(t *testing.T) {
+	var rolledBack bool
+	eng, ps, invMgr, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			rolledBack = true
+		}
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-dispose-snapshot", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server:     "gz-1",
+			Address:    "10.0.0.66",
+			OS:         "linux",
+			AccessType: "opencode",
+			AccessURL:  "http://10.0.0.66:4096",
+			Credential: "env:OC-SNAP",
+			Dir:        "/srv/portal",
+			Deploy:     []runbook.Step{{Name: "d1", Run: "echo deploy"}},
+			Verify:     []runbook.Step{{Name: "v1", Run: "echo verify"}},
+			Rollback:   []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	releasePlanLock(t, eng, p.ID)
+
+	// 清单中移除 gz-1 整个服务器；回滚仍须使用锁定快照成功。
+	removed := `servers: []
+projects:
+  - name: portal
+    type: web
+    repo: fe/portal
+    branch: main
+    build:
+      where: target
+    verify: canary-then-prod
+    healthUrl: http://127.0.0.1:8080/healthz
+deployments: []
+`
+	if err := invMgr.Repo().WriteFile("inventory.yaml", []byte(removed)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invMgr.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Dispose(context.Background(), p.ID, "rollback"); err != nil {
+		t.Fatalf("dispose rollback must use locked snapshot: %v", err)
+	}
+	if !rolledBack {
+		t.Fatal("expected dispose rollback to execute using snapshot")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusResolved {
+		t.Fatalf("status = %s, want resolved", got.Status)
 	}
 }
 

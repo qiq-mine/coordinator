@@ -72,11 +72,7 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 			if len(started) > 0 && !started[target.Server] {
 				continue
 			}
-			srv, ok := e.lookupServer(target.Server)
-			if !ok {
-				errs = append(errs, target.Server+": server missing")
-				continue
-			}
+			srv := serverFromSnapshot(target)
 			ch, err := e.channels.ForServer(srv)
 			if err != nil {
 				errs = append(errs, target.Server+": "+err.Error())

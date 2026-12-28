@@ -362,17 +362,8 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 		executedIrreversible := make(map[string]bool)
 
 		for _, target := range wave.Targets {
-			srv, ok := e.lookupServer(target.Server)
-			if !ok {
-				reason := fmt.Sprintf("服务器 %s 不在当前清单中", target.Server)
-				e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "connect", reason, start)
-				return fmt.Errorf("%s", reason)
-			}
-			if mismatch := checkTargetConnectionSnapshot(target, srv); mismatch != "" {
-				reason := fmt.Sprintf("服务器 %s 连接信息与批准快照不一致，已中止且未开始 deploy: %s", target.Server, mismatch)
-				e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "connect", reason, start)
-				return fmt.Errorf("%s", reason)
-			}
+			// 严格使用批准时锁定的目标快照构造通道，不再查询可能已变化的实时清单。
+			srv := serverFromSnapshot(target)
 			ch, err := e.channels.ForServer(srv)
 			if err != nil {
 				reason := fmt.Sprintf("连接 %s 失败: %s", target.Server, e.scrubber.Scrub(err.Error()))
@@ -691,20 +682,10 @@ func (e *Engine) haltAndRollback(
 	rollbackFailed := false
 	var rbErrors []string
 
-	// 逆序回滚当前波次中 deploy_started=true 的机器
+	// 逆序回滚当前波次中 deploy_started=true 的机器；同样只使用锁定快照连接，不受实时清单变化影响。
 	for i := len(deployStartedTargets) - 1; i >= 0; i-- {
 		target := deployStartedTargets[i]
-		srv, ok := e.lookupServer(target.Server)
-		if !ok {
-			rollbackFailed = true
-			rbErrors = append(rbErrors, target.Server+": server missing")
-			continue
-		}
-		if mismatch := checkTargetConnectionSnapshot(target, srv); mismatch != "" {
-			rollbackFailed = true
-			rbErrors = append(rbErrors, target.Server+": connection snapshot mismatch: "+mismatch)
-			continue
-		}
+		srv := serverFromSnapshot(target)
 		ch, err := e.channels.ForServer(srv)
 		if err != nil {
 			rollbackFailed = true
@@ -799,46 +780,22 @@ func (e *Engine) publishStep(p *plan.Plan, runID string, waveIdx int, server, ph
 	})
 }
 
-func checkTargetConnectionSnapshot(target plan.TargetSnapshot, srv inventory.Server) string {
-	var diffs []string
-	if target.Address != "" && target.Address != srv.Address {
-		diffs = append(diffs, fmt.Sprintf("address %q -> %q", target.Address, srv.Address))
+// serverFromSnapshot 从锁定目标快照构造通道所需的 inventory.Server，
+// 确保批准后修改或删除实时清单不会改变执行/回滚目标或阻断回滚。
+func serverFromSnapshot(target plan.TargetSnapshot) inventory.Server {
+	return inventory.Server{
+		Name:    target.Server,
+		Address: target.Address,
+		OS:      target.OS,
+		Access: inventory.AccessSpec{
+			Type:       target.AccessType,
+			URL:        target.AccessURL,
+			User:       target.AccessUser,
+			Port:       target.AccessPort,
+			Credential: target.Credential,
+		},
+		Tags: append([]string(nil), target.Tags...),
 	}
-	if target.OS != "" && target.OS != srv.OS {
-		diffs = append(diffs, fmt.Sprintf("os %q -> %q", target.OS, srv.OS))
-	}
-	if target.AccessType != "" && target.AccessType != srv.Access.Type {
-		diffs = append(diffs, fmt.Sprintf("access.type %q -> %q", target.AccessType, srv.Access.Type))
-	}
-	if target.AccessURL != "" && target.AccessURL != srv.Access.URL {
-		diffs = append(diffs, fmt.Sprintf("access.url %q -> %q", target.AccessURL, srv.Access.URL))
-	}
-	if target.AccessUser != "" && target.AccessUser != srv.Access.User {
-		diffs = append(diffs, fmt.Sprintf("access.user %q -> %q", target.AccessUser, srv.Access.User))
-	}
-	if target.AccessPort != 0 && target.AccessPort != srv.Access.Port {
-		diffs = append(diffs, fmt.Sprintf("access.port %d -> %d", target.AccessPort, srv.Access.Port))
-	}
-	if target.Credential != "" && target.Credential != srv.Access.Credential {
-		diffs = append(diffs, fmt.Sprintf("access.credential %q -> %q", target.Credential, srv.Access.Credential))
-	}
-	return strings.Join(diffs, ", ")
-}
-
-func (e *Engine) lookupServer(name string) (inventory.Server, bool) {
-	if e.inv == nil {
-		return inventory.Server{}, false
-	}
-	inv := e.inv.Current()
-	if inv == nil {
-		return inventory.Server{}, false
-	}
-	for _, s := range inv.Servers {
-		if s.Name == name {
-			return s, true
-		}
-	}
-	return inventory.Server{}, false
 }
 
 // ListRuns 查询某计划的执行记录。

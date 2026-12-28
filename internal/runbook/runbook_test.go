@@ -296,3 +296,56 @@ func TestLintSafety_RejectsDeletionBypassesAndKeepsBroadPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestLintSafety_RejectsVariableAndShellInterpreterBypasses(t *testing.T) {
+	dir := "/opt/app"
+	windowsDir := `C:\srv\portal`
+	cases := []struct {
+		name string
+		run  string
+		dir  string
+	}{
+		{name: "posix braced variable under dir", run: "d={{dir}}; rm -rf ${d}/cache", dir: dir},
+		{name: "posix braced variable releases", run: "d={{dir}}; rm -rf ${d}/releases", dir: dir},
+		{name: "powershell spaced assignment", run: `$d = "{{dir}}"; Remove-Item -Recurse $d`, dir: windowsDir},
+		{name: "powershell compact assignment", run: `$d="{{dir}}"; Remove-Item -Recurse $d`, dir: windowsDir},
+		{name: "remove-item literalpath colon", run: `Remove-Item -Recurse -LiteralPath:{{dir}}`, dir: windowsDir},
+		{name: "remove-item path colon", run: `Remove-Item -Recurse -Path:{{dir}}`, dir: windowsDir},
+		{name: "sh -c quoted delete", run: `sh -c "rm -rf {{dir}}"`, dir: dir},
+		{name: "bash -lc quoted delete", run: `bash -lc "rm -rf {{dir}}"`, dir: dir},
+		{name: "eval delete", run: `eval "rm -rf {{dir}}"`, dir: dir},
+		{name: "xargs downstream delete", run: `printf '{{dir}}\n' | xargs rm -rf`, dir: dir},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := Spec{
+				Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+				Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+				Rollback: []Step{{Name: "wipe", Run: tc.run}},
+			}
+			if issues := LintSafetyWithDir(spec, "linux", tc.dir); !HasErrors(issues) {
+				t.Fatalf("expected error lint issue for %q, got %+v", tc.run, issues)
+			}
+		})
+	}
+	// 合法回滚仍放行。
+	for _, run := range []string{"ln -sfn releases/v1 current", "systemctl restart portal", "rm -f current.new"} {
+		spec := Spec{
+			Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+			Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+			Rollback: []Step{{Name: "restore", Run: run}},
+		}
+		if issues := LintSafetyWithDir(spec, "linux", dir); HasErrors(issues) {
+			t.Fatalf("safe rollback %q should be allowed, got %+v", run, issues)
+		}
+	}
+	// 既有子目录缓存清理拦截口径维持不变。
+	spec := Spec{
+		Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+		Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+		Rollback: []Step{{Name: "wipe", Run: "rm -rf {{dir}}/tmp-cache"}},
+	}
+	if issues := LintSafetyWithDir(spec, "linux", dir); !HasErrors(issues) {
+		t.Fatalf("existing broad subdir deletion policy must remain blocked, got %+v", issues)
+	}
+}

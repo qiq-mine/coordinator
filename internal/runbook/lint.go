@@ -70,9 +70,10 @@ func dangerousRollbackDeletion(script, dir string) bool {
 	vars := make(map[string]bool)
 	for _, tokens := range shellSegments(script) {
 		updateDangerousAssignments(tokens, dir, vars)
-		if linuxRmDangerous(tokens, dir, vars) ||
+		if shellInterpreterDangerous(tokens) ||
+			linuxRmDangerous(tokens, dir, vars) ||
 			linuxFindDangerous(tokens, dir, vars) ||
-			windowsRemoveDangerous(tokens, dir) {
+			windowsRemoveDangerous(tokens, dir, vars) {
 			return true
 		}
 	}
@@ -186,20 +187,55 @@ func linuxCommandName(tok string) string {
 }
 
 func updateDangerousAssignments(tokens []string, dir string, vars map[string]bool) {
-	for _, tok := range tokens {
-		eq := strings.IndexByte(tok, '=')
-		if eq <= 0 {
-			continue
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		// POSIX / PowerShell 紧凑写法：NAME=value、$name=value。
+		if eq := strings.IndexByte(tok, '='); eq > 0 {
+			name, ok := shellAssignmentName(tok[:eq])
+			rhs := strings.Trim(tok[eq+1:], `"'`)
+			if ok && targetOrVariableDangerous(rhs, dir, vars) {
+				vars[name] = true
+			}
 		}
-		name := strings.TrimSpace(tok[:eq])
-		if !isShellIdentifier(name) {
-			continue
-		}
-		rhs := strings.Trim(tok[eq+1:], `"'`)
-		if targetOrVariableDangerous(rhs, dir, vars) {
-			vars[name] = true
+		// PowerShell 空格写法：$name = value。
+		if strings.HasPrefix(tok, "$") && i+2 < len(tokens) && tokens[i+1] == "=" {
+			name, ok := shellAssignmentName(tok)
+			if ok && targetOrVariableDangerous(tokens[i+2], dir, vars) {
+				vars[name] = true
+			}
 		}
 	}
+}
+
+func shellAssignmentName(raw string) (string, bool) {
+	name := strings.TrimSpace(raw)
+	name = strings.TrimPrefix(name, "$")
+	if !isShellIdentifier(name) {
+		return "", false
+	}
+	return name, true
+}
+
+func shellInterpreterDangerous(tokens []string) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	switch linuxCommandName(tokens[0]) {
+	case "eval", "xargs":
+		// 词法 lint 看不进引号内整串与管道下游，默认拒绝回滚段使用解释器/下游执行器。
+		return true
+	case "sh", "bash":
+		for _, a := range tokens[1:] {
+			low := strings.ToLower(a)
+			if low == "--command" {
+				return true
+			}
+			if strings.HasPrefix(low, "-") && !strings.HasPrefix(low, "--") && strings.ContainsRune(low[1:], 'c') {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isShellIdentifier(s string) bool {
@@ -217,16 +253,22 @@ func isShellIdentifier(s string) bool {
 
 func targetOrVariableDangerous(tok, dir string, vars map[string]bool) bool {
 	t := strings.TrimSpace(strings.Trim(tok, `"'`))
-	if strings.HasPrefix(t, "${") && strings.HasSuffix(t, "}") {
-		name := strings.TrimSuffix(strings.TrimPrefix(t, "${"), "}")
-		return vars[name]
+	if strings.HasPrefix(t, "${") {
+		if end := strings.IndexByte(t, '}'); end > 2 {
+			name := t[2:end]
+			if vars[name] {
+				return true
+			}
+		}
 	}
 	if strings.HasPrefix(t, "$") {
 		name := strings.TrimPrefix(t, "$")
 		if i := strings.IndexAny(name, "/"); i >= 0 {
 			name = name[:i]
 		}
-		return vars[name]
+		if vars[name] {
+			return true
+		}
 	}
 	return isDangerousDeletionTarget(t, dir)
 }
@@ -337,7 +379,7 @@ func linuxFindDangerous(tokens []string, dir string, vars map[string]bool) bool 
 	return false
 }
 
-func windowsRemoveDangerous(tokens []string, dir string) bool {
+func windowsRemoveDangerous(tokens []string, dir string, vars map[string]bool) bool {
 	for i, tok := range tokens {
 		rawCmd := strings.ToLower(trimCommandToken(tok))
 		cmd := strings.TrimSuffix(rawCmd, ".exe")
@@ -349,8 +391,14 @@ func windowsRemoveDangerous(tokens []string, dir string) bool {
 				if strings.HasPrefix(a, "-") || strings.HasPrefix(a, "/") {
 					low := strings.ToLower(strings.Trim(a, "{}"))
 					opt := low
-					if eq := strings.IndexByte(opt, ':'); eq >= 0 {
-						opt = opt[:eq]
+					if colon := strings.IndexByte(opt, ':'); colon >= 0 {
+						opt = opt[:colon]
+						// PowerShell 允许把路径值直接粘在参数后：-LiteralPath:{{dir}}、-Path:{{dir}}。
+						if opt == "-literalpath" || opt == "-path" || opt == "-lp" {
+							if c := strings.IndexByte(a, ':'); c >= 0 && isDangerousDeletionTarget(a[c+1:], dir) {
+								dangerousTarget = true
+							}
+						}
 					}
 					if (strings.HasPrefix(opt, "-") && len(opt) >= 2 && strings.HasPrefix("-recurse", opt)) ||
 						strings.HasPrefix(low, "-recurse:") || low == "/s" {
@@ -358,7 +406,7 @@ func windowsRemoveDangerous(tokens []string, dir string) bool {
 					}
 					continue
 				}
-				if isDangerousDeletionTarget(a, dir) {
+				if targetOrVariableDangerous(a, dir, vars) {
 					dangerousTarget = true
 				}
 			}

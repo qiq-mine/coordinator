@@ -147,10 +147,15 @@ func setupTestEnv(t *testing.T, handler func(ctx context.Context, server, cmd st
 
 func newPendingPlan(t *testing.T, ps *plan.Store, id string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
 	t.Helper()
+	return newPendingPlanForProject(t, ps, id, "portal", waves, irr)
+}
+
+func newPendingPlanForProject(t *testing.T, ps *plan.Store, id, project string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
+	t.Helper()
 	now := time.Now().UTC()
 	p := &plan.Plan{
 		ID:      id,
-		Project: "portal",
+		Project: project,
 		Ref:     "v1.2.3",
 		Version: "v1.2.3",
 		Basis: []plan.BasisItem{
@@ -177,19 +182,14 @@ func newPendingPlan(t *testing.T, ps *plan.Store, id string, waves []plan.Wave, 
 
 func makeApprovedPlan(t *testing.T, ps *plan.Store, id string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
 	t.Helper()
-	p := newPendingPlan(t, ps, id, waves, irr)
-	ctx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
-	if err := ps.ApprovePlan(ctx, p.ID, p.Hash); err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return makeApprovedPlanForProject(t, ps, id, "portal", waves, irr)
 }
 
-// makeApprovedPlanNoLock 模拟历史遗留或测试夹具中不经批准占位的 approved 计划。
-func makeApprovedPlanNoLock(t *testing.T, ps *plan.Store, id string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
+func makeApprovedPlanForProject(t *testing.T, ps *plan.Store, id, project string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
 	t.Helper()
-	p := newPendingPlan(t, ps, id, waves, irr)
-	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusPendingApproval}, plan.StatusApproved); err != nil {
+	p := newPendingPlanForProject(t, ps, id, project, waves, irr)
+	ctx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
+	if err := ps.ApprovePlan(ctx, p.ID, p.Hash); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -574,7 +574,7 @@ func TestEngine_RecoverOnStartup_BatchesRestartRecoveryHook(t *testing.T) {
 		Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
 	}}}}
 	p1 := makeApprovedPlan(t, ps, "plan-r1", wave, nil)
-	p2 := makeApprovedPlanNoLock(t, ps, "plan-r2", wave, nil)
+	p2 := makeApprovedPlanForProject(t, ps, "plan-r2", "api", wave, nil)
 	for _, p := range []*plan.Plan{p1, p2} {
 		if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
 			t.Fatal(err)
@@ -1098,8 +1098,7 @@ func TestEngine_RecoverOnStartup_CleansPreflightApprovedOrphanLockAndRun(t *test
 			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
 		}}},
 	}, nil)
-	// 模拟旧版本/异常遗留的 preflight 崩溃状态：计划仍为 approved 且已存在运行中 run。
-	// 新实现会在 preflight 前原子认领为 running，此用例继续保障升级与遗留数据可恢复。
+	// 模拟旧版本/异常遗留的 preflight 崩溃状态：真实批准占位 + 已存在 running run。
 	if _, err := eng.db.ExecContext(context.Background(), `
 INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
 VALUES(?, ?, ?, ?, ?, ?)`,
@@ -1107,28 +1106,10 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	); err != nil {
 		t.Fatal(err)
 	}
-	// Also seed an unrelated orphan lock and running run to prove cleanup sweeps all leftovers.
-	if !eng.acquireProjectLockDB(context.Background(), "api", "plan-orphan") {
-		t.Fatal("failed to seed orphan project lock")
+	// 无主历史锁（模拟旧版本遗留）也必须在恢复时清理，同时不能误删空闲 approved 的批准占位锁。
+	if !eng.acquireProjectLockDB(context.Background(), "stale-project", "plan-gone") {
+		t.Fatal("failed to seed stale orphan project lock")
 	}
-	wave := []plan.Wave{
-		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
-			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
-			Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
-			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
-			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
-		}}},
-	}
-	orphanRunPlan := makeApprovedPlanNoLock(t, ps, "plan-run-orphan", wave, nil)
-	if _, err := eng.db.ExecContext(context.Background(), `
-INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
-VALUES(?, ?, ?, ?, ?, ?)`,
-		"run-orphan", orphanRunPlan.ID, orphanRunPlan.Project, string(plan.StatusRunning), "deploy", time.Now().UTC().Format(time.RFC3339Nano),
-	); err != nil {
-		t.Fatal(err)
-	}
-	// A normal approved plan without an orphan lock/run must stay approved.
-	untouched := makeApprovedPlanNoLock(t, ps, "plan-approved-idle", wave, nil)
 
 	var haltedPhase string
 	eng.SetHooks(Hooks{OnHalted: func(_ context.Context, got *plan.Plan, phase, _ string) {
@@ -1141,8 +1122,8 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ids) != 2 || ids[0] != p.ID || ids[1] != orphanRunPlan.ID {
-		t.Fatalf("recovered ids = %v, want [%s %s]", ids, p.ID, orphanRunPlan.ID)
+	if len(ids) != 1 || ids[0] != p.ID {
+		t.Fatalf("recovered ids = %v, want [%s]", ids, p.ID)
 	}
 	got, _ := ps.Get(context.Background(), p.ID)
 	if got.Status != plan.StatusHalted {
@@ -1172,20 +1153,65 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	if runStatus != string(plan.StatusHalted) || runPhase != "process_restarted" || runErr == "" {
 		t.Fatalf("recovered run = (%s,%s,%q), want halted/process_restarted/error", runStatus, runPhase, runErr)
 	}
-	var orphanStatus, orphanPhase string
-	if err := eng.db.QueryRow(`SELECT status, phase FROM plan_runs WHERE id = 'run-orphan'`).Scan(&orphanStatus, &orphanPhase); err != nil {
+}
+
+func TestEngine_RecoverOnStartup_PreservesIdleApprovedReservationAndHaltsLockless(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, nil, PassThroughVerifier{})
+	wave := []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+		Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+		Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+	}}}}
+
+	idle := makeApprovedPlan(t, ps, "plan-approved-idle", wave, nil)
+	ids, err := eng.RecoverOnStartup(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if orphanStatus != string(plan.StatusHalted) || orphanPhase != "process_restarted" {
-		t.Fatalf("orphan run = (%s,%s), want halted/process_restarted", orphanStatus, orphanPhase)
+	if len(ids) != 0 {
+		t.Fatalf("idle approved reservation must not be recovered/halted, got ids=%v", ids)
 	}
-	orphanGot, _ := ps.Get(context.Background(), orphanRunPlan.ID)
-	if orphanGot.Status != plan.StatusHalted {
-		t.Fatalf("approved plan with orphan running run status = %s, want halted", orphanGot.Status)
+	got, _ := ps.Get(context.Background(), idle.ID)
+	if got.Status != plan.StatusApproved {
+		t.Fatalf("idle approved status = %s, want approved", got.Status)
 	}
-	untouchedGot, _ := ps.Get(context.Background(), untouched.ID)
-	if untouchedGot.Status != plan.StatusApproved {
-		t.Fatalf("idle approved plan status = %s, want approved", untouchedGot.Status)
+	var owner string
+	if err := eng.db.QueryRow(`SELECT plan_id FROM project_locks WHERE project = ?`, idle.Project).Scan(&owner); err != nil {
+		t.Fatalf("idle approved approval reservation lock was lost: %v", err)
+	}
+	if owner != idle.ID {
+		t.Fatalf("idle approved lock owner = %s, want %s", owner, idle.ID)
+	}
+
+	// 模拟强停删光锁后重启：approved 无锁必须恢复为 halted(process_restarted)。
+	releasePlanLock(t, eng, idle.ID)
+	var haltedPhase string
+	eng.SetHooks(Hooks{OnHalted: func(_ context.Context, got *plan.Plan, phase, _ string) {
+		if got.ID == idle.ID {
+			haltedPhase = phase
+		}
+	}})
+	ids, err = eng.RecoverOnStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0] != idle.ID {
+		t.Fatalf("lockless approved recovery ids = %v, want [%s]", ids, idle.ID)
+	}
+	got, _ = ps.Get(context.Background(), idle.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("lockless approved status = %s, want halted", got.Status)
+	}
+	if haltedPhase != "process_restarted" {
+		t.Fatalf("lockless approved phase = %q, want process_restarted", haltedPhase)
+	}
+	var runningRuns int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM plan_runs WHERE plan_id = ? AND status = 'running'`, idle.ID).Scan(&runningRuns); err != nil {
+		t.Fatal(err)
+	}
+	if runningRuns != 0 {
+		t.Fatalf("lockless approved left %d running run(s)", runningRuns)
 	}
 }
 

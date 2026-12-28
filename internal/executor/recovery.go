@@ -7,15 +7,19 @@ import (
 	"github.com/qiq-mine/coordinator/internal/plan"
 )
 
-// RecoverOnStartup 在协调端重启时，事务性清理所有遗留的 project_locks 与运行中记录，
-// 将 running 计划以及因 preflight 阶段仍为 approved 但关联孤儿锁/运行记录的计划置为
-// halted(process_restarted)，绝不自动续跑。
+// RecoverOnStartup 在协调端重启时区分「批准占位」与「执行孤儿」：
+//   - running 计划：执行中断，置 halted(process_restarted) 并清理锁与 running run；
+//   - approved 且仍有 running run（旧版 preflight 崩溃遗留）：视为执行孤儿并 halted；
+//   - approved 但缺少 project_locks（强停删光锁/旧版本遗留）：halted(process_restarted)；
+//   - 空闲 approved 且持有自己批准占位锁：保留 approved 与锁，绝不误杀。
+//
+// 其余不属于存活 approved 的遗留锁一并清理，避免项目永久 busy。
 func (e *Engine) RecoverOnStartup(ctx context.Context) ([]string, error) {
 	rows, err := e.db.QueryContext(ctx, `
 SELECT p.id FROM plans p
 WHERE p.status = ?
    OR (p.status = ? AND (
-       EXISTS (SELECT 1 FROM project_locks l WHERE l.plan_id = p.id)
+       NOT EXISTS (SELECT 1 FROM project_locks l WHERE l.plan_id = p.id)
        OR EXISTS (SELECT 1 FROM plan_runs r WHERE r.plan_id = p.id AND r.status = ?)
    ))
 ORDER BY p.id`, string(plan.StatusRunning), string(plan.StatusApproved), string(plan.StatusRunning))
@@ -58,7 +62,12 @@ ORDER BY p.id`, string(plan.StatusRunning), string(plan.StatusApproved), string(
 		_ = tx.Rollback()
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM project_locks`); err != nil {
+	// 只清理不再属于存活 approved 计划的锁；空闲 approved 的批准占位锁必须保留。
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM project_locks
+WHERE NOT EXISTS (
+    SELECT 1 FROM plans p WHERE p.id = project_locks.plan_id AND p.status = ?
+)`, string(plan.StatusApproved)); err != nil {
 		_ = tx.Rollback()
 		return nil, err
 	}

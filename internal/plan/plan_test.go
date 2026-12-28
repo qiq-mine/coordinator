@@ -101,7 +101,9 @@ func TestComputeHash_CoversExecutionSnapshot(t *testing.T) {
 		{"basis", func(p *Plan) { p.Basis[0].Version = "v1.0.0" }},
 		{"target dir", func(p *Plan) { p.Waves[0].Targets[0].Dir = "/srv/other" }},
 		{"step cmd", func(p *Plan) { p.Waves[0].Targets[0].Deploy[0].Run = "echo evil" }},
-		{"untouched", func(p *Plan) { p.Untouched = []UntouchedItem{{Cell: inventory.CellKey{Project: "portal", Server: "gz-4"}, Reason: "skip"}} }},
+		{"untouched", func(p *Plan) {
+			p.Untouched = []UntouchedItem{{Cell: inventory.CellKey{Project: "portal", Server: "gz-4"}, Reason: "skip"}}
+		}},
 		{"failurePlan", func(p *Plan) { p.FailurePlan.StopAt = "other" }},
 		{"deviations", func(p *Plan) { p.Deviations = []Deviation{{Step: "d", Reason: "special"}} }},
 		{"artifact sha256", func(p *Plan) { p.Artifact.SHA256 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" }},
@@ -289,5 +291,15 @@ func TestStore_ApproveConcurrencyAndTransitions(t *testing.T) {
 	_ = ps.SetStatus(ctx, p2.ID, []PlanStatus{StatusRunning}, StatusFailed)
 	if err := ps.ResolveFailed(authCtx, p2.ID, "手动切回并恢复"); err != nil {
 		t.Fatalf("ResolveFailed failed: %v", err)
+	}
+}
+
+func TestValidate_RejectsConcreteRenderedDirDeletionInRollback(t *testing.T) {
+	now := time.Now().UTC()
+	depHealthy := map[string][]probe.CellReport{"api": {{Status: probe.StatusHealthy}}}
+	inv, p := sampleInvAndPlan(now)
+	p.Waves[0].Targets[0].Rollback[0].Run = "rm -r -f /srv/portal"
+	if errs := Validate(p, inv, depHealthy, now); len(errs) == 0 {
+		t.Fatal("expected post-render lint to reject concrete dir deletion inside rollback")
 	}
 }

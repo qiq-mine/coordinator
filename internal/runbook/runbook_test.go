@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/qiq-mine/coordinator/internal/inventory"
 )
 
 func sampleVars(osName string) Vars {
@@ -156,5 +158,69 @@ func TestExampleRunbooks_ParseAndLintSafety(t *testing.T) {
 		if HasErrors(LintSafety(doc.Spec, tc.os)) {
 			t.Fatalf("%s %s LintSafety errors: %+v", tc.file, tc.os, LintSafety(doc.Spec, tc.os))
 		}
+	}
+}
+
+func TestLintSafety_RejectsSplitAndConcreteDangerousRollback(t *testing.T) {
+	cases := []struct {
+		name string
+		run  string
+		dir  string
+	}{
+		{name: "rm rf template", run: "rm -rf {{dir}}"},
+		{name: "rm split r f template", run: "rm -r -f {{dir}}"},
+		{name: "rm split f r releases", run: "rm -f -r {{dir}}/releases"},
+		{name: "rm long flags", run: "rm --recursive --force {{dir}}"},
+		{name: "sudo rm split flags", run: "sudo rm -r -f {{dir}}"},
+		{name: "rm rendered concrete dir", run: "rm -r -f '/srv/portal'", dir: "/srv/portal"},
+		{name: "rm concrete releases", run: "rm -r -f /srv/portal/releases/v1", dir: "/srv/portal"},
+		{name: "remove-item recurse after path", run: "Remove-Item {{dir}} -Recurse -Force"},
+		{name: "remove-item recurse before path", run: "Remove-Item -Recurse -Force {{dir}}"},
+		{name: "remove-item literalpath", run: "Remove-Item -LiteralPath 'C:\\srv\\portal' -Recurse", dir: `C:\srv\portal`},
+		{name: "powershell alias", run: "ri -Recurse 'C:\\srv\\portal'", dir: `C:\srv\portal`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := Spec{
+				Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+				Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+				Rollback: []Step{{Name: "wipe", Run: tc.run}},
+			}
+			if issues := LintSafetyWithDir(spec, "linux", tc.dir); !HasErrors(issues) {
+				t.Fatalf("expected error lint issue for %q, got %+v", tc.run, issues)
+			}
+		})
+	}
+
+	safe := Spec{
+		Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+		Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+		Rollback: []Step{{Name: "restore", Run: "ln -sfn releases/v1 current && rm -f current.new"}},
+	}
+	if issues := LintSafetyWithDir(safe, "linux", "/srv/portal"); HasErrors(issues) {
+		t.Fatalf("safe rollback must not be rejected: %+v", issues)
+	}
+}
+
+func TestRenderSpec_LintRunsBeforeTemplateReplacement(t *testing.T) {
+	spec := Spec{
+		Deploy:   []Step{{Name: "d", Run: "echo deploy"}},
+		Verify:   []Step{{Name: "v", Run: "echo ok"}},
+		Rollback: []Step{{Name: "r", Run: "rm -r -f {{dir}}"}},
+	}
+	if _, err := RenderSpec(spec, sampleVars("linux"), "linux"); err == nil {
+		t.Fatal("expected RenderSpec to reject dangerous rollback before rendering {{dir}}")
+	}
+}
+
+func TestStoreLoad_LintsDangerousRunbook(t *testing.T) {
+	dir := t.TempDir()
+	repo := inventory.NewGitRepo(dir, "", "main", "", nil)
+	bad := "# bad\n```yaml coordinator-runbook\ndeploy:\n  - name: d\n    run: echo deploy\nverify:\n  - name: v\n    run: echo ok\nrollback:\n  - name: wipe\n    run: rm -r -f {{dir}}\n```\n"
+	if err := repo.WriteFile("runbooks/portal.md", []byte(bad)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(repo).Load("portal", "linux"); err == nil {
+		t.Fatal("expected Store.Load to reject dangerous rollback runbook")
 	}
 }

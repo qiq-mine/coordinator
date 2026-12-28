@@ -22,6 +22,10 @@ func RenderSpec(spec Spec, vars Vars, osName string) (Spec, error) {
 	if osName != "linux" && osName != "windows" {
 		return Spec{}, fmt.Errorf("unsupported os %q", osName)
 	}
+	// 必须在渲染前执行安全 lint，否则 {{dir}} 被替换为具体路径后会绕过检查。
+	if issues := LintSafetyWithDir(spec, osName, vars.Dir); HasErrors(issues) {
+		return Spec{}, fmt.Errorf("runbook lint safety failed before render: %s", lintErrorSummary(issues))
+	}
 	out := Spec{
 		Precheck: make([]Step, len(spec.Precheck)),
 		Deploy:   make([]Step, len(spec.Deploy)),
@@ -80,6 +84,16 @@ func renderCommand(tmpl string, vars Vars, osName string) (string, error) {
 		return "", fmt.Errorf("unresolved or malformed template placeholder remaining")
 	}
 	return replaced, nil
+}
+
+func lintErrorSummary(issues []LintIssue) string {
+	var msgs []string
+	for _, is := range issues {
+		if is.Severity == SeverityError {
+			msgs = append(msgs, is.Phase+"/"+is.Step+": "+is.Message)
+		}
+	}
+	return strings.Join(msgs, "; ")
 }
 
 func lookupAndValidateVar(name string, v Vars) (string, error) {

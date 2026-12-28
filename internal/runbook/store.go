@@ -26,6 +26,9 @@ func (s *Store) Load(project, osName string) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
+	if issues := LintSafety(doc.Spec, osName); HasErrors(issues) {
+		return nil, fmt.Errorf("runbook %s (%s) failed safety lint: %s", project, osName, lintErrorSummary(issues))
+	}
 	doc.Project = project
 	return doc, nil
 }

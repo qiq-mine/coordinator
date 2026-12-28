@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"encoding/json"
 	"regexp"
 	"sort"
 	"strings"
@@ -66,6 +67,14 @@ func (s *Scrubber) Scrub(input string) string {
 		s.mu.RUnlock()
 		for _, sec := range secrets {
 			out = strings.ReplaceAll(out, sec, placeholder)
+			// 兼容直接对已序列化 JSON 文本调用 Scrub 的场景：密钥中的引号/反斜杠/换行/HTML 字符
+			// 在 JSON 字符串里会变成转义形态，必须同样匹配替换。
+			if escaped, err := json.Marshal(sec); err == nil {
+				variant := string(escaped[1 : len(escaped)-1])
+				if variant != sec {
+					out = strings.ReplaceAll(out, variant, placeholder)
+				}
+			}
 		}
 	}
 	out = rePEM.ReplaceAllString(out, placeholder)

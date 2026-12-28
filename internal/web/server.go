@@ -453,9 +453,19 @@ func (s *Server) handleDisposePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 		return
 	}
-	go func(planID, action string) {
-		_ = s.exec.Dispose(context.Background(), planID, action)
-	}(id, body.Action)
+	if err := s.exec.Dispose(r.Context(), id, body.Action); err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, executor.ErrProjectBusy), errors.Is(err, plan.ErrProjectBusy), errors.Is(err, plan.ErrInvalidState):
+			status = http.StatusConflict
+		case errors.Is(err, plan.ErrNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, executor.ErrShuttingDown):
+			status = http.StatusServiceUnavailable
+		}
+		s.writeJSON(w, status, map[string]string{"error": s.scrubber.Scrub(err.Error())})
+		return
+	}
 	p, err := s.plans.Get(r.Context(), id)
 	if err != nil {
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

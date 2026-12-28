@@ -825,3 +825,51 @@ found:
 		t.Fatalf("startup run record = (%s,%s,%q)", runStatus, runPhase, runErr)
 	}
 }
+
+func TestDisposePlan_ReturnsBusyErrorInsteadOfSilent200(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "dispose-busy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	p := &plan.Plan{ID: "plan-dispose-web-busy", Project: "portal", Ref: "v1", Version: "v1"}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusDraft}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(context.Background(),
+		`INSERT INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		"portal", "plan-other-running", time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatal(err)
+	}
+	eng := newDummyExecutor(db, ps)
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Plans:         ps,
+		Executor:      eng,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/plans/"+p.ID+"/dispose", bytes.NewReader([]byte(`{"action":"rollback"}`)))
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("dispose busy HTTP = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "busy") && !strings.Contains(rec.Body.String(), "running") && !strings.Contains(rec.Body.String(), "项目") {
+		t.Fatalf("dispose busy error should explain project busy: %s", rec.Body.String())
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("busy dispose changed plan status to %s", got.Status)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1576,5 +1577,221 @@ func TestEngine_ClaimRejectsCancelledPlanWithoutRunOrLock(t *testing.T) {
 	}
 	if runs != 0 || locks != 0 {
 		t.Fatalf("lost claim must not create run or lock: runs=%d locks=%d", runs, locks)
+	}
+}
+
+func TestEngine_DisposeLeaseBlocksApproveAndConcurrentDispose(t *testing.T) {
+	var rbCount atomic.Int32
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var startedOnce sync.Once
+
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		switch {
+		case strings.Contains(cmd, "---VERSION---"):
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		case cmd == "echo deploy-fail":
+			return channel.ExecResult{ExitCode: 1}, nil
+		case cmd == "echo rollback":
+			if rbCount.Add(1) == 2 {
+				startedOnce.Do(func() { close(rollbackStarted) })
+				<-releaseRollback
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		default:
+			return channel.ExecResult{ExitCode: 0}, nil
+		}
+	}, PassThroughVerifier{})
+
+	makeWave := func() []plan.Wave {
+		return []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "fail", Run: "echo deploy-fail"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}}}
+	}
+	p1 := makeApprovedPlan(t, ps, "plan-dispose-lease", makeWave(), nil)
+	if err := eng.Execute(context.Background(), p1.ID); err == nil {
+		t.Fatal("expected setup execution failure")
+	}
+	p2 := newPendingPlan(t, ps, "plan-dispose-approve", makeWave(), nil)
+
+	done := make(chan error, 1)
+	go func() { done <- eng.Dispose(context.Background(), p1.ID, "rollback") }()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dispose rollback did not start")
+	}
+	if !eng.ActiveProjects()["portal"] {
+		t.Fatal("Dispose must register activeProjects while running")
+	}
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p2.ID, p2.Hash); !errors.Is(err, plan.ErrProjectBusy) {
+		t.Fatalf("approve during Dispose rollback = %v, want ErrProjectBusy", err)
+	}
+	if got, _ := ps.Get(context.Background(), p2.ID); got.Status != plan.StatusPendingApproval {
+		t.Fatalf("busy approval changed p2 status to %s", got.Status)
+	}
+	close(releaseRollback)
+	if err := <-done; err != nil {
+		t.Fatalf("Dispose rollback failed: %v", err)
+	}
+	if len(eng.ActiveProjects()) != 0 {
+		t.Fatalf("Dispose left activeProjects=%v", eng.ActiveProjects())
+	}
+	var locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks`).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("Dispose left %d project lock(s)", locks)
+	}
+	if err := ps.ApprovePlan(authCtx, p2.ID, p2.Hash); err != nil {
+		t.Fatalf("approve after Dispose release should succeed: %v", err)
+	}
+}
+
+func TestEngine_ConcurrentDisposeOnlyOneWins(t *testing.T) {
+	var blockRB atomic.Bool
+	var rbCount atomic.Int32
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var startedOnce sync.Once
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		switch {
+		case strings.Contains(cmd, "---VERSION---"):
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		case cmd == "echo deploy-fail":
+			return channel.ExecResult{ExitCode: 1}, nil
+		case cmd == "echo rollback":
+			rbCount.Add(1)
+			if blockRB.Load() {
+				startedOnce.Do(func() { close(rollbackStarted) })
+				<-releaseRollback
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		default:
+			return channel.ExecResult{ExitCode: 0}, nil
+		}
+	}, PassThroughVerifier{})
+	wave := []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy:   []runbook.Step{{Name: "fail", Run: "echo deploy-fail"}},
+		Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+		Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+	}}}}
+	pA := makeApprovedPlan(t, ps, "plan-dispose-a", wave, nil)
+	if err := eng.Execute(context.Background(), pA.ID); err == nil {
+		t.Fatal("expected pA setup failure")
+	}
+	pB := makeApprovedPlan(t, ps, "plan-dispose-b", wave, nil)
+	if err := eng.Execute(context.Background(), pB.ID); err == nil {
+		t.Fatal("expected pB setup failure")
+	}
+	blockRB.Store(true)
+	doneA := make(chan error, 1)
+	go func() { doneA <- eng.Dispose(context.Background(), pA.ID, "rollback") }()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first Dispose did not start rollback")
+	}
+	if err := eng.Dispose(context.Background(), pB.ID, "rollback"); !errors.Is(err, ErrProjectBusy) {
+		t.Fatalf("concurrent Dispose B = %v, want ErrProjectBusy", err)
+	}
+	if got, _ := ps.Get(context.Background(), pB.ID); got.Status != plan.StatusHalted {
+		t.Fatalf("losing Dispose changed pB status to %s", got.Status)
+	}
+	close(releaseRollback)
+	if err := <-doneA; err != nil {
+		t.Fatalf("first Dispose failed: %v", err)
+	}
+	if err := eng.Dispose(context.Background(), pB.ID, "rollback"); err != nil {
+		t.Fatalf("second Dispose should succeed after lock released: %v", err)
+	}
+	if got, _ := ps.Get(context.Background(), pB.ID); got.Status != plan.StatusResolved {
+		t.Fatalf("pB status after retry = %s, want resolved", got.Status)
+	}
+}
+
+func TestEngine_DisposeContinueBusyRemainsRetryable(t *testing.T) {
+	var failDeploy atomic.Bool
+	failDeploy.Store(true)
+	var blockRB atomic.Bool
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var startedOnce sync.Once
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		switch {
+		case strings.Contains(cmd, "---VERSION---"):
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		case cmd == "echo deploy" && failDeploy.Load():
+			return channel.ExecResult{ExitCode: 1}, nil
+		case cmd == "echo rollback":
+			if blockRB.Load() {
+				startedOnce.Do(func() { close(rollbackStarted) })
+				<-releaseRollback
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		default:
+			return channel.ExecResult{ExitCode: 0}, nil
+		}
+	}, PassThroughVerifier{})
+	wave := []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy:   []runbook.Step{{Name: "d", Run: "echo deploy"}},
+		Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+		Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+	}}}}
+	pBusy := makeApprovedPlan(t, ps, "plan-continue-busy-holder", wave, nil)
+	if err := eng.Execute(context.Background(), pBusy.ID); err == nil {
+		t.Fatal("expected busy holder setup failure")
+	}
+	pCont := makeApprovedPlan(t, ps, "plan-continue-retry", wave, nil)
+	if err := eng.Execute(context.Background(), pCont.ID); err == nil {
+		t.Fatal("expected continue target setup failure")
+	}
+	blockRB.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- eng.Dispose(context.Background(), pBusy.ID, "rollback") }()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("busy holder Dispose did not start")
+	}
+	if err := eng.Dispose(context.Background(), pCont.ID, "continue"); !errors.Is(err, ErrProjectBusy) {
+		t.Fatalf("continue while busy = %v, want ErrProjectBusy", err)
+	}
+	got, _ := ps.Get(context.Background(), pCont.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("busy continue must keep plan halted, got %s", got.Status)
+	}
+	var contLocks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, pCont.ID).Scan(&contLocks); err != nil {
+		t.Fatal(err)
+	}
+	if contLocks != 0 {
+		t.Fatalf("busy continue left %d lock(s) for halted plan", contLocks)
+	}
+	close(releaseRollback)
+	if err := <-done; err != nil {
+		t.Fatalf("busy holder Dispose failed: %v", err)
+	}
+	failDeploy.Store(false)
+	if err := eng.Dispose(context.Background(), pCont.ID, "continue"); err != nil {
+		t.Fatalf("retry continue after busy should succeed: %v", err)
+	}
+	got, _ = ps.Get(context.Background(), pCont.ID)
+	if got.Status != plan.StatusSucceeded {
+		t.Fatalf("retried continue status = %s, want succeeded", got.Status)
+	}
+	var locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks`).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 || len(eng.ActiveProjects()) != 0 {
+		t.Fatalf("retry continue leaked lock/active: locks=%d active=%v", locks, eng.ActiveProjects())
 	}
 }

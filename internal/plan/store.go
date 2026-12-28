@@ -213,6 +213,61 @@ func (s *Store) CancelApproved(ctx context.Context, planID string) error {
 	return tx.Commit()
 }
 
+// ResumeHalted 将 halted 计划重新置为 approved，并在同一事务内像批准路径一样原子占位 project_locks。
+// 若项目忙则保持 halted 且不覆盖任何锁，调用方可稍后重试。
+func (s *Store) ResumeHalted(ctx context.Context, planID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var project, status string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT project, status FROM plans WHERE id = ?`, planID,
+	).Scan(&project, &status); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
+	}
+	if PlanStatus(status) != StatusHalted {
+		return fmt.Errorf("%w: resume requires halted plan, current status is %s", ErrInvalidState, status)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		project, planID, nowStr,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		var owner string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT plan_id FROM project_locks WHERE project = ?`, project,
+		).Scan(&owner); err != nil {
+			return err
+		}
+		if owner != planID {
+			return fmt.Errorf("%w: %s", ErrProjectBusy, project)
+		}
+	}
+	res, err = tx.ExecContext(ctx,
+		`UPDATE plans SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		string(StatusApproved), nowStr, planID, string(StatusHalted),
+	)
+	if err != nil {
+		return err
+	}
+	n, _ = res.RowsAffected()
+	if n != 1 {
+		return ErrInvalidState
+	}
+	return tx.Commit()
+}
+
 // ResolveFailed 对回滚也失败的计划执行人工闭环并记录备注（需认证）。
 func (s *Store) ResolveFailed(ctx context.Context, planID, note string) error {
 	if _, err := auth.RequireAuthenticated(ctx); err != nil {

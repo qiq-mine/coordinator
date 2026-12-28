@@ -957,3 +957,106 @@ func TestEngine_ShutdownTimeoutReleasesProjectLocks(t *testing.T) {
 		t.Fatal("execution did not unwind after release")
 	}
 }
+
+func TestEngine_RecoverOnStartup_CleansPreflightApprovedOrphanLockAndRun(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, nil, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-preflight-crash", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+		}}},
+	}, nil)
+	// Simulate crash during preflight: plan is still approved, but a run and project lock were created.
+	if !eng.acquireProjectLockDB(context.Background(), "portal", p.ID) {
+		t.Fatal("failed to seed preflight project lock")
+	}
+	if _, err := eng.db.ExecContext(context.Background(), `
+INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
+VALUES(?, ?, ?, ?, ?, ?)`,
+		"run-preflight-crash", p.ID, p.Project, string(plan.StatusRunning), "preflight", time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Also seed an unrelated orphan lock and running run to prove cleanup sweeps all leftovers.
+	if !eng.acquireProjectLockDB(context.Background(), "api", "plan-orphan") {
+		t.Fatal("failed to seed orphan project lock")
+	}
+	wave := []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+		}}},
+	}
+	orphanRunPlan := makeApprovedPlan(t, ps, "plan-run-orphan", wave, nil)
+	if _, err := eng.db.ExecContext(context.Background(), `
+INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
+VALUES(?, ?, ?, ?, ?, ?)`,
+		"run-orphan", orphanRunPlan.ID, orphanRunPlan.Project, string(plan.StatusRunning), "deploy", time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatal(err)
+	}
+	// A normal approved plan without an orphan lock/run must stay approved.
+	untouched := makeApprovedPlan(t, ps, "plan-approved-idle", wave, nil)
+
+	var haltedPhase string
+	eng.SetHooks(Hooks{OnHalted: func(_ context.Context, got *plan.Plan, phase, _ string) {
+		if got.ID == p.ID {
+			haltedPhase = phase
+		}
+	}})
+
+	ids, err := eng.RecoverOnStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[0] != p.ID || ids[1] != orphanRunPlan.ID {
+		t.Fatalf("recovered ids = %v, want [%s %s]", ids, p.ID, orphanRunPlan.ID)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("preflight-crash approved plan status = %s, want halted", got.Status)
+	}
+	if haltedPhase != "process_restarted" {
+		t.Fatalf("halted phase = %q, want process_restarted", haltedPhase)
+	}
+	var locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks`).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("leftover project_locks = %d, want 0", locks)
+	}
+	var runningRuns int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM plan_runs WHERE status = 'running'`).Scan(&runningRuns); err != nil {
+		t.Fatal(err)
+	}
+	if runningRuns != 0 {
+		t.Fatalf("leftover running plan_runs = %d, want 0", runningRuns)
+	}
+	var runStatus, runPhase, runErr string
+	if err := eng.db.QueryRow(`SELECT status, phase, error FROM plan_runs WHERE id = 'run-preflight-crash'`).Scan(&runStatus, &runPhase, &runErr); err != nil {
+		t.Fatal(err)
+	}
+	if runStatus != string(plan.StatusHalted) || runPhase != "process_restarted" || runErr == "" {
+		t.Fatalf("recovered run = (%s,%s,%q), want halted/process_restarted/error", runStatus, runPhase, runErr)
+	}
+	var orphanStatus, orphanPhase string
+	if err := eng.db.QueryRow(`SELECT status, phase FROM plan_runs WHERE id = 'run-orphan'`).Scan(&orphanStatus, &orphanPhase); err != nil {
+		t.Fatal(err)
+	}
+	if orphanStatus != string(plan.StatusHalted) || orphanPhase != "process_restarted" {
+		t.Fatalf("orphan run = (%s,%s), want halted/process_restarted", orphanStatus, orphanPhase)
+	}
+	orphanGot, _ := ps.Get(context.Background(), orphanRunPlan.ID)
+	if orphanGot.Status != plan.StatusHalted {
+		t.Fatalf("approved plan with orphan running run status = %s, want halted", orphanGot.Status)
+	}
+	untouchedGot, _ := ps.Get(context.Background(), untouched.ID)
+	if untouchedGot.Status != plan.StatusApproved {
+		t.Fatalf("idle approved plan status = %s, want approved", untouchedGot.Status)
+	}
+}

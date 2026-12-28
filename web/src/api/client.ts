@@ -90,6 +90,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ hash }),
     }, true),
+  startPlan: (id: string) =>
+    request<PlanCardView>(`/api/plans/${encodeURIComponent(id)}/start`, {
+      method: 'POST',
+    }, true),
   rejectPlan: (id: string, reason: string) =>
     request<PlanCardView>(`/api/plans/${encodeURIComponent(id)}/reject`, {
       method: 'POST',

@@ -20,6 +20,7 @@ interface ChatPaneProps {
   onApprove: (id: string, hash: string) => void;
   onReject: (id: string, reason: string) => void;
   onCancel: (id: string) => void;
+  onStart?: (id: string) => void;
   onResolve: (id: string, note: string) => void;
   onDispose?: (id: string, action: 'rollback' | 'continue') => void;
 }
@@ -32,6 +33,7 @@ export function ChatPane({
   onApprove,
   onReject,
   onCancel,
+  onStart,
   onResolve,
   onDispose,
 }: ChatPaneProps) {
@@ -88,6 +90,7 @@ export function ChatPane({
                     onApprove={onApprove}
                     onReject={onReject}
                     onCancel={onCancel}
+                    onStart={onStart}
                     onResolve={onResolve}
                     onDispose={onDispose}
                   />

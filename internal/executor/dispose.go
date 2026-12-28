@@ -71,15 +71,17 @@ func (l *projectLease) release() {
 	if l == nil {
 		return
 	}
-	if l.lockHeld {
-		l.engine.releaseProjectLockDB(l.project, l.planID)
-		l.lockHeld = false
-	}
+	// 与执行释放一致：先清内存 active 标记，再删 DB 占位锁，避免新计划批准成功
+	// 却在本进程仍看到 active 时撞 ErrProjectBusy。
 	if l.activeMarked {
 		l.engine.mu.Lock()
 		delete(l.engine.activeProjects, l.project)
 		l.engine.mu.Unlock()
 		l.activeMarked = false
+	}
+	if l.lockHeld {
+		l.engine.releaseProjectLockDB(l.project, l.planID)
+		l.lockHeld = false
 	}
 }
 

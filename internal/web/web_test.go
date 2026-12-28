@@ -1069,3 +1069,95 @@ func TestChatSSE_UsesShutdownContext(t *testing.T) {
 		t.Fatalf("chat SSE should finish cleanly after shutdown, body=%s", rec.Body.String())
 	}
 }
+
+func TestStartApprovedPlan_ManualEndpointRecoversRetainedReservation(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "manual-start.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	wave := []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy:   []runbook.Step{{Name: "deploy", Run: "echo deploy"}},
+		Verify:   []runbook.Step{{Name: "verify", Run: "echo verify"}},
+		Rollback: []runbook.Step{{Name: "rollback", Run: "echo rollback"}},
+	}}}}
+	p := &plan.Plan{ID: "plan-manual-start", Project: "portal", Ref: "v1", Version: "v1", Waves: wave}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.10", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	eng := executor.NewEngine(db, ps, nil, fakeWebProbeProvider{ch: fakeWebProbeChannel{out: "ok"}}, nil, nil,
+		executor.PassThroughVerifier{}, redact.NewScrubber(), executor.NewEventBus(), executor.Config{
+			StepDefaultTimeout:   2 * time.Second,
+			MinWatchdogThreshold: time.Second,
+			RollbackTimeout:      2 * time.Second,
+		})
+	// 模拟 R11 可重试启动失败：计划仍 approved 且保留批准占位锁。
+	if err := eng.RecordStartupFailure(context.Background(), p.ID, executor.ErrProjectBusy); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusApproved {
+		t.Fatalf("retryable failure status = %s, want approved", got.Status)
+	}
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Plans:         ps,
+		Executor:      eng,
+	})
+	h := srv.Handler()
+
+	// 非 approved 计划不能通过手动启动入口执行。
+	pending := &plan.Plan{ID: "plan-not-approved", Project: "other", Ref: "v1", Version: "v1"}
+	if err := ps.CreateDraft(context.Background(), pending); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/plans/"+pending.ID+"/start", nil)
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("start non-approved = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/plans/"+p.ID+"/start", nil)
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start approved retained plan = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got, _ = ps.Get(context.Background(), p.ID)
+		if got != nil && got.Status == plan.StatusSucceeded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual start did not execute retained approved plan: status=%v", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var locks int
+	if err := db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = ?`, p.Project).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("manual start left %d project lock(s)", locks)
+	}
+}

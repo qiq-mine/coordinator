@@ -1938,11 +1938,43 @@ func TestEngine_RecordStartupFailureKeepsReservationForRetryableErrors(t *testin
 	p := makeApprovedPlan(t, ps, "plan-startup-retryable", wave, nil)
 	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
 
+	// 构造真实 SQLite BUSY 错误（另一连接持有写锁，本连接 busy_timeout=1）。
+	var seq int
+	var dbName, dbPath string
+	if err := eng.db.QueryRow(`PRAGMA database_list`).Scan(&seq, &dbName, &dbPath); err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	txLock, err := other.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txLock.ExecContext(context.Background(), `UPDATE plans SET updated_at = updated_at WHERE id = ?`, p.ID); err != nil {
+		_ = txLock.Rollback()
+		t.Fatalf("acquire sqlite write lock: %v", err)
+	}
+	if _, err := eng.db.ExecContext(context.Background(), `PRAGMA busy_timeout=1`); err != nil {
+		_ = txLock.Rollback()
+		t.Fatal(err)
+	}
+	_, sqliteBusyErr := eng.db.ExecContext(context.Background(), `UPDATE plans SET updated_at = updated_at WHERE id = ?`, p.ID)
+	_ = txLock.Rollback()
+	if _, err := eng.db.ExecContext(context.Background(), `PRAGMA busy_timeout=5000`); err != nil {
+		t.Fatal(err)
+	}
+	if sqliteBusyErr == nil {
+		t.Fatal("expected real SQLite BUSY error from concurrent writer")
+	}
+
 	// 批准期间停机、项目忙、SQLite 锁冲突等瞬时错误都不能把有效批准标为 failed 或删锁。
 	for _, transient := range []error{
 		ErrShuttingDown,
 		fmt.Errorf("%w: portal", ErrProjectBusy),
-		errors.New("database is locked"),
+		sqliteBusyErr,
 	} {
 		if err := eng.RecordStartupFailure(context.Background(), p.ID, transient); err != nil {
 			t.Fatalf("RecordStartupFailure(%v) = %v, want nil", transient, err)
@@ -2177,5 +2209,92 @@ func TestEngine_DisposeRollbackReportsOlderRunIrreversible(t *testing.T) {
 	mu.Unlock()
 	if gz1RolledBack {
 		t.Fatal("gz-1 entered an irreversible step in an older run and must never be auto-rolled back")
+	}
+}
+
+func TestEngine_StartupRecoveryRelaunchesRetainedApprovedPlan(t *testing.T) {
+	eng, ps, invMgr, cp := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-retained-relaunch", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	// 模拟协调端在批准后、执行认领前重启：新引擎实例共享 DB 与依赖。
+	eng2 := NewEngine(eng.db, ps, invMgr, cp, eng.prober, eng.obs, PassThroughVerifier{}, redact.NewScrubber(), NewEventBus(), Config{
+		StepDefaultTimeout:   2 * time.Second,
+		MinWatchdogThreshold: 1 * time.Second,
+		RollbackTimeout:      2 * time.Second,
+	})
+	recovered, err := eng2.RecoverOnStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recovered) != 0 {
+		t.Fatalf("pre-claim approved plan must not be halted by recovery, got %v", recovered)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusApproved {
+		t.Fatalf("status after startup recovery = %s, want approved retained", got.Status)
+	}
+
+	relaunched, err := eng2.LaunchRetainedApprovedPlans(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(relaunched) != 1 || relaunched[0] != p.ID {
+		t.Fatalf("relaunched ids = %v, want [%s]", relaunched, p.ID)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got, _ = ps.Get(context.Background(), p.ID)
+		if got != nil && got.Status == plan.StatusSucceeded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("retained approved plan was not executed after startup: status=%v", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var locks int
+	if err := eng2.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = ?`, p.Project).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("retained approved plan left %d project lock(s)", locks)
+	}
+}
+
+func TestEngine_RecordStartupFailureDoesNotRetainDeterministicKeywordErrors(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, nil, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-startup-keyword", []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+		Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+		Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+	}}}}, nil)
+	// 旧实现按 timeout/temporary/unavailable 子串误判为可重试；收窄后必须确定性失败化。
+	cause := errors.New("manifest validation failed: timeout field temporary unavailable")
+	if err := eng.RecordStartupFailure(context.Background(), p.ID, cause); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("deterministic keyword error status = %s, want failed", got.Status)
+	}
+	var locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = ?`, p.Project).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("deterministic keyword error left %d lock(s)", locks)
 	}
 }

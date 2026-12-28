@@ -170,11 +170,17 @@ func main() {
 		},
 	})
 
-	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑
+	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑；
+	// 保留的空闲 approved 计划在恢复完成后补启动，避免批准占位永久占锁。
 	if recovered, err := execEngine.RecoverOnStartup(context.Background()); err != nil {
 		log.Fatalf("recover on startup: %v", err)
 	} else if len(recovered) > 0 {
 		log.Printf("recovered %d interrupted plans to halted(process_restarted): %v", len(recovered), recovered)
+	}
+	if relaunched, err := execEngine.LaunchRetainedApprovedPlans(context.Background()); err != nil {
+		log.Printf("relaunch retained approved plans skipped: %v", err)
+	} else if len(relaunched) > 0 {
+		log.Printf("relaunching %d retained approved plans: %v", len(relaunched), relaunched)
 	}
 
 	patrolScheduler := patrol.New(patrol.Config{

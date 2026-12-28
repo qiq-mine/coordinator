@@ -88,8 +88,8 @@ func NewServer(cfg Config) *Server {
 	return s
 }
 
-// startApprovedPlan 是看板批准与对话批准共用的「批准 → 异步启动纯 Go 执行器」路径。
-// 异步启动失败不能被吞掉：必须落库记录、推送 SSE 告警并释放批准占位锁。
+// startApprovedPlan 是看板批准、对话批准与人工「启动已批准计划」入口共用的
+// 「批准 → 异步启动纯 Go 执行器」路径；无执行器时释放占位并失败化。
 func (s *Server) startApprovedPlan(planID string) {
 	if s.exec == nil {
 		// 无执行器时不能静默返回让 approved 占位锁永久阻塞项目：释放占位并落为 failed。
@@ -101,21 +101,7 @@ func (s *Server) startApprovedPlan(planID string) {
 		log.Printf("plan %s approved but executor is not configured; released approval reservation", planID)
 		return
 	}
-	go func(id string) {
-		if err := s.exec.Execute(context.Background(), id); err != nil {
-			if failErr := s.exec.RecordStartupFailure(context.Background(), id, err); failErr != nil {
-				msg := s.scrubber.Scrub(err.Error())
-				log.Printf("plan %s execution start failed: %s (record failure: %s)", id, msg, s.scrubber.Scrub(failErr.Error()))
-				s.exec.Events().Publish(executor.Event{
-					Type:    "plan_failed",
-					PlanID:  id,
-					Phase:   "execute_start",
-					Status:  string(plan.StatusFailed),
-					Message: "执行启动失败: " + msg,
-				})
-			}
-		}
-	}(planID)
+	s.exec.LaunchApprovedPlan(planID)
 }
 
 // Handler 返回实现 http.Handler 的路由入口。
@@ -138,6 +124,7 @@ func (s *Server) routes() {
 	// 写接口（统一 RequireToken 中间件）
 	s.mux.HandleFunc("POST /api/chat", s.guard.RequireToken(s.handleChatSSE))
 	s.mux.HandleFunc("POST /api/plans/{id}/approve", s.guard.RequireToken(s.handleApprovePlan))
+	s.mux.HandleFunc("POST /api/plans/{id}/start", s.guard.RequireToken(s.handleStartApprovedPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/reject", s.guard.RequireToken(s.handleRejectPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/cancel", s.guard.RequireToken(s.handleCancelPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/resolve", s.guard.RequireToken(s.handleResolvePlan))
@@ -424,6 +411,34 @@ func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 异步触发纯 Go 执行器（与对话批准共用同一条启动路径）
+	s.startApprovedPlan(id)
+	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
+}
+
+func (s *Server) handleStartApprovedPlan(w http.ResponseWriter, r *http.Request) {
+	if s.exec == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "executor not configured"})
+		return
+	}
+	if s.exec.IsShuttingDown() {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordinator is shutting down; cannot start approved plans"})
+		return
+	}
+	id := r.PathValue("id")
+	p, err := s.plans.Get(r.Context(), id)
+	if err != nil {
+		status := http.StatusNotFound
+		if !errors.Is(err, plan.ErrNotFound) {
+			status = http.StatusInternalServerError
+		}
+		s.writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if p.Status != plan.StatusApproved {
+		status := http.StatusConflict
+		s.writeJSON(w, status, map[string]string{"error": "only approved plans can be started; current status is " + string(p.Status)})
+		return
+	}
 	s.startApprovedPlan(id)
 	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
 }

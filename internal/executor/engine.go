@@ -301,11 +301,13 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 
 	defer func() {
 		execCancel()
-		e.releaseProjectLockDB(p.Project, p.ID)
+		// 先移除内存 active 标记，再删除 DB 占位锁：若顺序相反，新计划会在锁已释放、
+		// active 尚未清理的窗口内批准成功，随后启动却撞 ErrProjectBusy 而被保留占位。
 		e.mu.Lock()
 		delete(e.runningCancels, p.ID)
 		delete(e.activeProjects, p.Project)
 		e.mu.Unlock()
+		e.releaseProjectLockDB(p.Project, p.ID)
 		e.wg.Done()
 	}()
 
@@ -481,8 +483,14 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 	return nil
 }
 
-// isRetryableStartupFailure 区分可用重试/恢复保留 approved 占位的瞬时启动错误：
-// 优雅停机、项目忙、上下文取消/超时与 SQLite/数据库连接类瞬时错误。其余错误视为确定性启动失败。
+// isRetryableStartupFailure 区分可重试/可恢复保留 approved 占位的启动错误：
+// 仅已知哨兵/错误类型（停机、项目忙、context 取消/超时、数据库连接错误及 SQLite
+// BUSY/LOCKED/IOERR/PROTOCOL 错误码）视为瞬时；不再用 timeout/temporary/unavailable
+// 等宽泛子串匹配，避免确定性错误被误保留占位。
+type sqliteErrorCoder interface {
+	Code() int
+}
+
 func isRetryableStartupFailure(cause error) bool {
 	if cause == nil {
 		return false
@@ -496,14 +504,10 @@ func isRetryableStartupFailure(cause error) bool {
 		errors.Is(cause, driver.ErrBadConn) {
 		return true
 	}
-	msg := strings.ToLower(cause.Error())
-	for _, frag := range []string{
-		"database is locked", "database table is locked", "database is closed",
-		"sqlite_busy", "sqlite_locked", "sql: database is closed",
-		"connection refused", "connection reset", "broken pipe",
-		"i/o timeout", "temporary", "timeout", "too many connections", "unavailable",
-	} {
-		if strings.Contains(msg, frag) {
+	var coded sqliteErrorCoder
+	if errors.As(cause, &coded) {
+		switch coded.Code() & 0xff {
+		case 5, 6, 10, 15: // SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_PROTOCOL
 			return true
 		}
 	}
@@ -577,6 +581,59 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.hooks.OnFailed(context.Background(), latest, "execute_start", msg)
 	}
 	return nil
+}
+
+// LaunchApprovedPlan 异步启动一份 approved 计划；启动失败按 R11 分类处理。
+// 看板批准、对话批准、人工「启动已批准计划」入口与启动恢复补启动共用该路径。
+func (e *Engine) LaunchApprovedPlan(planID string) {
+	go func(id string) {
+		if err := e.Execute(context.Background(), id); err != nil {
+			if failErr := e.RecordStartupFailure(context.Background(), id, err); failErr != nil {
+				msg := e.scrubber.Scrub(err.Error())
+				log.Printf("plan %s execution start failed: %s (record failure: %s)", id, msg, e.scrubber.Scrub(failErr.Error()))
+				e.events.Publish(Event{
+					Type:    "plan_failed",
+					PlanID:  id,
+					Phase:   "execute_start",
+					Status:  string(plan.StatusFailed),
+					Message: "执行启动失败: " + msg,
+				})
+			}
+		}
+	}(planID)
+}
+
+// LaunchRetainedApprovedPlans 在启动恢复完成后，为保留的空闲 approved 计划补启动。
+// 只选择仍持有自身批准占位锁且没有 running run 的 approved 计划；认领失败仍走
+// Execute/RecordStartupFailure 的 R11 分类，不会绕开哈希与锁校验。
+func (e *Engine) LaunchRetainedApprovedPlans(ctx context.Context) ([]string, error) {
+	rows, err := e.db.QueryContext(ctx, `
+SELECT p.id FROM plans p
+JOIN project_locks l ON l.project = p.project AND l.plan_id = p.id
+WHERE p.status = ?
+  AND NOT EXISTS (SELECT 1 FROM plan_runs r WHERE r.plan_id = p.id AND r.status = ?)
+ORDER BY p.id`, string(plan.StatusApproved), string(plan.StatusRunning))
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	for _, id := range ids {
+		e.LaunchApprovedPlan(id)
+	}
+	return ids, nil
 }
 
 // claimApprovedForExecution 在单个 SQLite 事务内完成项目锁校验/占位、

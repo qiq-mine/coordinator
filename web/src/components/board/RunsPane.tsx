@@ -8,11 +8,12 @@ interface RunsPaneProps {
   plans: PlanCardView[];
   liveStepsByPlan: Record<string, StepRecord[]>;
   onCancel?: (id: string) => void;
+  onStart?: (id: string) => void;
   onResolve?: (id: string, note: string) => void;
   onDispose?: (id: string, action: 'rollback' | 'continue') => void;
 }
 
-export function RunsPane({ plans, liveStepsByPlan, onCancel, onResolve, onDispose }: RunsPaneProps) {
+export function RunsPane({ plans, liveStepsByPlan, onCancel, onStart, onResolve, onDispose }: RunsPaneProps) {
   const [selectedPlanId, setSelectedPlanId] = useState<string>('');
   const historyPlans = plans.filter((p) =>
     ['approved', 'running', 'succeeded', 'halted', 'failed', 'resolved', 'cancelled', 'rejected'].includes(p.status),
@@ -72,7 +73,7 @@ export function RunsPane({ plans, liveStepsByPlan, onCancel, onResolve, onDispos
       <div className="space-y-3">
         {historyPlans.map((p) => (
           <div key={p.id} onClick={() => setSelectedPlanId(p.id)} className="cursor-pointer">
-            <PlanCard plan={p} onCancel={onCancel} onResolve={onResolve} onDispose={onDispose} />
+            <PlanCard plan={p} onCancel={onCancel} onStart={onStart} onResolve={onResolve} onDispose={onDispose} />
           </div>
         ))}
       </div>

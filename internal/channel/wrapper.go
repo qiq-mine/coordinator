@@ -32,10 +32,11 @@ func LinuxPIDFile(nonce string) string {
 }
 
 // WrapLinux 用 subshell + 随机 nonce 标记包装 Linux shell 命令，并记录子进程 PID。
+// 子命令前后强制换行并在标记前输出换行，避免无尾换行命令或尾注释吞掉闭合与退出码标记。
 func WrapLinux(cmd, nonce string) string {
 	marker := ExitMarker(nonce)
 	pidFile := LinuxPIDFile(nonce)
-	return fmt.Sprintf("( %s ) & echo $! > %s; wait $!; rc=$?; rm -f %s; echo \"%s$rc\"", cmd, pidFile, pidFile, marker)
+	return fmt.Sprintf("(\n%s\n) &\n__coord_pid=$!\nprintf '%%s' \"$__coord_pid\" > %s\nwait \"$__coord_pid\"\nrc=$?\nrm -f %s\nprintf '\\n%s%%d\\n' \"$rc\"", cmd, pidFile, pidFile, marker)
 }
 
 // LinuxKillByNonce 生成按 nonce PID 文件杀掉残留进程的命令。

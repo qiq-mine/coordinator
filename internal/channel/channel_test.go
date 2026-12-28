@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -55,8 +56,44 @@ func TestWrapAndParseExitCode(t *testing.T) {
 
 	t.Run("linux wrapper format", func(t *testing.T) {
 		w := WrapLinux("echo hi", nonce)
-		if !strings.Contains(w, ExitMarker(nonce)+"$rc") || !strings.Contains(w, LinuxPIDFile(nonce)) {
+		if !strings.Contains(w, ExitMarker(nonce)+"%d") || !strings.Contains(w, LinuxPIDFile(nonce)) {
 			t.Errorf("unexpected linux wrapper: %s", w)
+		}
+	})
+
+	t.Run("linux wrapper handles no trailing newline and trailing comment", func(t *testing.T) {
+		bash, err := exec.LookPath("bash")
+		if err != nil {
+			t.Skip("bash not available")
+		}
+		cases := []struct {
+			name string
+			cmd  string
+			want string
+			code int
+		}{
+			{name: "no trailing newline", cmd: "printf 'no-newline'", want: "no-newline", code: 0},
+			{name: "trailing comment", cmd: "printf 'with-comment' # trailing comment", want: "with-comment", code: 0},
+			{name: "non-zero no newline", cmd: "printf 'boom'; exit 7", want: "boom", code: 7},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				wrapped := WrapLinux(tc.cmd, nonce)
+				out, err := exec.Command(bash, "-c", wrapped).CombinedOutput()
+				if err != nil {
+					t.Fatalf("bash run failed: %v\noutput=%s\nscript=%s", err, out, wrapped)
+				}
+				parsed, rc, found := ParseExitCode(string(out), nonce)
+				if !found {
+					t.Fatalf("marker not found in output %q\nscript=%s", out, wrapped)
+				}
+				if rc != tc.code {
+					t.Fatalf("rc=%d, want %d (output=%q)", rc, tc.code, parsed)
+				}
+				if !strings.Contains(parsed, tc.want) {
+					t.Fatalf("output %q missing %q", parsed, tc.want)
+				}
+			})
 		}
 	})
 

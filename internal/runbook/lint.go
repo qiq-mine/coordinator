@@ -1,6 +1,8 @@
 package runbook
 
 import (
+	"path"
+	"regexp"
 	"strings"
 )
 
@@ -56,15 +58,31 @@ func LintSafetyWithDir(spec Spec, osName, dir string) []LintIssue {
 	return issues
 }
 
+var reDotNetDirectoryDelete = regexp.MustCompile(`(?i)\[\s*(?:system\.)?io\.directory\s*\]\s*::\s*delete\s*\(`)
+
 // dangerousRollbackDeletion 将脚本拆成词法 token 与命令段，识别拆散的 flag、
-// 不同顺序的 Remove-Item 参数以及模板/具体部署目录/版本目录删除目标。
+// 不同顺序的 Remove-Item 参数、变量/IFS 绕过以及模板/具体部署目录/版本目录删除目标。
 func dangerousRollbackDeletion(script, dir string) bool {
+	if reDotNetDirectoryDelete.MatchString(script) {
+		return true
+	}
+	script = expandIFS(script)
+	vars := make(map[string]bool)
 	for _, tokens := range shellSegments(script) {
-		if linuxRmDangerous(tokens, dir) || windowsRemoveDangerous(tokens, dir) {
+		updateDangerousAssignments(tokens, dir, vars)
+		if linuxRmDangerous(tokens, dir, vars) ||
+			linuxFindDangerous(tokens, dir, vars) ||
+			windowsRemoveDangerous(tokens, dir) {
 			return true
 		}
 	}
 	return false
+}
+
+func expandIFS(script string) string {
+	script = strings.ReplaceAll(script, "${IFS}", " ")
+	script = strings.ReplaceAll(script, "$IFS", " ")
+	return script
 }
 
 func shellSegments(script string) [][]string {
@@ -128,9 +146,19 @@ func shellSegments(script string) [][]string {
 		case '\n', ';', '|', '&', '(', ')':
 			flushSegment()
 		case '\\':
-			if i+1 < len(script) && script[i+1] == '\n' {
-				i++
-				continue
+			if i+1 < len(script) {
+				next := script[i+1]
+				if next == '\n' {
+					i++
+					continue
+				}
+				// find -exec ... \; 等转义分隔符属于参数，不应切段。
+				if next == ';' || next == '|' || next == '&' || next == '(' || next == ')' {
+					buf.WriteByte(next)
+					i++
+					inToken = true
+					continue
+				}
 			}
 			buf.WriteByte(c)
 			inToken = true
@@ -147,9 +175,65 @@ func trimCommandToken(tok string) string {
 	return strings.Trim(tok, "{}()")
 }
 
-func linuxRmDangerous(tokens []string, dir string) bool {
+// linuxCommandName 去掉命令名前后的花括号并处理 /bin/rm、\rm、r\m 等等价写法。
+func linuxCommandName(tok string) string {
+	t := strings.TrimSpace(trimCommandToken(tok))
+	t = strings.ReplaceAll(t, "\\", "")
+	if t == "" {
+		return ""
+	}
+	return path.Base(t)
+}
+
+func updateDangerousAssignments(tokens []string, dir string, vars map[string]bool) {
+	for _, tok := range tokens {
+		eq := strings.IndexByte(tok, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(tok[:eq])
+		if !isShellIdentifier(name) {
+			continue
+		}
+		rhs := strings.Trim(tok[eq+1:], `"'`)
+		if targetOrVariableDangerous(rhs, dir, vars) {
+			vars[name] = true
+		}
+	}
+}
+
+func isShellIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func targetOrVariableDangerous(tok, dir string, vars map[string]bool) bool {
+	t := strings.TrimSpace(strings.Trim(tok, `"'`))
+	if strings.HasPrefix(t, "${") && strings.HasSuffix(t, "}") {
+		name := strings.TrimSuffix(strings.TrimPrefix(t, "${"), "}")
+		return vars[name]
+	}
+	if strings.HasPrefix(t, "$") {
+		name := strings.TrimPrefix(t, "$")
+		if i := strings.IndexAny(name, "/"); i >= 0 {
+			name = name[:i]
+		}
+		return vars[name]
+	}
+	return isDangerousDeletionTarget(t, dir)
+}
+
+func linuxRmDangerous(tokens []string, dir string, vars map[string]bool) bool {
 	for i, tok := range tokens {
-		if trimCommandToken(tok) != "rm" {
+		if linuxCommandName(tok) != "rm" {
 			continue
 		}
 		recursive := false
@@ -159,7 +243,12 @@ func linuxRmDangerous(tokens []string, dir string) bool {
 				continue
 			}
 			if strings.HasPrefix(a, "--") {
-				if strings.EqualFold(a, "--recursive") {
+				opt := strings.TrimPrefix(a, "--")
+				if eq := strings.IndexByte(opt, '='); eq >= 0 {
+					opt = opt[:eq]
+				}
+				// GNU getopt_long 支持无歧义前缀，如 --rec 等价 --recursive。
+				if opt != "" && strings.HasPrefix("recursive", strings.ToLower(opt)) {
 					recursive = true
 				}
 				continue
@@ -170,7 +259,7 @@ func linuxRmDangerous(tokens []string, dir string) bool {
 				}
 				continue
 			}
-			if isDangerousDeletionTarget(a, dir) {
+			if targetOrVariableDangerous(a, dir, vars) {
 				dangerousTarget = true
 			}
 		}
@@ -181,30 +270,107 @@ func linuxRmDangerous(tokens []string, dir string) bool {
 	return false
 }
 
-func windowsRemoveDangerous(tokens []string, dir string) bool {
-	for i, tok := range tokens {
-		cmd := strings.ToLower(trimCommandToken(tok))
-		switch cmd {
-		case "remove-item", "ri", "del", "erase", "rd", "rmdir":
-		default:
+func rmSubcommandRecursive(tokens []string) bool {
+	if len(tokens) == 0 || linuxCommandName(tokens[0]) != "rm" {
+		return false
+	}
+	for _, a := range tokens[1:] {
+		if a == "--" || a == "{}" || a == "+" || a == ";" {
 			continue
 		}
-		recursive := false
-		dangerousTarget := false
-		for _, a := range tokens[i+1:] {
-			if strings.HasPrefix(a, "-") || strings.HasPrefix(a, "/") {
-				low := strings.ToLower(strings.Trim(a, "{}"))
-				if low == "-recurse" || strings.HasPrefix(low, "-recurse:") || low == "/s" {
-					recursive = true
-				}
-				continue
+		if strings.HasPrefix(a, "--") {
+			opt := strings.TrimPrefix(a, "--")
+			if eq := strings.IndexByte(opt, '='); eq >= 0 {
+				opt = opt[:eq]
 			}
-			if isDangerousDeletionTarget(a, dir) {
-				dangerousTarget = true
+			if opt != "" && strings.HasPrefix("recursive", strings.ToLower(opt)) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 && strings.ContainsAny(a[1:], "rR") {
+			return true
+		}
+	}
+	return false
+}
+
+func linuxFindDangerous(tokens []string, dir string, vars map[string]bool) bool {
+	for i, tok := range tokens {
+		if linuxCommandName(tok) != "find" {
+			continue
+		}
+		dangerousPath := false
+		j := i + 1
+		for ; j < len(tokens); j++ {
+			a := tokens[j]
+			if a == "!" || a == "," || strings.HasPrefix(a, "-") || strings.HasPrefix(a, "(") {
+				break
+			}
+			if targetOrVariableDangerous(a, dir, vars) {
+				dangerousPath = true
 			}
 		}
-		if recursive && dangerousTarget {
-			return true
+		if !dangerousPath {
+			continue
+		}
+		for ; j < len(tokens); j++ {
+			a := tokens[j]
+			low := strings.ToLower(a)
+			if low == "-delete" {
+				return true
+			}
+			if low == "-exec" || low == "-execdir" || low == "-ok" || low == "-okdir" {
+				sub := tokens[j+1:]
+				for k, s := range sub {
+					if s == "+" || s == ";" {
+						sub = sub[:k]
+						break
+					}
+				}
+				if rmSubcommandRecursive(sub) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func windowsRemoveDangerous(tokens []string, dir string) bool {
+	for i, tok := range tokens {
+		rawCmd := strings.ToLower(trimCommandToken(tok))
+		cmd := strings.TrimSuffix(rawCmd, ".exe")
+		switch cmd {
+		case "remove-item", "ri", "del", "erase", "rd", "rmdir":
+			recursive := false
+			dangerousTarget := false
+			for _, a := range tokens[i+1:] {
+				if strings.HasPrefix(a, "-") || strings.HasPrefix(a, "/") {
+					low := strings.ToLower(strings.Trim(a, "{}"))
+					opt := low
+					if eq := strings.IndexByte(opt, ':'); eq >= 0 {
+						opt = opt[:eq]
+					}
+					if (strings.HasPrefix(opt, "-") && len(opt) >= 2 && strings.HasPrefix("-recurse", opt)) ||
+						strings.HasPrefix(low, "-recurse:") || low == "/s" {
+						recursive = true
+					}
+					continue
+				}
+				if isDangerousDeletionTarget(a, dir) {
+					dangerousTarget = true
+				}
+			}
+			if recursive && dangerousTarget {
+				return true
+			}
+		case "robocopy":
+			for _, a := range tokens[i+1:] {
+				if strings.EqualFold(strings.TrimSpace(a), "/MIR") {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -214,6 +380,9 @@ func isDangerousDeletionTarget(tok, dir string) bool {
 	t := strings.TrimSpace(strings.Trim(tok, `"'`))
 	if t == "" {
 		return false
+	}
+	if t == "." || t == "./" || t == "*" || t == "./*" {
+		return true
 	}
 	if strings.Contains(t, "{{dir}}") || strings.Contains(t, "${dir}") || strings.EqualFold(t, "$dir") {
 		return true
@@ -238,8 +407,9 @@ func isDangerousDeletionTarget(tok, dir string) bool {
 
 func normalizePathForCompare(p string) string {
 	p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
-	for len(p) > 1 && strings.HasSuffix(p, "/") {
-		p = strings.TrimSuffix(p, "/")
+	p = path.Clean(p)
+	if p == "" || p == "." {
+		return p
 	}
 	return strings.ToLower(p)
 }

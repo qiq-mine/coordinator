@@ -238,3 +238,61 @@ func TestStoreLoad_LintsDangerousRunbook(t *testing.T) {
 		t.Fatal("expected Store.Load to reject dangerous rollback runbook")
 	}
 }
+
+func TestLintSafety_RejectsDeletionBypassesAndKeepsBroadPolicy(t *testing.T) {
+	dir := "/opt/app"
+	windowsDir := `C:\srv\portal`
+	cases := []struct {
+		name string
+		run  string
+		dir  string
+	}{
+		{name: "basename rm", run: "/bin/rm -rf {{dir}}", dir: dir},
+		{name: "escaped rm prefix", run: `\rm -rf {{dir}}`, dir: dir},
+		{name: "escaped rm middle", run: `r\m -rf {{dir}}`, dir: dir},
+		{name: "GNU long option prefix", run: "rm --rec --force {{dir}}", dir: dir},
+		{name: "IFS expanded single token", run: "rm${IFS}-rf${IFS}{{dir}}", dir: dir},
+		{name: "variable assignment then delete", run: "d={{dir}}; rm -rf $d", dir: dir},
+		{name: "cd then delete dot", run: "cd {{dir}} && rm -rf .", dir: dir},
+		{name: "recursive wildcard", run: "rm -rf *", dir: dir},
+		{name: "find delete", run: "find {{dir}} -delete", dir: dir},
+		{name: "find exec rm", run: "find {{dir}} -exec rm -rf {} +", dir: dir},
+		{name: "find exec rm semicolon", run: `find {{dir}} -exec /bin/rm -rf {} \;`, dir: dir},
+		{name: "windows Remove-Item -Rec prefix", run: `Remove-Item -Rec 'C:\srv\portal'`, dir: windowsDir},
+		{name: "dotnet Directory.Delete", run: `[IO.Directory]::Delete('C:\srv\portal', $true)`, dir: windowsDir},
+		{name: "robocopy MIR", run: `robocopy C:\empty C:\srv\portal /MIR`, dir: windowsDir},
+		{name: "path clean dot segment", run: "rm -rf /opt/./app", dir: dir},
+		{name: "path clean duplicate slash", run: "rm -rf //opt/app", dir: dir},
+		{name: "broad subdir deletion retained", run: "rm -rf {{dir}}/tmp-cache", dir: dir},
+		{name: "broad releases deletion retained", run: "rm -rf /srv/portal/releases/v1", dir: "/srv/portal"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := Spec{
+				Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+				Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+				Rollback: []Step{{Name: "wipe", Run: tc.run}},
+			}
+			if issues := LintSafetyWithDir(spec, "linux", tc.dir); !HasErrors(issues) {
+				t.Fatalf("expected dangerous rollback rejected: %q", tc.run)
+			}
+		})
+	}
+
+	safe := []string{
+		"ln -sfn releases/v1 current && echo switched",
+		"systemctl restart portal",
+		"rm -f current.new",
+		"find {{dir}} -name '*.tmp' -print",
+	}
+	for _, run := range safe {
+		spec := Spec{
+			Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+			Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+			Rollback: []Step{{Name: "restore", Run: run}},
+		}
+		if issues := LintSafetyWithDir(spec, "linux", dir); HasErrors(issues) {
+			t.Fatalf("safe rollback %q should be allowed, got %+v", run, issues)
+		}
+	}
+}

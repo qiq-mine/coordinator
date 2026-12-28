@@ -135,7 +135,7 @@ deployments:
 	return eng, ps, invMgr, cp
 }
 
-func makeApprovedPlan(t *testing.T, ps *plan.Store, id string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
+func newPendingPlan(t *testing.T, ps *plan.Store, id string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
 	t.Helper()
 	now := time.Now().UTC()
 	p := &plan.Plan{
@@ -155,17 +155,41 @@ func makeApprovedPlan(t *testing.T, ps *plan.Store, id string, waves []plan.Wave
 		t.Fatal(err)
 	}
 	p.Hash = h
-	ctx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
+	ctx := context.Background()
 	if err := ps.CreateDraft(ctx, p); err != nil {
 		t.Fatal(err)
 	}
 	if err := ps.MarkPendingApproval(ctx, p.ID); err != nil {
 		t.Fatal(err)
 	}
+	return p
+}
+
+func makeApprovedPlan(t *testing.T, ps *plan.Store, id string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
+	t.Helper()
+	p := newPendingPlan(t, ps, id, waves, irr)
+	ctx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
 	if err := ps.ApprovePlan(ctx, p.ID, p.Hash); err != nil {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// makeApprovedPlanNoLock 模拟历史遗留或测试夹具中不经批准占位的 approved 计划。
+func makeApprovedPlanNoLock(t *testing.T, ps *plan.Store, id string, waves []plan.Wave, irr []plan.Irreversible) *plan.Plan {
+	t.Helper()
+	p := newPendingPlan(t, ps, id, waves, irr)
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusPendingApproval}, plan.StatusApproved); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func releasePlanLock(t *testing.T, eng *Engine, planID string) {
+	t.Helper()
+	if _, err := eng.db.ExecContext(context.Background(), `DELETE FROM project_locks WHERE plan_id = ?`, planID); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func probeHealthyOut(ver string) string {
@@ -540,7 +564,7 @@ func TestEngine_RecoverOnStartup_BatchesRestartRecoveryHook(t *testing.T) {
 		Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
 	}}}}
 	p1 := makeApprovedPlan(t, ps, "plan-r1", wave, nil)
-	p2 := makeApprovedPlan(t, ps, "plan-r2", wave, nil)
+	p2 := makeApprovedPlanNoLock(t, ps, "plan-r2", wave, nil)
 	for _, p := range []*plan.Plan{p1, p2} {
 		if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
 			t.Fatal(err)
@@ -716,21 +740,11 @@ func TestEngine_DBProjectLockAcrossInstancesAndRecoveryProbe(t *testing.T) {
 		return channel.ExecResult{ExitCode: 0}, nil
 	}, PassThroughVerifier{})
 
-	// 模拟另一个进程/实例已通过数据库持有 portal 的锁
-	if !eng.acquireProjectLockDB(context.Background(), "portal", "plan-other-instance") {
-		t.Fatal("failed to seed project lock")
-	}
-
 	eng2 := NewEngine(eng.db, ps, invMgr, cp, eng.prober, eng.obs, PassThroughVerifier{}, redact.NewScrubber(), NewEventBus(), Config{
 		StepDefaultTimeout:   2 * time.Second,
 		MinWatchdogThreshold: 1 * time.Second,
 		RollbackTimeout:      2 * time.Second,
 	})
-
-	busy, err := eng2.IsProjectBusy(context.Background(), "portal")
-	if err != nil || !busy {
-		t.Fatalf("expected eng2 to see portal as busy via DB lock, got busy=%v err=%v", busy, err)
-	}
 
 	p := makeApprovedPlan(t, ps, "plan-busy-db", []plan.Wave{
 		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
@@ -740,6 +754,16 @@ func TestEngine_DBProjectLockAcrossInstancesAndRecoveryProbe(t *testing.T) {
 			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
 		}}},
 	}, nil)
+	// 模拟另一个进程/实例已通过数据库持有 portal 的锁
+	releasePlanLock(t, eng, p.ID)
+	if !eng.acquireProjectLockDB(context.Background(), "portal", "plan-other-instance") {
+		t.Fatal("failed to seed project lock")
+	}
+
+	busy, err := eng2.IsProjectBusy(context.Background(), "portal")
+	if err != nil || !busy {
+		t.Fatalf("expected eng2 to see portal as busy via DB lock, got busy=%v err=%v", busy, err)
+	}
 
 	if err := eng2.Execute(context.Background(), p.ID); !errors.Is(err, ErrProjectBusy) {
 		t.Fatalf("expected ErrProjectBusy from DB lock, got %v", err)
@@ -794,6 +818,7 @@ func TestEngine_DisposeRollbackAndContinueGate(t *testing.T) {
 	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
 		t.Fatal(err)
 	}
+	releasePlanLock(t, eng, p.ID)
 	if err := eng.Dispose(context.Background(), p.ID, "rollback"); err != nil {
 		t.Fatalf("rollback dispose: %v", err)
 	}
@@ -968,10 +993,7 @@ func TestEngine_RecoverOnStartup_CleansPreflightApprovedOrphanLockAndRun(t *test
 			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
 		}}},
 	}, nil)
-	// Simulate crash during preflight: plan is still approved, but a run and project lock were created.
-	if !eng.acquireProjectLockDB(context.Background(), "portal", p.ID) {
-		t.Fatal("failed to seed preflight project lock")
-	}
+	// Simulate crash during preflight: approval reservation lock is already held and a run was created.
 	if _, err := eng.db.ExecContext(context.Background(), `
 INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
 VALUES(?, ?, ?, ?, ?, ?)`,
@@ -991,7 +1013,7 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 			Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
 		}}},
 	}
-	orphanRunPlan := makeApprovedPlan(t, ps, "plan-run-orphan", wave, nil)
+	orphanRunPlan := makeApprovedPlanNoLock(t, ps, "plan-run-orphan", wave, nil)
 	if _, err := eng.db.ExecContext(context.Background(), `
 INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
 VALUES(?, ?, ?, ?, ?, ?)`,
@@ -1000,7 +1022,7 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 		t.Fatal(err)
 	}
 	// A normal approved plan without an orphan lock/run must stay approved.
-	untouched := makeApprovedPlan(t, ps, "plan-approved-idle", wave, nil)
+	untouched := makeApprovedPlanNoLock(t, ps, "plan-approved-idle", wave, nil)
 
 	var haltedPhase string
 	eng.SetHooks(Hooks{OnHalted: func(_ context.Context, got *plan.Plan, phase, _ string) {
@@ -1058,5 +1080,39 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	untouchedGot, _ := ps.Get(context.Background(), untouched.ID)
 	if untouchedGot.Status != plan.StatusApproved {
 		t.Fatalf("idle approved plan status = %s, want approved", untouchedGot.Status)
+	}
+}
+
+func TestEngine_ExecuteAdoptsApprovalReservationAndReleases(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-reservation", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "d", Run: "echo deploy"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	var owner string
+	if err := eng.db.QueryRow(`SELECT plan_id FROM project_locks WHERE project = 'portal'`).Scan(&owner); err != nil {
+		t.Fatalf("approval must reserve project lock: %v", err)
+	}
+	if owner != p.ID {
+		t.Fatalf("lock owner = %q, want %q", owner, p.ID)
+	}
+	if err := eng.Execute(context.Background(), p.ID); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	var locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = 'portal'`).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("reservation lock left behind after execution: %d", locks)
 	}
 }

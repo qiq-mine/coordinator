@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,5 +145,67 @@ deployments:
 	}
 	if got := gotAuth.Load().(string); got != "Bearer wired-store-token" {
 		t.Fatalf("Authorization = %q", got)
+	}
+}
+
+func TestActionToolset_ConcurrentApproveSameProjectOneWinner(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "tools-lock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	actions := NewActionToolset(ps)
+	ctx := context.Background()
+	authCtx := auth.WithPrincipal(ctx, auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.5", Authenticated: true})
+	for _, id := range []string{"plan-tool-a", "plan-tool-b"} {
+		p := &plan.Plan{ID: id, Project: "portal", Ref: "v1", Version: "v1"}
+		if err := ps.CreateDraft(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		if err := ps.MarkPendingApproval(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, id := range []string{"plan-tool-a", "plan-tool-b"} {
+		wg.Add(1)
+		go func(planID string) {
+			defer wg.Done()
+			_, err := actions.ApprovePlan(authCtx, planID)
+			results <- err
+		}(id)
+	}
+	wg.Wait()
+	close(results)
+	var okCount, busyCount int
+	for err := range results {
+		if err == nil {
+			okCount++
+			continue
+		}
+		if strings.Contains(err.Error(), "is busy") {
+			busyCount++
+			continue
+		}
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if okCount != 1 || busyCount != 1 {
+		t.Fatalf("ok=%d busy=%d, want exactly one success and one busy rejection", okCount, busyCount)
+	}
+	gotA, _ := ps.Get(ctx, "plan-tool-a")
+	gotB, _ := ps.Get(ctx, "plan-tool-b")
+	approvedCount := 0
+	for _, p := range []*plan.Plan{gotA, gotB} {
+		if p.Status == plan.StatusApproved {
+			approvedCount++
+		}
+	}
+	if approvedCount != 1 {
+		t.Fatalf("approved count = %d, want 1", approvedCount)
 	}
 }

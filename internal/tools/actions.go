@@ -93,6 +93,9 @@ func (a *ActionToolset) ApprovePlan(ctx context.Context, planID string) (*plan.P
 	}
 	// 使用锁定快照中的 Hash，绝不接受模型传入的 hash。
 	if err := a.plans.ApprovePlan(ctx, p.ID, p.Hash); err != nil {
+		if errors.Is(err, plan.ErrProjectBusy) {
+			return nil, fmt.Errorf("project %s is busy: another plan is currently running", p.Project)
+		}
 		return nil, err
 	}
 	return a.plans.Get(ctx, p.ID)

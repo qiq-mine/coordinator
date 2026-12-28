@@ -216,6 +216,21 @@ func (e *Engine) acquireProjectLockDB(ctx context.Context, project, planID strin
 	return err == nil && n == 1
 }
 
+// ensureProjectLockDB 允许执行器沿用批准阶段已为本计划占用的 project_locks，
+// 但仍拒绝任何由其它计划持有的项目锁。
+func (e *Engine) ensureProjectLockDB(ctx context.Context, project, planID string) bool {
+	if e.acquireProjectLockDB(ctx, project, planID) {
+		return true
+	}
+	var owner string
+	if err := e.db.QueryRowContext(ctx,
+		`SELECT plan_id FROM project_locks WHERE project = ?`, project,
+	).Scan(&owner); err != nil {
+		return false
+	}
+	return owner == planID
+}
+
 func (e *Engine) releaseProjectLockDB(project, planID string) {
 	_, _ = e.db.ExecContext(context.Background(),
 		`DELETE FROM project_locks WHERE project = ? AND plan_id = ?`,
@@ -279,7 +294,7 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
 	}
-	if !e.acquireProjectLockDB(parentCtx, p.Project, p.ID) {
+	if !e.ensureProjectLockDB(parentCtx, p.Project, p.ID) {
 		e.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
 	}
@@ -488,6 +503,69 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	e.finishRun(context.Background(), runID, p, plan.StatusSucceeded, "done", "", start)
 	if e.hooks.OnSucceeded != nil {
 		e.hooks.OnSucceeded(context.Background(), p, time.Since(start))
+	}
+	return nil
+}
+
+// RecordStartupFailure 在异步启动执行器失败（计划仍为 approved）时显式落库并推送 SSE 告警，
+// 同时释放批准占位的项目锁，避免留下永久阻塞同项目后续发布的孤儿占位。
+func (e *Engine) RecordStartupFailure(ctx context.Context, planID string, cause error) error {
+	p, err := e.plans.Get(ctx, planID)
+	if err != nil {
+		return err
+	}
+	if p.Status != plan.StatusApproved {
+		return nil
+	}
+	msg := e.scrubber.Scrub(cause.Error())
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	runID := "run-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+
+	tx, err := e.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE plans SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		string(plan.StatusFailed), nowStr, planID, string(plan.StatusApproved),
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM project_locks WHERE project = ? AND plan_id = ?`,
+		p.Project, planID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO plan_runs(id, plan_id, project, status, phase, error, started_at, finished_at, duration_ms)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		runID, planID, p.Project, string(plan.StatusFailed), "execute_start", msg, nowStr, nowStr, 0,
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	e.events.Publish(Event{
+		Type:    "plan_failed",
+		PlanID:  planID,
+		RunID:   runID,
+		Project: p.Project,
+		Phase:   "execute_start",
+		Status:  string(plan.StatusFailed),
+		Message: "执行启动失败: " + msg,
+	})
+	if latest, getErr := e.plans.Get(context.Background(), planID); getErr == nil && e.hooks.OnFailed != nil {
+		e.hooks.OnFailed(context.Background(), latest, "execute_start", msg)
 	}
 	return nil
 }

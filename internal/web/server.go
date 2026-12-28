@@ -3,7 +3,9 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -86,12 +88,25 @@ func NewServer(cfg Config) *Server {
 }
 
 // startApprovedPlan 是看板批准与对话批准共用的「批准 → 异步启动纯 Go 执行器」路径。
+// 异步启动失败不能被吞掉：必须落库记录、推送 SSE 告警并释放批准占位锁。
 func (s *Server) startApprovedPlan(planID string) {
-	if s.exec == nil || s.exec.IsShuttingDown() {
+	if s.exec == nil {
 		return
 	}
 	go func(id string) {
-		_ = s.exec.Execute(context.Background(), id)
+		if err := s.exec.Execute(context.Background(), id); err != nil {
+			if failErr := s.exec.RecordStartupFailure(context.Background(), id, err); failErr != nil {
+				msg := s.scrubber.Scrub(err.Error())
+				log.Printf("plan %s execution start failed: %s (record failure: %s)", id, msg, s.scrubber.Scrub(failErr.Error()))
+				s.exec.Events().Publish(executor.Event{
+					Type:    "plan_failed",
+					PlanID:  id,
+					Phase:   "execute_start",
+					Status:  string(plan.StatusFailed),
+					Message: "执行启动失败: " + msg,
+				})
+			}
+		}
 	}(planID)
 }
 
@@ -384,7 +399,11 @@ func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(err.Error(), "not found") {
 			status = http.StatusNotFound
 		}
-		s.writeJSON(w, status, map[string]string{"error": err.Error()})
+		msg := err.Error()
+		if errors.Is(err, plan.ErrProjectBusy) {
+			msg = "项目正忙，已有计划正在执行，请等待当前执行完成"
+		}
+		s.writeJSON(w, status, map[string]string{"error": msg})
 		return
 	}
 	p, err := s.plans.Get(r.Context(), id)

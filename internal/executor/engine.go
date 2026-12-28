@@ -133,14 +133,30 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		_, _ = e.db.ExecContext(context.Background(),
-			`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
-			string(plan.StatusHalted), now, string(plan.StatusRunning),
-		)
-		_, _ = e.db.ExecContext(context.Background(),
-			`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
-			string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
-		)
+		// 强制停机时事务性清理运行状态与全部项目锁，避免遗留孤儿锁导致项目永久无法再发布。
+		tx, err := e.db.BeginTx(context.Background(), nil)
+		if err == nil {
+			_, _ = tx.ExecContext(context.Background(),
+				`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
+				string(plan.StatusHalted), now, string(plan.StatusRunning),
+			)
+			_, _ = tx.ExecContext(context.Background(),
+				`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
+				string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
+			)
+			_, _ = tx.ExecContext(context.Background(), `DELETE FROM project_locks`)
+			_ = tx.Commit()
+		} else {
+			_, _ = e.db.ExecContext(context.Background(),
+				`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
+				string(plan.StatusHalted), now, string(plan.StatusRunning),
+			)
+			_, _ = e.db.ExecContext(context.Background(),
+				`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
+				string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
+			)
+			_, _ = e.db.ExecContext(context.Background(), `DELETE FROM project_locks`)
+		}
 		return ctx.Err()
 	}
 }

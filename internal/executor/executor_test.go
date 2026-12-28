@@ -896,3 +896,64 @@ func TestEngine_RecordsInFlightStepBeforeCompletion(t *testing.T) {
 		t.Fatalf("Execute: %v", err)
 	}
 }
+
+func TestEngine_ShutdownTimeoutReleasesProjectLocks(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "block-ignore-cancel") {
+			once.Do(func() { close(started) })
+			<-release
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-shutdown-timeout-lock", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "block", Run: "block-ignore-cancel"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, nil)
+
+	execDone := make(chan error, 1)
+	go func() { execDone <- eng.Execute(context.Background(), p.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for deploy to start")
+	}
+
+	var locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = 'portal'`).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 1 {
+		t.Fatalf("expected project lock before shutdown timeout, got %d", locks)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := eng.Shutdown(shutdownCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown error = %v, want DeadlineExceeded", err)
+	}
+
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = 'portal'`).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("project_locks left behind after forced shutdown timeout: %d", locks)
+	}
+
+	close(release)
+	select {
+	case <-execDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("execution did not unwind after release")
+	}
+}

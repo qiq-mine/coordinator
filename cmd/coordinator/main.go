@@ -75,7 +75,7 @@ func main() {
 	}
 
 	// 通道、探测、观测、部署手册、计划
-	creds := channel.NewCredentialResolver(scrubber)
+	creds := channel.NewCredentialResolverWithRoot(scrubber, cfg.SecretRoot)
 	kh := channel.NewKnownHostsStore(mainDB)
 	chReg := channel.NewRegistry(creds, kh, scrubber, cfg.InvestigateMode)
 	prober := probe.NewProber(chReg, 30*time.Second)

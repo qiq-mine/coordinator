@@ -23,6 +23,7 @@ type Config struct {
 	ModelAPIKey             string
 	ModelName               string
 	OperatorToken           string
+	SecretRoot              string
 	ArtifactStoreURL        string
 	ArtifactStoreCredential string
 	ArtifactStoreSecret     string // 解析后的产物存储凭据，仅用于鉴权与脱敏注册
@@ -56,6 +57,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		ModelAPIKey:             strings.TrimSpace(getenv("COORDINATOR_MODEL_API_KEY")),
 		ModelName:               strings.TrimSpace(getenv("COORDINATOR_MODEL_NAME")),
 		OperatorToken:           strings.TrimSpace(getenv("COORDINATOR_OPERATOR_TOKEN")),
+		SecretRoot:              strings.TrimSpace(getenv("COORDINATOR_SECRET_ROOT")),
 		ArtifactStoreURL:        strings.TrimSpace(getenv("COORDINATOR_ARTIFACT_STORE_URL")),
 		ArtifactStoreCredential: strings.TrimSpace(getenv("COORDINATOR_ARTIFACT_STORE_CREDENTIAL")),
 		InvestigateMode:         get("COORDINATOR_INVESTIGATE_MODE", InvestigateAllowlist),

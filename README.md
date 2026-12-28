@@ -43,6 +43,7 @@ set -a && source .env && set +a
 | `COORDINATOR_INVENTORY_REPO_URL` | 是 | — | 清单 Git 仓库 URL |
 | `COORDINATOR_GITLAB_TOKEN` | 否 | 空 | 克隆/推送清单仓库的令牌，经 `GIT_ASKPASS` 注入 |
 | `COORDINATOR_OPERATOR_TOKEN` | 是 | — | 写接口与批准口令，只放请求头 |
+| `COORDINATOR_SECRET_ROOT` | 否 | 空 | 清单 `file:` 凭据密钥根目录；仅允许根目录内 `0600/0400` 普通文件，留空时拒绝全部 `file:` 凭据 |
 | `COORDINATOR_MODEL_BASE_URL` | 否 | 空 | OpenAI 兼容接口根路径 |
 | `COORDINATOR_MODEL_API_KEY` | 否 | 空 | 模型 API key |
 | `COORDINATOR_MODEL_NAME` | 否 | 空 | 模型名；与 Base URL 同时配置才启用对话规划 |
@@ -54,7 +55,7 @@ set -a && source .env && set +a
 | `COORDINATOR_STEP_DEFAULT_TIMEOUT` | 否 | `5m` | 单步默认超时 |
 | `COORDINATOR_ROLLBACK_TIMEOUT` | 否 | `5m` | 回滚独立超时 |
 
-清单里的通道凭据（如 `env:OC_GZ_PROD_1`）也通过环境变量提供。产物下载凭据预置在目标机，不写进协调端命令。
+清单里的通道凭据（如 `env:OC_GZ_PROD_1`）也通过环境变量提供；`file:/path` 只允许读取 `COORDINATOR_SECRET_ROOT` 内权限为 `0600/0400` 的文件。产物下载凭据预置在目标机，不写进协调端命令。
 
 内部机 opencode 锁定 **2.6.7**（v2 API：`/api/session`、`/api/session/:id/shell`）。旧版 1.x `/session` 路径不再兼容。
 

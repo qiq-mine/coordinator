@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1924,4 +1925,73 @@ func TestEngine_IrreversibleScopeSpansWavesAndReportsManualNotes(t *testing.T) {
 			t.Fatalf("halt conclusion missing earlier-wave gray manual note: %q", haltReason)
 		}
 	})
+}
+
+func TestEngine_RecordStartupFailureKeepsReservationForRetryableErrors(t *testing.T) {
+	eng, ps, _, _ := setupTestEnv(t, nil, PassThroughVerifier{})
+	wave := []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy:   []runbook.Step{{Name: "d", Run: "echo d"}},
+		Verify:   []runbook.Step{{Name: "v", Run: "echo v"}},
+		Rollback: []runbook.Step{{Name: "r", Run: "echo r"}},
+	}}}}
+	p := makeApprovedPlan(t, ps, "plan-startup-retryable", wave, nil)
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
+
+	// 批准期间停机、项目忙、SQLite 锁冲突等瞬时错误都不能把有效批准标为 failed 或删锁。
+	for _, transient := range []error{
+		ErrShuttingDown,
+		fmt.Errorf("%w: portal", ErrProjectBusy),
+		errors.New("database is locked"),
+	} {
+		if err := eng.RecordStartupFailure(context.Background(), p.ID, transient); err != nil {
+			t.Fatalf("RecordStartupFailure(%v) = %v, want nil", transient, err)
+		}
+		got, _ := ps.Get(context.Background(), p.ID)
+		if got.Status != plan.StatusApproved {
+			t.Fatalf("transient %v changed status to %s, want approved", transient, got.Status)
+		}
+		var locks int
+		if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = ? AND plan_id = ?`, p.Project, p.ID).Scan(&locks); err != nil {
+			t.Fatal(err)
+		}
+		if locks != 1 {
+			t.Fatalf("transient %v changed lock count to %d, want 1", transient, locks)
+		}
+		var runs int
+		if err := eng.db.QueryRow(`SELECT COUNT(1) FROM plan_runs WHERE plan_id = ?`, p.ID).Scan(&runs); err != nil {
+			t.Fatal(err)
+		}
+		if runs != 0 {
+			t.Fatalf("transient %v created %d startup failure run(s), want 0", transient, runs)
+		}
+	}
+	// 同一项目另一份待批准计划仍因有效批准占位锁被拒绝，证明重复 busy 未破坏占位。
+	pending := newPendingPlan(t, ps, "plan-startup-waiting", wave, nil)
+	if err := ps.ApprovePlan(authCtx, pending.ID, pending.Hash); !errors.Is(err, plan.ErrProjectBusy) {
+		t.Fatalf("other plan approval while reservation kept = %v, want ErrProjectBusy", err)
+	}
+
+	// 确定性启动失败（哈希不匹配）才 finalize：置 failed、删锁并记录 execute_start。
+	if err := eng.RecordStartupFailure(context.Background(), p.ID, plan.ErrHashMismatch); err != nil {
+		t.Fatalf("deterministic RecordStartupFailure = %v", err)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("deterministic failure status = %s, want failed", got.Status)
+	}
+	var locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = ?`, p.Project).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("deterministic failure left %d lock(s), want 0", locks)
+	}
+	var runStatus, runPhase string
+	if err := eng.db.QueryRow(`SELECT status, phase FROM plan_runs WHERE plan_id = ? ORDER BY started_at DESC LIMIT 1`, p.ID).Scan(&runStatus, &runPhase); err != nil {
+		t.Fatalf("expected execute_start run record: %v", err)
+	}
+	if runStatus != string(plan.StatusFailed) || runPhase != "execute_start" {
+		t.Fatalf("run record = (%s,%s), want failed/execute_start", runStatus, runPhase)
+	}
 }

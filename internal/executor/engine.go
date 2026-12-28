@@ -3,6 +3,8 @@ package executor
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -479,8 +481,39 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 	return nil
 }
 
-// RecordStartupFailure 在异步启动执行器失败（计划仍为 approved）时显式落库并推送 SSE 告警，
-// 同时释放批准占位的项目锁，避免留下永久阻塞同项目后续发布的孤儿占位。
+// isRetryableStartupFailure 区分可用重试/恢复保留 approved 占位的瞬时启动错误：
+// 优雅停机、项目忙、上下文取消/超时与 SQLite/数据库连接类瞬时错误。其余错误视为确定性启动失败。
+func isRetryableStartupFailure(cause error) bool {
+	if cause == nil {
+		return false
+	}
+	if errors.Is(cause, ErrShuttingDown) ||
+		errors.Is(cause, ErrProjectBusy) ||
+		errors.Is(cause, plan.ErrProjectBusy) ||
+		errors.Is(cause, context.Canceled) ||
+		errors.Is(cause, context.DeadlineExceeded) ||
+		errors.Is(cause, sql.ErrConnDone) ||
+		errors.Is(cause, driver.ErrBadConn) {
+		return true
+	}
+	msg := strings.ToLower(cause.Error())
+	for _, frag := range []string{
+		"database is locked", "database table is locked", "database is closed",
+		"sqlite_busy", "sqlite_locked", "sql: database is closed",
+		"connection refused", "connection reset", "broken pipe",
+		"i/o timeout", "temporary", "timeout", "too many connections", "unavailable",
+	} {
+		if strings.Contains(msg, frag) {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordStartupFailure 在异步启动执行器失败（计划仍为 approved）时分类处理：
+//   - ErrShuttingDown / ErrProjectBusy / 瞬时 DB 错误：保留 approved 与批准占位锁，
+//     供停机恢复或后续重试，绝不误标 failed 或删除合法占位；
+//   - 确定性启动失败（如哈希不匹配）：原子置 failed、释放占位锁并记录 execute_start run 与 SSE 告警。
 func (e *Engine) RecordStartupFailure(ctx context.Context, planID string, cause error) error {
 	p, err := e.plans.Get(ctx, planID)
 	if err != nil {
@@ -490,6 +523,10 @@ func (e *Engine) RecordStartupFailure(ctx context.Context, planID string, cause 
 		return nil
 	}
 	msg := e.scrubber.Scrub(cause.Error())
+	if isRetryableStartupFailure(cause) {
+		log.Printf("plan %s startup failure is retryable (%s); keeping approved reservation for recovery/retry", planID, msg)
+		return nil
+	}
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	runID := "run-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 

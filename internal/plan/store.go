@@ -149,6 +149,44 @@ WHERE id = ? AND status = ? AND hash = ?`,
 	return tx.Commit()
 }
 
+// FailApprovedStartup 在未配置执行器等无法启动执行的配置错误下，原子释放 approved 计划的
+// 批准占位锁并将其置为 failed，避免合法批准永久占用 project_locks。仅处理仍为 approved 的计划。
+func (s *Store) FailApprovedStartup(ctx context.Context, planID, reason string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var project string
+	err = tx.QueryRowContext(ctx, `SELECT project FROM plans WHERE id = ? AND status = ?`,
+		planID, string(StatusApproved)).Scan(&project)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE plans SET status = ?, resolution_note = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		string(StatusFailed), reason, now, planID, string(StatusApproved),
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM project_locks WHERE project = ? AND plan_id = ?`, project, planID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // RejectPlan 驳回待批准计划（需认证）。
 func (s *Store) RejectPlan(ctx context.Context, planID, reason string) error {
 	if _, err := auth.RequireAuthenticated(ctx); err != nil {

@@ -80,7 +80,8 @@ func NewServer(cfg Config) *Server {
 		mux:         http.NewServeMux(),
 		shutdownCtx: shutdownCtx,
 	}
-	if s.agents != nil && s.exec != nil {
+	if s.agents != nil {
+		// 即使未配置执行器也接线：批准回调会释放占位并显式失败，不能留下永久 busy 的 approved 锁。
 		s.agents.SetOnPlanApproved(s.startApprovedPlan)
 	}
 	s.routes()
@@ -91,6 +92,13 @@ func NewServer(cfg Config) *Server {
 // 异步启动失败不能被吞掉：必须落库记录、推送 SSE 告警并释放批准占位锁。
 func (s *Server) startApprovedPlan(planID string) {
 	if s.exec == nil {
+		// 无执行器时不能静默返回让 approved 占位锁永久阻塞项目：释放占位并落为 failed。
+		if s.plans != nil {
+			if err := s.plans.FailApprovedStartup(context.Background(), planID, "executor not configured"); err != nil {
+				log.Printf("plan %s approved but executor is not configured; failed to release reservation: %v", planID, err)
+			}
+		}
+		log.Printf("plan %s approved but executor is not configured; released approval reservation", planID)
 		return
 	}
 	go func(id string) {
@@ -371,7 +379,11 @@ func (s *Server) handleResetKnownHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
-	if s.exec != nil && s.exec.IsShuttingDown() {
+	if s.exec == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "executor not configured"})
+		return
+	}
+	if s.exec.IsShuttingDown() {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordinator is shutting down; new approvals are rejected"})
 		return
 	}

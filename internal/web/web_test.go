@@ -48,6 +48,7 @@ func setupTestServer(t *testing.T) (*Server, *plan.Store, *suggest.Store) {
 
 	ps := plan.NewStore(db)
 	ss := suggest.NewStore(db)
+	execEng := newDummyExecutor(db, ps)
 	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
 	ac := tools.NewActionToolset(ps)
 	rt := agents.NewRuntime(nil, ro, ac, invMgr, nil, ps, redact.NewScrubber())
@@ -62,6 +63,7 @@ func setupTestServer(t *testing.T) (*Server, *plan.Store, *suggest.Store) {
 		Plans:         ps,
 		Suggestions:   ss,
 		Agents:        rt,
+		Executor:      execEng,
 		StaticFS:      static,
 	})
 	return srv, ps, ss
@@ -233,6 +235,17 @@ func TestApproveAndChatSSE_DeterministicCard(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approve = %d body=%s", rec.Code, rec.Body.String())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got, _ := ps.Get(context.Background(), p.ID)
+		if got != nil && (got.Status == plan.StatusSucceeded || got.Status == plan.StatusFailed || got.Status == plan.StatusHalted) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("approved plan did not finish execution, status=%v", got)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -670,6 +683,27 @@ func TestEventsSSE_ClosesWhenShutdownSignalFires(t *testing.T) {
 	}
 }
 
+type blockingExecChannel struct {
+	release chan struct{}
+}
+
+func (c *blockingExecChannel) Exec(ctx context.Context, _ string, _ time.Duration) (channel.ExecResult, error) {
+	select {
+	case <-c.release:
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	case <-ctx.Done():
+		return channel.ExecResult{ExitCode: -1, TimedOut: true}, ctx.Err()
+	}
+}
+
+type blockingChannelProvider struct {
+	ch *blockingExecChannel
+}
+
+func (p *blockingChannelProvider) ForServer(inventory.Server) (channel.Channel, error) {
+	return p.ch, nil
+}
+
 func TestApprovePlan_ConcurrentSameProjectOnlyOneSucceeds(t *testing.T) {
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "approve-race.db"))
@@ -681,8 +715,12 @@ func TestApprovePlan_ConcurrentSameProjectOnlyOneSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps := plan.NewStore(db)
+	wave := []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy: []runbook.Step{{Name: "deploy", Run: "sleep"}},
+	}}}}
 	for _, id := range []string{"plan-race-a", "plan-race-b"} {
-		p := &plan.Plan{ID: id, Project: "portal", Ref: "v1", Version: "v1"}
+		p := &plan.Plan{ID: id, Project: "portal", Ref: "v1", Version: "v1", Waves: wave}
 		if err := ps.CreateDraft(context.Background(), p); err != nil {
 			t.Fatal(err)
 		}
@@ -692,10 +730,13 @@ func TestApprovePlan_ConcurrentSameProjectOnlyOneSucceeds(t *testing.T) {
 	}
 	planA, _ := ps.Get(context.Background(), "plan-race-a")
 	planB, _ := ps.Get(context.Background(), "plan-race-b")
+	bch := &blockingExecChannel{release: make(chan struct{})}
+	eng := executor.NewEngine(db, ps, nil, &blockingChannelProvider{ch: bch}, nil, nil, executor.PassThroughVerifier{}, redact.NewScrubber(), executor.NewEventBus(), executor.Config{})
 	srv := NewServer(Config{
 		OperatorToken: "secret-operator-token",
 		Scrubber:      redact.NewScrubber(),
 		Plans:         ps,
+		Executor:      eng,
 	})
 	h := srv.Handler()
 
@@ -733,17 +774,32 @@ func TestApprovePlan_ConcurrentSameProjectOnlyOneSucceeds(t *testing.T) {
 	gotA, _ := ps.Get(context.Background(), "plan-race-a")
 	gotB, _ := ps.Get(context.Background(), "plan-race-b")
 	pendingCount := 0
+	var winnerID string
 	for _, p := range []*plan.Plan{gotA, gotB} {
 		if p.Status == plan.StatusPendingApproval {
 			pendingCount++
+		} else {
+			winnerID = p.ID
 		}
 	}
 	if pendingCount != 1 {
 		t.Fatalf("loser must remain pending_approval, pending=%d", pendingCount)
 	}
+	close(bch.release)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got, _ := ps.Get(context.Background(), winnerID)
+		if got != nil && got.Status == plan.StatusSucceeded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("winner %s did not finish after unblock, status=%v", winnerID, got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
-func TestStartApprovedPlan_RecordsAndAlertsStartupFailure(t *testing.T) {
+func TestStartApprovedPlan_RecordsDeterministicStartupFailure(t *testing.T) {
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "start-fail.db"))
 	if err != nil {
@@ -772,11 +828,12 @@ func TestStartApprovedPlan_RecordsAndAlertsStartupFailure(t *testing.T) {
 	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
 		t.Fatal(err)
 	}
-
-	eng := executor.NewEngine(db, ps, nil, nil, nil, nil, nil, redact.NewScrubber(), executor.NewEventBus(), executor.Config{})
-	if err := eng.Shutdown(context.Background()); err != nil {
+	// 模拟确定性启动失败：批准后数据库中的锁定哈希被破坏，Execute 将稳定返回哈希不匹配。
+	if _, err := db.ExecContext(context.Background(), `UPDATE plans SET hash = 'tampered-hash' WHERE id = ?`, p.ID); err != nil {
 		t.Fatal(err)
 	}
+
+	eng := executor.NewEngine(db, ps, nil, nil, nil, nil, nil, redact.NewScrubber(), executor.NewEventBus(), executor.Config{})
 	srv := NewServer(Config{
 		Scrubber: redact.NewScrubber(),
 		Plans:    ps,
@@ -800,15 +857,15 @@ func TestStartApprovedPlan_RecordsAndAlertsStartupFailure(t *testing.T) {
 		}
 	}
 found:
-	if !strings.Contains(got.Message, "shutting down") {
-		t.Fatalf("alert message = %q, want startup error detail", got.Message)
+	if !strings.Contains(got.Message, "hash mismatch") {
+		t.Fatalf("alert message = %q, want hash mismatch detail", got.Message)
 	}
 	after, err := ps.Get(context.Background(), p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if after.Status != plan.StatusFailed {
-		t.Fatalf("plan status = %s, want failed after startup failure", after.Status)
+		t.Fatalf("plan status = %s, want failed after deterministic startup failure", after.Status)
 	}
 	var locks int
 	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
@@ -821,8 +878,102 @@ found:
 	if err := db.QueryRowContext(context.Background(), `SELECT status, phase, error FROM plan_runs WHERE plan_id = ? ORDER BY started_at DESC LIMIT 1`, p.ID).Scan(&runStatus, &runPhase, &runErr); err != nil {
 		t.Fatalf("expected failed startup run record: %v", err)
 	}
-	if runStatus != string(plan.StatusFailed) || runPhase != "execute_start" || !strings.Contains(runErr, "shutting down") {
+	if runStatus != string(plan.StatusFailed) || runPhase != "execute_start" || !strings.Contains(runErr, "hash mismatch") {
 		t.Fatalf("startup run record = (%s,%s,%q)", runStatus, runPhase, runErr)
+	}
+}
+
+func TestStartApprovedPlan_ShutdownKeepsApprovalReservation(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "start-shutdown.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	p := &plan.Plan{ID: "plan-start-shutdown", Project: "portal", Ref: "v1", Version: "v1"}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.10", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	eng := executor.NewEngine(db, ps, nil, nil, nil, nil, nil, redact.NewScrubber(), executor.NewEventBus(), executor.Config{})
+	if err := eng.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.RecordStartupFailure(context.Background(), p.ID, executor.ErrShuttingDown); err != nil {
+		t.Fatalf("transient shutdown startup failure should not fail recording: %v", err)
+	}
+	after, _ := ps.Get(context.Background(), p.ID)
+	if after.Status != plan.StatusApproved {
+		t.Fatalf("approved reservation during shutdown must stay approved, got %s", after.Status)
+	}
+	var locks int
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 1 {
+		t.Fatalf("shutdown startup failure must keep approval lock, got %d", locks)
+	}
+}
+
+func TestApprovePlan_NoExecutorExplicitErrorAndRelease(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "no-exec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	p := &plan.Plan{ID: "plan-no-exec", Project: "portal", Ref: "v1", Version: "v1"}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{OperatorToken: "secret-operator-token", Scrubber: redact.NewScrubber(), Plans: ps})
+	body, _ := json.Marshal(map[string]string{"hash": p.Hash})
+	req := httptest.NewRequest(http.MethodPost, "/api/plans/"+p.ID+"/approve", bytes.NewReader(body))
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("approve without executor = %d body=%s, want 503 explicit error", rec.Code, rec.Body.String())
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusPendingApproval {
+		t.Fatalf("approve without executor must keep pending_approval, got %s", got.Status)
+	}
+
+	// 兼容异步/对话批准回调先落库 approved 的路径：startApprovedPlan 必须释放占位锁。
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.10", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	srv.startApprovedPlan(p.ID)
+	got, _ = ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("approved plan without executor should be failed after callback, got %s", got.Status)
+	}
+	var locks int
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("approved plan without executor leaked %d project lock(s)", locks)
 	}
 }
 

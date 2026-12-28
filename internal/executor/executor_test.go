@@ -1795,3 +1795,107 @@ func TestEngine_DisposeContinueBusyRemainsRetryable(t *testing.T) {
 		t.Fatalf("retry continue leaked lock/active: locks=%d active=%v", locks, eng.ActiveProjects())
 	}
 }
+
+func TestEngine_IrreversibleScopeSpansWavesAndReportsManualNotes(t *testing.T) {
+	t.Run("same server across waves not rolled back after later wave failure", func(t *testing.T) {
+		var rollbackRan atomic.Bool
+		eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+			switch {
+			case strings.Contains(cmd, "---VERSION---"):
+				return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+			case cmd == "migrate-schema":
+				return channel.ExecResult{ExitCode: 0}, nil
+			case cmd == "fail-later-wave":
+				return channel.ExecResult{ExitCode: 1}, nil
+			case strings.Contains(cmd, "echo rollback"):
+				rollbackRan.Store(true)
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		}, PassThroughVerifier{})
+
+		p := makeApprovedPlan(t, ps, "plan-irrev-cross-wave-same-server", []plan.Wave{
+			{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "migrate", Run: "migrate-schema", Irreversible: true}},
+				Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+				Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+			}}},
+			{Index: 1, Name: "同机后续波次", Targets: []plan.TargetSnapshot{{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "later", Run: "fail-later-wave"}},
+				Verify:   []runbook.Step{{Name: "v2", Run: "echo verify"}},
+				Rollback: []runbook.Step{{Name: "r2", Run: "echo rollback"}},
+			}}},
+		}, []plan.Irreversible{{Step: "migrate", Server: "gz-1", FailureHandling: "人工从备份恢复数据库"}})
+
+		var haltReason string
+		eng.SetHooks(Hooks{OnHalted: func(_ context.Context, _ *plan.Plan, _, reason string) {
+			haltReason = reason
+		}})
+		if err := eng.Execute(context.Background(), p.ID); err == nil {
+			t.Fatal("expected later wave failure")
+		}
+		if rollbackRan.Load() {
+			t.Fatal("server that entered an irreversible step in an earlier wave must not be auto-rolled back")
+		}
+		if !strings.Contains(haltReason, "人工从备份恢复数据库") {
+			t.Fatalf("halt reason missing manual handling note: %q", haltReason)
+		}
+	})
+
+	t.Run("earlier gray wave irreversible note follows later prod failure", func(t *testing.T) {
+		var mu sync.Mutex
+		rollbackServers := map[string]bool{}
+		eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, server, cmd string) (channel.ExecResult, error) {
+			switch {
+			case strings.Contains(cmd, "---VERSION---"):
+				return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+			case cmd == "migrate-schema":
+				return channel.ExecResult{ExitCode: 0}, nil
+			case cmd == "fail-prod":
+				return channel.ExecResult{ExitCode: 1}, nil
+			case strings.Contains(cmd, "echo rollback"):
+				mu.Lock()
+				rollbackServers[server] = true
+				mu.Unlock()
+			}
+			return channel.ExecResult{ExitCode: 0}, nil
+		}, PassThroughVerifier{})
+
+		p := makeApprovedPlan(t, ps, "plan-irrev-cross-wave-gray", []plan.Wave{
+			{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "migrate", Run: "migrate-schema", Irreversible: true}},
+				Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+				Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+			}}},
+			{Index: 1, Name: "正式", Targets: []plan.TargetSnapshot{{
+				Server: "gz-2", OS: "linux", Dir: "/srv/portal",
+				Deploy:   []runbook.Step{{Name: "prod", Run: "fail-prod"}},
+				Verify:   []runbook.Step{{Name: "v2", Run: "echo verify"}},
+				Rollback: []runbook.Step{{Name: "r2", Run: "echo rollback"}},
+			}}},
+		}, []plan.Irreversible{{Step: "migrate", Server: "gz-1", FailureHandling: "人工恢复灰度数据库"}})
+
+		var haltReason string
+		eng.SetHooks(Hooks{OnHalted: func(_ context.Context, _ *plan.Plan, _, reason string) {
+			haltReason = reason
+		}})
+		if err := eng.Execute(context.Background(), p.ID); err == nil {
+			t.Fatal("expected prod failure")
+		}
+		mu.Lock()
+		grayRolledBack := rollbackServers["gz-1"]
+		prodRolledBack := rollbackServers["gz-2"]
+		mu.Unlock()
+		if grayRolledBack {
+			t.Fatal("gray server with irreversible step must not be auto-rolled back")
+		}
+		if !prodRolledBack {
+			t.Fatal("prod server in failing wave should be rolled back")
+		}
+		if !strings.Contains(haltReason, "人工恢复灰度数据库") {
+			t.Fatalf("halt conclusion missing earlier-wave gray manual note: %q", haltReason)
+		}
+	})
+}

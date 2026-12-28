@@ -328,9 +328,11 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 	defer watchCancel()
 
 	// 4. 逐波次、波次内逐台执行
+	// executedIrreversible 必须覆盖整个 Execute 生命周期：同一服务器跨波次再次出现、
+	// 或前一灰度波次已进入不可逆步骤后后续波次失败，都不能再被自动回滚。
+	executedIrreversible := make(map[string]map[string]bool)
 	for _, wave := range p.Waves {
 		var deployStartedTargets []plan.TargetSnapshot
-		executedIrreversible := make(map[string]map[string]bool)
 
 		for _, target := range wave.Targets {
 			// 严格使用批准时锁定的目标快照构造通道，不再查询可能已变化的实时清单。
@@ -722,14 +724,18 @@ func (e *Engine) haltAndRollback(
 	rollbackFailed := false
 	var rbErrors []string
 	var manualNotes []string
+	manualNoted := make(map[string]bool)
 
 	// 逆序回滚当前波次中 deploy_started=true 的机器；同样只使用锁定快照连接，不受实时清单变化影响。
 	// 已进入声明不可逆步骤的目标严格排除在自动回滚之外，只给出计划写明的人工处置指引。
 	for i := len(deployStartedTargets) - 1; i >= 0; i-- {
 		target := deployStartedTargets[i]
 		if steps := executedIrreversible[target.Server]; len(steps) > 0 {
-			notes := manualHandlingNotes(p, target.Server, steps)
-			manualNotes = append(manualNotes, fmt.Sprintf("%s: %s", target.Server, strings.Join(notes, "; ")))
+			if !manualNoted[target.Server] {
+				notes := manualHandlingNotes(p, target.Server, steps)
+				manualNotes = append(manualNotes, fmt.Sprintf("%s: %s", target.Server, strings.Join(notes, "; ")))
+				manualNoted[target.Server] = true
+			}
 			continue
 		}
 		srv := serverFromSnapshot(target)
@@ -746,6 +752,19 @@ func (e *Engine) haltAndRollback(
 				break
 			}
 		}
+	}
+	// 不可逆步骤可能发生在更早的成功波次（例如灰度已成功、正式波失败），
+	// 即使该服务器不在当前失败波次中，也必须在 halt 结论里保留人工处置指引。
+	var irrServers []string
+	for server := range executedIrreversible {
+		if !manualNoted[server] {
+			irrServers = append(irrServers, server)
+		}
+	}
+	sort.Strings(irrServers)
+	for _, server := range irrServers {
+		manualNotes = append(manualNotes, fmt.Sprintf("%s: %s", server,
+			strings.Join(manualHandlingNotes(p, server, executedIrreversible[server]), "; ")))
 	}
 	if len(manualNotes) > 0 {
 		reason = reason + " | 已进入不可逆步骤，跳过自动回滚并需人工处置: " + strings.Join(manualNotes, " | ")

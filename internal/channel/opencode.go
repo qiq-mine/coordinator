@@ -21,6 +21,20 @@ const TargetOpencodeVersion = "2.6.7"
 // 必须读完整 JSON 提取输出与末尾退出码标记，再由 ParseExitCode 从尾部截断。
 const maxOpencodeJSONBytes = 16 * 1024 * 1024
 
+// maxOpencodeErrorBytes 限制错误文本进入 ExecResult.Output、error 与日志的尾部长度，
+// 避免服务端把接近 16MiB 的错误响应原样扩散到上层。
+const maxOpencodeErrorBytes = 4096
+
+func (c *OpencodeChannel) tailErrorText(s string) string {
+	if c.scrubber != nil {
+		s = c.scrubber.Scrub(s)
+	}
+	if len(s) > maxOpencodeErrorBytes {
+		return "...[truncated]..." + s[len(s)-maxOpencodeErrorBytes:]
+	}
+	return s
+}
+
 func readOpencodeBody(r io.Reader) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, maxOpencodeJSONBytes+1))
 	if err != nil {
@@ -160,10 +174,10 @@ func (c *OpencodeChannel) latestShell(ctx context.Context, sessionID string) (sh
 	defer resp.Body.Close()
 	body, err := readOpencodeBody(resp.Body)
 	if err != nil {
-		return "", "", "", fmt.Errorf("opencode list messages read: %s", c.scrubber.Scrub(err.Error()))
+		return "", "", "", fmt.Errorf("opencode list messages read: %s", c.tailErrorText(err.Error()))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "", "", fmt.Errorf("opencode list messages HTTP %d: %s", resp.StatusCode, c.scrubber.Scrub(string(body)))
+		return "", "", "", fmt.Errorf("opencode list messages HTTP %d: %s", resp.StatusCode, c.tailErrorText(string(body)))
 	}
 	var parsed struct {
 		Data []struct {
@@ -176,14 +190,14 @@ func (c *OpencodeChannel) latestShell(ctx context.Context, sessionID string) (sh
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", extractOpencodeOutput(body), "", nil
+		return "", c.tailErrorText(extractOpencodeOutput(body)), "", nil
 	}
 	for _, msg := range parsed.Data {
 		if msg.Type == "shell" || msg.ShellID != "" {
 			return msg.ShellID, msg.Output.Output, msg.Status, nil
 		}
 	}
-	return "", extractOpencodeOutput(body), "", nil
+	return "", c.tailErrorText(extractOpencodeOutput(body)), "", nil
 }
 
 func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Duration) (ExecResult, error) {
@@ -220,42 +234,53 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 	req.Header.Set("Content-Type", "application/json")
 	c.applyAuth(req)
 
+	// 一旦发起 shell 请求，命令就可能已在远端启动。除成功取回带 nonce 的退出码外，
+	// 所有错误路径（连接错误、读 body 错误/超限、非 2xx、latestShell 失败、缺失标记）
+	// 都先停止远端 shell/session，避免遗留孤儿进程。
+	cleanupRemote := true
+	defer func() {
+		if cleanupRemote {
+			c.stopRemote(sessionID)
+		}
+	}()
+
 	resp, err := c.client.Do(req)
 	if err != nil {
 		timedOut := ctx.Err() == context.DeadlineExceeded
-		if timedOut || ctx.Err() != nil {
-			c.stopRemote(sessionID)
-		}
+		msg := c.tailErrorText(err.Error())
 		return ExecResult{
-			Output:   c.scrubber.Scrub(fmt.Sprintf("[session=%s] %s", sessionID, err.Error())),
+			Output:   c.scrubber.Scrub(fmt.Sprintf("[session=%s] %s", sessionID, msg)),
 			ExitCode: -1,
 			TimedOut: timedOut,
 			Duration: time.Since(start),
-		}, fmt.Errorf("opencode shell (session %s): %s", sessionID, c.scrubber.Scrub(err.Error()))
+		}, fmt.Errorf("opencode shell (session %s): %s", sessionID, msg)
 	}
 	defer resp.Body.Close()
 
 	body, readErr := readOpencodeBody(resp.Body)
 	if readErr != nil {
+		msg := c.tailErrorText(readErr.Error())
 		return ExecResult{
-			Output:   c.scrubber.Scrub(readErr.Error()),
+			Output:   msg,
 			ExitCode: -1,
 			Duration: time.Since(start),
-		}, fmt.Errorf("opencode shell response (session %s): %s", sessionID, c.scrubber.Scrub(readErr.Error()))
+		}, fmt.Errorf("opencode shell response (session %s): %s", sessionID, msg)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := c.tailErrorText(string(body))
 		return ExecResult{
-			Output:   c.scrubber.Scrub(string(body)),
+			Output:   msg,
 			ExitCode: -1,
 			Duration: time.Since(start),
-		}, fmt.Errorf("opencode shell HTTP %d (session %s): %s", resp.StatusCode, sessionID, c.scrubber.Scrub(string(body)))
+		}, fmt.Errorf("opencode shell HTTP %d (session %s): %s", resp.StatusCode, sessionID, msg)
 	}
 
 	raw := extractOpencodeOutput(body)
 	if strings.TrimSpace(raw) == "" || resp.StatusCode == http.StatusNoContent {
 		_, msgOut, _, msgErr := c.latestShell(ctx, sessionID)
 		if msgErr != nil {
-			return ExecResult{Duration: time.Since(start), ExitCode: -1}, fmt.Errorf("opencode shell output (session %s): %s", sessionID, c.scrubber.Scrub(msgErr.Error()))
+			msg := c.tailErrorText(msgErr.Error())
+			return ExecResult{Duration: time.Since(start), ExitCode: -1}, fmt.Errorf("opencode shell output (session %s): %s", sessionID, msg)
 		}
 		if msgOut != "" {
 			raw = msgOut
@@ -270,6 +295,7 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 			Duration: time.Since(start),
 		}, fmt.Errorf("opencode shell missing exit code marker (session %s)", sessionID)
 	}
+	cleanupRemote = false
 	return ExecResult{
 		Output:   out,
 		ExitCode: rc,

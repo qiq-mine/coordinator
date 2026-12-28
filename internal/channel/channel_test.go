@@ -598,3 +598,123 @@ func TestOpencodeChannel_LargeOutputKeepsTailMarker(t *testing.T) {
 		})
 	}
 }
+
+func TestOpencodeChannel_ErrorPathsStopRemoteAndTailTruncate(t *testing.T) {
+	cases := []struct {
+		name          string
+		shell         func(w http.ResponseWriter, r *http.Request)
+		messageMode   string // "normal" or "error"
+		wantDelete    int32
+		wantInterrupt int32
+		wantTailInErr string
+		secretInBody  bool
+	}{
+		{name: "shell body read error", shell: func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"output\":\"short"))
+			_ = conn.Close()
+		}, messageMode: "normal", wantDelete: 1, wantInterrupt: 1},
+		{name: "shell response exceeds 16MiB", shell: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", maxOpencodeJSONBytes+1024))
+			chunk := []byte(strings.Repeat("A", 64*1024))
+			for written := 0; written < maxOpencodeJSONBytes+1024; written += len(chunk) {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		}, messageMode: "normal", wantDelete: 1, wantInterrupt: 1},
+		{name: "shell non-2xx with huge body", shell: func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("HEAD-SENTINEL " + strings.Repeat("E", 2*maxOpencodeErrorBytes) + " TAIL-SENTINEL pass=" + "test-pass"))
+		}, messageMode: "normal", wantDelete: 1, wantInterrupt: 1, wantTailInErr: "TAIL-SENTINEL", secretInBody: true},
+		{name: "latestShell error with huge body", shell: func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}, messageMode: "error", wantInterrupt: 1, wantTailInErr: "MSG-TAIL", secretInBody: true},
+		{name: "missing exit code marker", shell: func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}, messageMode: "missing-marker", wantDelete: 1, wantInterrupt: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const pass = "test-pass"
+			var deleteCalls, interruptCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				user, p, ok := r.BasicAuth()
+				if !ok || user != "opencode" || p != pass {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+					_, _ = w.Write([]byte(`{"data":{"id":"sess-stop"}}`))
+				case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-stop/shell":
+					tc.shell(w, r)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/session/sess-stop/message":
+					switch tc.messageMode {
+					case "error":
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = w.Write([]byte("MSG-HEAD " + strings.Repeat("M", 2*maxOpencodeErrorBytes) + " MSG-TAIL pass=" + pass))
+					case "missing-marker":
+						_, _ = w.Write([]byte(`{"data":[{"type":"shell","shellID":"sh-stop","status":"exited","output":{"output":"no marker here"}}]}`))
+					default:
+						_, _ = w.Write([]byte(`{"data":[{"type":"shell","shellID":"sh-stop","status":"running","output":{"output":""}}]}`))
+					}
+				case r.Method == http.MethodDelete && r.URL.Path == "/api/shell/sh-stop":
+					deleteCalls.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-stop/interrupt":
+					interruptCalls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			ch := NewOpencodeChannel(inventory.Server{
+				Name:   "stop-1",
+				OS:     "linux",
+				Access: inventory.AccessSpec{Type: "opencode", URL: srv.URL, Credential: "env:OC"},
+			}, pass, srv.Client(), redact.NewScrubber())
+			res, err := ch.Exec(context.Background(), "some-command", 5*time.Second)
+			if err == nil {
+				t.Fatalf("expected error, got result %+v", res)
+			}
+			if got := deleteCalls.Load(); got < tc.wantDelete {
+				t.Fatalf("remote kill DELETE calls = %d, want >= %d", got, tc.wantDelete)
+			}
+			if got := interruptCalls.Load(); got < tc.wantInterrupt {
+				t.Fatalf("remote interrupt calls = %d, want >= %d", got, tc.wantInterrupt)
+			}
+			if len(res.Output) > maxOpencodeErrorBytes+128 {
+				t.Fatalf("ExecResult.Output length = %d, want tail-truncated", len(res.Output))
+			}
+			if len(err.Error()) > maxOpencodeErrorBytes*2+256 {
+				t.Fatalf("error length = %d, want tail-truncated: %q", len(err.Error()), err.Error())
+			}
+			if tc.wantTailInErr != "" && !strings.Contains(err.Error(), tc.wantTailInErr) {
+				t.Fatalf("error missing tail sentinel %q: %v", tc.wantTailInErr, err)
+			}
+			if strings.Contains(err.Error(), "HEAD-SENTINEL") || strings.Contains(err.Error(), "MSG-HEAD") {
+				t.Fatalf("error embedded head of huge body instead of tail: %v", err)
+			}
+			if tc.secretInBody {
+				if strings.Contains(err.Error(), pass) || strings.Contains(res.Output, pass) {
+					t.Fatalf("error/output leaked password: err=%v output=%q", err, res.Output)
+				}
+			}
+			if strings.Contains(res.Output, strings.Repeat("A", 1024)) {
+				t.Fatal("ExecResult.Output embedded over-limit raw body")
+			}
+		})
+	}
+}

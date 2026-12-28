@@ -99,7 +99,10 @@ func TestWrapAndParseExitCode(t *testing.T) {
 	})
 
 	t.Run("windows wrapper decodes cleanly", func(t *testing.T) {
-		w := WrapWindows("Get-Service portal", nonce)
+		w, err := WrapWindows("Get-Service portal", nonce)
+		if err != nil {
+			t.Fatalf("WrapWindows small script: %v", err)
+		}
 		const prefix = "powershell.exe -NoProfile -NonInteractive -EncodedCommand "
 		if !strings.HasPrefix(w, prefix) {
 			t.Fatalf("unexpected windows prefix: %s", w)
@@ -144,7 +147,10 @@ func TestWrapAndParseExitCode(t *testing.T) {
 			t.Skip("PowerShell not available; decoded child-process structure is covered above")
 		}
 		const prefix = "powershell.exe -NoProfile -NonInteractive -EncodedCommand "
-		w := WrapWindows("Write-Output 'boom'; exit 1", nonce)
+		w, err := WrapWindows("Write-Output 'boom'; exit 1", nonce)
+		if err != nil {
+			t.Fatalf("WrapWindows small script: %v", err)
+		}
 		if !strings.HasPrefix(w, prefix) {
 			t.Fatalf("unexpected windows prefix: %s", w)
 		}
@@ -716,5 +722,21 @@ func TestOpencodeChannel_ErrorPathsStopRemoteAndTailTruncate(t *testing.T) {
 				t.Fatal("ExecResult.Output embedded over-limit raw body")
 			}
 		})
+	}
+}
+
+func TestWrapWindows_RejectsOverlongNestedBase64Command(t *testing.T) {
+	nonce, err := NewNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WrapWindows("Get-Service portal", nonce); err != nil {
+		t.Fatalf("small script should fit Windows command limit: %v", err)
+	}
+	longScript := "Write-Output '" + strings.Repeat("A", 4000) + "'"
+	if _, err := WrapWindows(longScript, nonce); err == nil {
+		t.Fatal("expected explicit error for overlong Windows nested Base64 command")
+	} else if !strings.Contains(err.Error(), "exceeds limit") || !strings.Contains(err.Error(), "3.6x") {
+		t.Fatalf("overlong error should state limit and expansion cause, got %v", err)
 	}
 }

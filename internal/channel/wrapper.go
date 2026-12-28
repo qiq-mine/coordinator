@@ -12,6 +12,11 @@ import (
 
 const MaxCapturedBytes = 256 * 1024 // 256KB 流式尾部截断上限，防止 OOM
 
+// maxWindowsEncodedCommandLen 是传给 Windows shell 的单条命令行上限（cmd.exe 8191 字符）。
+// 嵌套 Windows 包装会把原始脚本编码两次（UTF-16LE + 双层 Base64，整体约膨胀 3.6 倍），
+// 因此必须在生成后校验最终命令行长度，超限明确报错，而不是让远端截断后静默失败或执行残缺脚本。
+const maxWindowsEncodedCommandLen = 8191
+
 // NewNonce 生成一次命令执行专用的随机 nonce，用于防 stdout 伪造退出码。
 func NewNonce() (string, error) {
 	var b [8]byte
@@ -48,7 +53,7 @@ func LinuxKillByNonce(nonce string) string {
 // WrapWindows 生成经 UTF-16LE Base64 编码的 PowerShell -EncodedCommand 调用。
 // 实际命令在子 PowerShell 进程中执行，父进程只负责收回子进程退出码并输出 nonce 标记；
 // 这样脚本中的 exit N 只会结束子进程，无法跳过退出码捕获并伪造成功。
-func WrapWindows(script, nonce string) string {
+func WrapWindows(script, nonce string) (string, error) {
 	marker := ExitMarker(nonce)
 	inner := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -79,7 +84,11 @@ try {
 		fmt.Sprintf("  Write-Output (\"`n\" + \"%s$__rc\")\n", marker) +
 		"}\n"
 	encoded := encodeUTF16LEBase64(ps)
-	return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded
+	wrapped := "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded
+	if len(wrapped) > maxWindowsEncodedCommandLen {
+		return "", fmt.Errorf("windows wrapped command length %d exceeds limit %d (script %d bytes; nested UTF-16LE Base64 expands ~3.6x, shorten command/script)", len(wrapped), maxWindowsEncodedCommandLen, len(script))
+	}
+	return wrapped, nil
 }
 
 // encodeUTF16LEBase64 将字符串按 UTF-16LE 编码后做标准 Base64。

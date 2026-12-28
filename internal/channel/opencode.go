@@ -219,7 +219,11 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 	}
 	wrapped := cmd
 	if c.server.OS == "windows" {
-		wrapped = WrapWindows(cmd, nonce)
+		wrapped, err = WrapWindows(cmd, nonce)
+		if err != nil {
+			c.stopRemote(sessionID)
+			return ExecResult{Duration: time.Since(start)}, err
+		}
 	} else {
 		wrapped = WrapLinux(cmd, nonce)
 	}

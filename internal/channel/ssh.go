@@ -115,7 +115,10 @@ func (c *SSHChannel) exec(ctx context.Context, cmd string, timeout time.Duration
 	}
 	wrapped := cmd
 	if c.server.OS == "windows" {
-		wrapped = WrapWindows(cmd, nonce)
+		wrapped, err = WrapWindows(cmd, nonce)
+		if err != nil {
+			return ExecResult{Duration: time.Since(start)}, err
+		}
 	} else {
 		wrapped = WrapLinux(cmd, nonce)
 	}

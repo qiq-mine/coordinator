@@ -3,7 +3,9 @@ package channel
 import (
 	"context"
 	"fmt"
+	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,65 +13,720 @@ import (
 )
 
 var (
-	// 拒绝常见命令拼接、重定向、命令替换与反引号。
-	reShellMeta = regexp.MustCompile(`[;&|` + "`" + `><\r\n]|\$\(`)
-
-	linuxReadOnlyPrefixes = []string{
-		"systemctl status ",
-		"systemctl is-active ",
-		"journalctl ",
-		"tail ",
-		"head ",
-		"cat ",
-		"ls ",
-		"df ",
-		"du ",
-		"ps ",
-		"ss ",
-		"netstat ",
-		"readlink ",
-		"uname",
-		"uptime",
-		"free",
-	}
-
-	windowsReadOnlyPrefixes = []string{
-		"Get-Service",
-		"Get-Process",
-		"Get-Content",
-		"Get-Item",
-		"Get-ChildItem",
-		"Get-NetTCPConnection",
-		"Get-EventLog",
-		"Get-WinEvent",
-	}
-
-	reDangerousFlags = regexp.MustCompile(`(?i)\b(sed\s+.*-i|find\s+.*-delete|rm\s+|mv\s+|cp\s+|chmod\s+|chown\s+|kill\s+|pkill\s+|systemctl\s+(restart|stop|start|enable|disable)|Remove-Item|Set-Content|Add-Content|Restart-Service|Stop-Service|Start-Service)\b`)
+	reUnitName    = regexp.MustCompile(`^[A-Za-z0-9_.@:-]{1,128}$`)
+	reCountValue  = regexp.MustCompile(`^[+-]?[0-9]+[kKmMgG]?$`)
+	reSafeOption  = regexp.MustCompile(`^[A-Za-z0-9_.:=,+%@/-]+$`)
+	reWinSafeWord = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+	reWinNumber   = regexp.MustCompile(`^[0-9]{1,5}$`)
+	reWinAddress  = regexp.MustCompile(`^[0-9a-fA-F:.]+$`)
+	reJournalPrio = regexp.MustCompile(`^[0-7]$`)
 )
 
+var linuxReadOnlyRoots = []string{
+	"/var/log",
+	"/srv",
+	"/opt",
+	"/var/lib",
+	"/var/www",
+	"/data",
+}
+
+var windowsReadOnlyTopDirs = map[string]bool{
+	"logs":   true,
+	"srv":    true,
+	"portal": true,
+	"apps":   true,
+	"deploy": true,
+}
+
 // ValidateReadOnlyCommand 硬校验一条只读排查命令是否符合白名单。
+// 采用“先按 argv 分词、再逐命令校验命令名/参数/只读路径”的默认拒绝策略，
+// 不接受引号、变量展开、命令替换、通配符或任何 shell 元字符。
 func ValidateReadOnlyCommand(cmd, osName string) error {
+	args, err := parseReadOnlyArgv(cmd, osName)
+	if err != nil {
+		return err
+	}
+	if osName == "windows" {
+		return validateWindowsReadOnly(args)
+	}
+	if osName == "" {
+		osName = "linux"
+	}
+	if osName != "linux" {
+		return fmt.Errorf("unsupported os %q for read-only command", osName)
+	}
+	return validateLinuxReadOnly(args)
+}
+
+func parseReadOnlyArgv(cmd, osName string) ([]string, error) {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
-		return fmt.Errorf("empty command")
+		return nil, fmt.Errorf("empty command")
 	}
-	if reShellMeta.MatchString(trimmed) {
-		return fmt.Errorf("command contains forbidden shell metacharacters: %q", trimmed)
+	if strings.ContainsAny(trimmed, "\r\n\t\x00") {
+		return nil, fmt.Errorf("command contains control characters")
 	}
-	if reDangerousFlags.MatchString(trimmed) {
-		return fmt.Errorf("command contains forbidden mutating operation: %q", trimmed)
-	}
-
-	prefixes := linuxReadOnlyPrefixes
+	// 全局禁止 shell 展开、引号、通配符、重定向、管道、命令替换与参数分组。
+	forbidden := ";&|`><$(){}[]*?'\"!~#"
 	if osName == "windows" {
-		prefixes = windowsReadOnlyPrefixes
+		forbidden += "%@,"
+	} else {
+		forbidden += "\\"
 	}
-	for _, p := range prefixes {
-		if strings.HasPrefix(trimmed, p) {
-			return nil
+	if strings.ContainsAny(trimmed, forbidden) {
+		return nil, fmt.Errorf("command contains forbidden shell metacharacters: %q", trimmed)
+	}
+	args := strings.Fields(trimmed)
+	if len(args) == 0 {
+		return nil, fmt.Errorf("empty command")
+	}
+	return args, nil
+}
+
+func validateLinuxReadOnly(args []string) error {
+	cmd := args[0]
+	rest := args[1:]
+	switch cmd {
+	case "systemctl":
+		return validateSystemctlReadOnly(rest)
+	case "journalctl":
+		return validateJournalctlReadOnly(rest)
+	case "tail", "head":
+		return validateHeadTailReadOnly(cmd, rest)
+	case "cat":
+		return validateCatReadOnly(rest)
+	case "ls", "df", "du":
+		return validatePathCommandReadOnly(cmd, rest)
+	case "readlink":
+		return validateReadlinkReadOnly(rest)
+	case "ps", "ss", "netstat":
+		return validateOptionOnlyReadOnly(cmd, rest)
+	case "uname":
+		return validateUnameReadOnly(rest)
+	case "uptime":
+		return validateUptimeReadOnly(rest)
+	case "free":
+		return validateFreeReadOnly(rest)
+	default:
+		return fmt.Errorf("command %q not in linux read-only allowlist", cmd)
+	}
+}
+
+func validateSystemctlReadOnly(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("systemctl requires status or is-active subcommand")
+	}
+	sub := ""
+	units := 0
+	for _, a := range args {
+		if a == "--no-pager" {
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("systemctl flag %q is not allowed in read-only command", a)
+		}
+		if sub == "" {
+			if a != "status" && a != "is-active" {
+				return fmt.Errorf("systemctl subcommand %q is not read-only", a)
+			}
+			sub = a
+			continue
+		}
+		if !reUnitName.MatchString(a) || strings.HasPrefix(a, "-") {
+			return fmt.Errorf("invalid systemd unit name %q", a)
+		}
+		units++
+	}
+	if sub == "" || units == 0 {
+		return fmt.Errorf("systemctl read-only command requires a unit")
+	}
+	return nil
+}
+
+func validateJournalctlReadOnly(args []string) error {
+	valueFlags := map[string]bool{
+		"-u": true, "--unit": true,
+		"-p": true, "--priority": true,
+		"-n": true, "--lines": true,
+		"--since": true, "--until": true,
+		"-t": true, "--identifier": true,
+		"-o": true, "--output": true,
+		"--cursor": true,
+	}
+	boolFlags := map[string]bool{
+		"--no-pager": true, "--no-hostname": true, "--utc": true,
+		"-e": true, "-x": true, "-q": true, "-r": true,
+		"-b": true, "--boot": true, "-f": true, "--follow": true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		low := strings.ToLower(a)
+		// 明确拒绝 journalctl 的破坏性/维护性动作与未知参数，而非仅黑名单。
+		if strings.HasPrefix(low, "--vacuum") || low == "--rotate" || low == "--flush" ||
+			low == "--sync" || strings.HasPrefix(low, "--relinquish") || low == "--setup-keys" ||
+			low == "--update-catalog" {
+			return fmt.Errorf("journalctl flag %q is destructive and forbidden", a)
+		}
+		if boolFlags[a] {
+			continue
+		}
+		if name, val, ok := strings.Cut(a, "="); ok {
+			if !valueFlags[name] || val == "" {
+				return fmt.Errorf("journalctl flag %q is not allowed", a)
+			}
+			if err := validateJournalValue(name, val); err != nil {
+				return err
+			}
+			continue
+		}
+		if valueFlags[a] {
+			if i+1 >= len(args) {
+				return fmt.Errorf("journalctl flag %q requires a value", a)
+			}
+			i++
+			if err := validateJournalValue(a, args[i]); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("journalctl flag %q is not allowed in read-only command", a)
+		}
+		return fmt.Errorf("journalctl positional argument %q is not allowed", a)
+	}
+	return nil
+}
+
+func validateJournalValue(flag, val string) error {
+	if val == "" || strings.HasPrefix(val, "-") {
+		return fmt.Errorf("journalctl flag %q has invalid value %q", flag, val)
+	}
+	switch flag {
+	case "-u", "--unit":
+		if !reUnitName.MatchString(val) {
+			return fmt.Errorf("invalid journalctl unit %q", val)
+		}
+	case "-p", "--priority":
+		if !reWinSafeWord.MatchString(val) && !reJournalPrio.MatchString(val) {
+			return fmt.Errorf("invalid journalctl priority %q", val)
+		}
+	case "-n", "--lines":
+		if !reCountValue.MatchString(val) {
+			return fmt.Errorf("invalid journalctl line count %q", val)
+		}
+	case "-t", "--identifier":
+		if !reWinSafeWord.MatchString(val) {
+			return fmt.Errorf("invalid journalctl identifier %q", val)
+		}
+	case "-o", "--output":
+		switch val {
+		case "short", "short-iso", "short-precise", "short-monotonic", "short-unix", "verbose", "export", "json", "json-pretty", "json-sse", "cat":
+		default:
+			return fmt.Errorf("invalid journalctl output format %q", val)
 		}
 	}
-	return fmt.Errorf("command not in %s read-only allowlist: %q", osName, trimmed)
+	return nil
+}
+
+func validateHeadTailReadOnly(cmd string, args []string) error {
+	expectValue := false
+	paths := 0
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if expectValue {
+			if !reCountValue.MatchString(a) {
+				return fmt.Errorf("%s count %q is invalid", cmd, a)
+			}
+			expectValue = false
+			continue
+		}
+		switch a {
+		case "-n", "--lines", "-c", "--bytes":
+			expectValue = true
+			continue
+		case "-q", "-v", "--quiet", "--verbose":
+			continue
+		}
+		if strings.HasPrefix(a, "--lines=") || strings.HasPrefix(a, "--bytes=") {
+			if !reCountValue.MatchString(a[strings.IndexByte(a, '=')+1:]) {
+				return fmt.Errorf("%s count in %q is invalid", cmd, a)
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-n") && len(a) > 2 {
+			if !reCountValue.MatchString(a[2:]) {
+				return fmt.Errorf("%s count in %q is invalid", cmd, a)
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("%s flag %q is not allowed in read-only command", cmd, a)
+		}
+		if !isAllowedLinuxReadOnlyPath(a) {
+			return fmt.Errorf("%s path %q is outside allowed read-only roots", cmd, a)
+		}
+		paths++
+	}
+	if expectValue {
+		return fmt.Errorf("%s flag requires a count value", cmd)
+	}
+	if paths == 0 {
+		return fmt.Errorf("%s requires a path under allowed read-only roots", cmd)
+	}
+	return nil
+}
+
+func validateCatReadOnly(args []string) error {
+	paths := 0
+	for _, a := range args {
+		if a == "--" {
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			switch a {
+			case "-n", "-b", "-E", "-T", "-v", "-A", "-s", "-e", "-t", "-u":
+				continue
+			default:
+				return fmt.Errorf("cat flag %q is not allowed in read-only command", a)
+			}
+		}
+		if !isAllowedLinuxReadOnlyPath(a) {
+			return fmt.Errorf("cat path %q is outside allowed read-only roots", a)
+		}
+		paths++
+	}
+	if paths == 0 {
+		return fmt.Errorf("cat requires a path under allowed read-only roots")
+	}
+	return nil
+}
+
+func validatePathCommandReadOnly(cmd string, args []string) error {
+	allowedFlags := map[string]map[string]bool{
+		"ls": {
+			"-l": true, "-a": true, "-A": true, "-h": true, "-t": true, "-r": true,
+			"-R": true, "-d": true, "-1": true, "-F": true, "-n": true, "-i": true,
+			"-s": true, "-u": true, "-S": true, "-X": true, "-p": true, "-C": true,
+			"-o": true, "-g": true, "-L": true, "-H": true, "-q": true, "--color=never": true,
+		},
+		"df": {
+			"-h": true, "-H": true, "-P": true, "-k": true, "-m": true, "-g": true,
+			"-T": true, "-i": true, "-a": true, "-l": true, "--total": true,
+		},
+		"du": {
+			"-h": true, "-s": true, "-a": true, "-b": true, "-k": true, "-m": true,
+			"-g": true, "-c": true, "-x": true, "-L": true, "-P": true, "-d": true,
+		},
+	}
+	flags := allowedFlags[cmd]
+	expectDepth := false
+	for _, a := range args {
+		if expectDepth {
+			if !reWinNumber.MatchString(a) {
+				return fmt.Errorf("%s depth %q is invalid", cmd, a)
+			}
+			expectDepth = false
+			continue
+		}
+		if strings.HasPrefix(a, "--max-depth=") && cmd == "du" {
+			if !reWinNumber.MatchString(a[strings.IndexByte(a, '=')+1:]) {
+				return fmt.Errorf("du depth in %q is invalid", a)
+			}
+			continue
+		}
+		if a == "-d" && cmd == "du" {
+			expectDepth = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			if !flags[a] && !isShortFlagCluster(a, flags) {
+				return fmt.Errorf("%s flag %q is not allowed in read-only command", cmd, a)
+			}
+			continue
+		}
+		if cmd == "df" && a == "/" {
+			continue
+		}
+		if !isAllowedLinuxReadOnlyPath(a) {
+			return fmt.Errorf("%s path %q is outside allowed read-only roots", cmd, a)
+		}
+	}
+	if expectDepth {
+		return fmt.Errorf("du flag -d requires a depth")
+	}
+	return nil
+}
+
+func validateReadlinkReadOnly(args []string) error {
+	allowed := map[string]bool{
+		"-f": true, "-e": true, "-m": true, "-n": true, "-q": true, "-s": true, "-v": true,
+	}
+	paths := 0
+	for _, a := range args {
+		if allowed[a] || isShortFlagCluster(a, allowed) {
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("readlink flag %q is not allowed in read-only command", a)
+		}
+		if !isAllowedLinuxReadOnlyPath(a) {
+			return fmt.Errorf("readlink path %q is outside allowed read-only roots", a)
+		}
+		paths++
+	}
+	if paths != 1 {
+		return fmt.Errorf("readlink requires exactly one path under allowed read-only roots")
+	}
+	return nil
+}
+
+func validateOptionOnlyReadOnly(cmd string, args []string) error {
+	for _, a := range args {
+		if len(a) > 64 || !reSafeOption.MatchString(a) {
+			return fmt.Errorf("%s argument %q is not allowed", cmd, a)
+		}
+	}
+	return nil
+}
+
+func validateUnameReadOnly(args []string) error {
+	for _, a := range args {
+		if !regexp.MustCompile(`^-[asnrvmpio]+$`).MatchString(a) {
+			return fmt.Errorf("uname flag %q is not allowed", a)
+		}
+	}
+	return nil
+}
+
+func validateUptimeReadOnly(args []string) error {
+	for _, a := range args {
+		switch a {
+		case "-p", "--pretty", "-s", "--since", "-h", "--help", "-V", "--version":
+		default:
+			return fmt.Errorf("uptime flag %q is not allowed", a)
+		}
+	}
+	return nil
+}
+
+func validateFreeReadOnly(args []string) error {
+	expectValue := false
+	for _, a := range args {
+		if expectValue {
+			if !reWinNumber.MatchString(a) {
+				return fmt.Errorf("free value %q is invalid", a)
+			}
+			expectValue = false
+			continue
+		}
+		switch a {
+		case "-s", "--seconds", "-c", "--count":
+			expectValue = true
+		case "-b", "-k", "-m", "-g", "-h", "--human", "--si", "-t", "-l", "-v", "-w", "-L":
+		default:
+			return fmt.Errorf("free flag %q is not allowed", a)
+		}
+	}
+	if expectValue {
+		return fmt.Errorf("free flag requires a numeric value")
+	}
+	return nil
+}
+
+func isShortFlagCluster(arg string, allowed map[string]bool) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) <= 2 {
+		return false
+	}
+	for _, r := range arg[1:] {
+		if !allowed["-"+string(r)] {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllowedLinuxReadOnlyPath(p string) bool {
+	if p == "" || !strings.HasPrefix(p, "/") || strings.Contains(p, "\\") {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	cleaned := path.Clean(p)
+	for _, root := range linuxReadOnlyRoots {
+		if cleaned == root || strings.HasPrefix(cleaned, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func validateWindowsReadOnly(args []string) error {
+	cmd := args[0]
+	rest := args[1:]
+	switch strings.ToLower(cmd) {
+	case "get-service":
+		return validateWindowsServiceReadOnly(rest)
+	case "get-process":
+		return validateWindowsProcessReadOnly(rest)
+	case "get-content":
+		return validateWindowsGetContentReadOnly(rest)
+	case "get-item", "get-childitem":
+		return validateWindowsGetItemReadOnly(cmd, rest)
+	case "get-nettcpconnection":
+		return validateWindowsNetTCPReadOnly(rest)
+	case "get-eventlog":
+		return validateWindowsEventLogReadOnly(rest)
+	case "get-winevent":
+		return validateWindowsWinEventReadOnly(rest)
+	default:
+		return fmt.Errorf("command %q not in windows read-only allowlist", cmd)
+	}
+}
+
+func validateWindowsServiceReadOnly(args []string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			switch strings.ToLower(a) {
+			case "-name", "-displayname", "-status":
+				if i+1 >= len(args) || !reWinSafeWord.MatchString(args[i+1]) {
+					return fmt.Errorf("Get-Service flag %q requires a safe value", a)
+				}
+				i++
+			default:
+				return fmt.Errorf("Get-Service flag %q is not allowed", a)
+			}
+			continue
+		}
+		if !reWinSafeWord.MatchString(a) {
+			return fmt.Errorf("Get-Service argument %q is not allowed", a)
+		}
+	}
+	return nil
+}
+
+func validateWindowsProcessReadOnly(args []string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			switch strings.ToLower(a) {
+			case "-name":
+				if i+1 >= len(args) || !reWinSafeWord.MatchString(args[i+1]) {
+					return fmt.Errorf("Get-Process flag %q requires a safe value", a)
+				}
+				i++
+			case "-id":
+				if i+1 >= len(args) || !reWinNumber.MatchString(args[i+1]) {
+					return fmt.Errorf("Get-Process flag %q requires a numeric value", a)
+				}
+				i++
+			default:
+				return fmt.Errorf("Get-Process flag %q is not allowed", a)
+			}
+			continue
+		}
+		if !reWinSafeWord.MatchString(a) {
+			return fmt.Errorf("Get-Process argument %q is not allowed", a)
+		}
+	}
+	return nil
+}
+
+func validateWindowsGetContentReadOnly(args []string) error {
+	paths := 0
+	expectNumber := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if expectNumber {
+			if !reWinNumber.MatchString(a) {
+				return fmt.Errorf("Get-Content count %q is invalid", a)
+			}
+			expectNumber = false
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			switch strings.ToLower(a) {
+			case "-path", "-literalpath":
+				if i+1 >= len(args) || !isAllowedWindowsReadOnlyPath(args[i+1]) {
+					return fmt.Errorf("Get-Content path is outside allowed read-only roots")
+				}
+				i++
+				paths++
+			case "-tail", "-head", "-totalcount":
+				expectNumber = true
+			case "-raw":
+			default:
+				return fmt.Errorf("Get-Content flag %q is not allowed", a)
+			}
+			continue
+		}
+		if !isAllowedWindowsReadOnlyPath(a) {
+			return fmt.Errorf("Get-Content path %q is outside allowed read-only roots", a)
+		}
+		paths++
+	}
+	if expectNumber {
+		return fmt.Errorf("Get-Content count flag requires a numeric value")
+	}
+	if paths == 0 {
+		return fmt.Errorf("Get-Content requires a path under allowed read-only roots")
+	}
+	return nil
+}
+
+func validateWindowsGetItemReadOnly(cmd string, args []string) error {
+	paths := 0
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			switch strings.ToLower(a) {
+			case "-path", "-literalpath":
+				if i+1 >= len(args) || !isAllowedWindowsReadOnlyPath(args[i+1]) {
+					return fmt.Errorf("%s path is outside allowed read-only roots", cmd)
+				}
+				i++
+				paths++
+			case "-force", "-recurse", "-name", "-directory", "-file", "-hidden":
+			default:
+				return fmt.Errorf("%s flag %q is not allowed", cmd, a)
+			}
+			continue
+		}
+		if !isAllowedWindowsReadOnlyPath(a) {
+			return fmt.Errorf("%s path %q is outside allowed read-only roots", cmd, a)
+		}
+		paths++
+	}
+	if paths == 0 {
+		return fmt.Errorf("%s requires a path under allowed read-only roots", cmd)
+	}
+	return nil
+}
+
+func validateWindowsNetTCPReadOnly(args []string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			return fmt.Errorf("Get-NetTCPConnection unexpected argument %q", a)
+		}
+		if i+1 >= len(args) {
+			return fmt.Errorf("Get-NetTCPConnection flag %q requires a value", a)
+		}
+		val := args[i+1]
+		i++
+		switch strings.ToLower(a) {
+		case "-localport", "-remoteport":
+			if !reWinNumber.MatchString(val) {
+				return fmt.Errorf("Get-NetTCPConnection flag %q requires a numeric port", a)
+			}
+			n, _ := strconv.Atoi(val)
+			if n < 1 || n > 65535 {
+				return fmt.Errorf("Get-NetTCPConnection port %q out of range", val)
+			}
+		case "-state":
+			switch strings.ToLower(val) {
+			case "listen", "established", "closed", "bound", "timewait", "deletewait":
+			default:
+				return fmt.Errorf("Get-NetTCPConnection state %q is invalid", val)
+			}
+		case "-localaddress", "-remoteaddress":
+			if !reWinAddress.MatchString(val) {
+				return fmt.Errorf("Get-NetTCPConnection address %q is invalid", val)
+			}
+		default:
+			return fmt.Errorf("Get-NetTCPConnection flag %q is not allowed", a)
+		}
+	}
+	return nil
+}
+
+func validateWindowsEventLogReadOnly(args []string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			return fmt.Errorf("Get-EventLog unexpected argument %q", a)
+		}
+		if i+1 >= len(args) {
+			return fmt.Errorf("Get-EventLog flag %q requires a value", a)
+		}
+		val := args[i+1]
+		i++
+		switch strings.ToLower(a) {
+		case "-logname", "-entrytype":
+			if !reWinSafeWord.MatchString(val) {
+				return fmt.Errorf("Get-EventLog flag %q has invalid value %q", a, val)
+			}
+		case "-newest":
+			if !reWinNumber.MatchString(val) {
+				return fmt.Errorf("Get-EventLog flag %q requires a numeric value", a)
+			}
+		default:
+			return fmt.Errorf("Get-EventLog flag %q is not allowed", a)
+		}
+	}
+	return nil
+}
+
+func validateWindowsWinEventReadOnly(args []string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.EqualFold(a, "-oldest") {
+			continue
+		}
+		if !strings.HasPrefix(a, "-") {
+			return fmt.Errorf("Get-WinEvent unexpected argument %q", a)
+		}
+		if i+1 >= len(args) {
+			return fmt.Errorf("Get-WinEvent flag %q requires a value", a)
+		}
+		val := args[i+1]
+		i++
+		switch strings.ToLower(a) {
+		case "-logname", "-providername":
+			if !reWinSafeWord.MatchString(val) {
+				return fmt.Errorf("Get-WinEvent flag %q has invalid value %q", a, val)
+			}
+		case "-maxevents":
+			if !reWinNumber.MatchString(val) {
+				return fmt.Errorf("Get-WinEvent flag %q requires a numeric value", a)
+			}
+		default:
+			return fmt.Errorf("Get-WinEvent flag %q is not allowed", a)
+		}
+	}
+	return nil
+}
+
+func isAllowedWindowsReadOnlyPath(p string) bool {
+	if p == "" || strings.ContainsAny(p, "*?") {
+		return false
+	}
+	norm := strings.ReplaceAll(p, "/", "\\")
+	if len(norm) < 4 {
+		return false
+	}
+	drive := norm[0]
+	if !((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')) || norm[1] != ':' || norm[2] != '\\' {
+		return false
+	}
+	rest := norm[3:]
+	if strings.Contains(rest, ":") {
+		return false
+	}
+	segs := strings.Split(rest, "\\")
+	for _, seg := range segs {
+		if seg == ".." || seg == "." {
+			return false
+		}
+	}
+	if len(segs) == 0 || segs[0] == "" {
+		return false
+	}
+	return windowsReadOnlyTopDirs[strings.ToLower(segs[0])]
 }
 
 // AllowlistInvestigator 通过协调端硬校验的只读命令白名单进行现场排查。
@@ -87,7 +744,6 @@ func NewAllowlistInvestigator(ch Channel, osName string, scrubber *redact.Scrubb
 	}
 	if len(commands) == 0 {
 		if osName == "windows" {
-			commands = []string{"Get-Service", "Get-Process | Select-Object -First 20"}
 			// 默认命令必须通过自身白名单（不含管道）
 			commands = []string{"Get-Service", "Get-NetTCPConnection"}
 		} else {

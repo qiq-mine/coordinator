@@ -10,6 +10,8 @@ import (
 	"github.com/qiq-mine/coordinator/internal/redact"
 )
 
+const maxCredentialFileBytes = 64 * 1024
+
 // CredentialResolver 解析 env:VAR 或 file:/path 凭据引用，并将解析值自动注册进 Scrubber。
 type CredentialResolver struct {
 	getenv     func(string) string
@@ -38,6 +40,10 @@ func NewCredentialResolverWithRoot(scrubber *redact.Scrubber, secretRoot string)
 //   - file: 凭据要求配置 COORDINATOR_SECRET_ROOT，解析符号链接后必须仍位于根内；
 //   - 仅打开一次 fd，在同一 fd 上 fstat 校验普通文件与 0600/0400 权限，再读取；
 //   - Unix 上拒绝 Nlink != 1 的硬链接文件；不支持链接计数的平台保留残余硬链接风险；
+//   - 文件读取大小上限 64 KiB，避免超大文件导致内存/脱敏注册异常；
+//   - 残余风险：resolveSecretFile 的 EvalSymlinks 与 os.Open 之间仍存在符号链接替换窗口，
+//     若密钥根目录可被非受信主体写入，可在窗口内换成根外链接；彻底关闭需 openat2
+//     RESOLVE_BENEATH 或打开后按同一 fd 比对 inode/路径，当前依赖密钥根仅受信管理员可写；
 //   - 逐级校验 secret root 及其上级目录权限被省略：/、/etc、/tmp 等公共祖先通常带
 //     组/其他读或粘滞位，强制检查会拒绝合法部署；根目录由运维通过
 //     COORDINATOR_SECRET_ROOT 指定并用文件系统权限保护，秘密文件本身 0600/0400
@@ -88,9 +94,12 @@ func (r *CredentialResolver) Resolve(ref string) (string, error) {
 		if nlink, ok := fileLinkCount(info); ok && nlink != 1 {
 			return "", fmt.Errorf("file credential %q has %d hard links (require exactly 1; hard-linked secret files are rejected)", path, nlink)
 		}
-		data, err := io.ReadAll(f)
+		data, err := io.ReadAll(io.LimitReader(f, maxCredentialFileBytes+1))
 		if err != nil {
 			return "", fmt.Errorf("read credential file %q: %w", path, err)
+		}
+		if len(data) > maxCredentialFileBytes {
+			return "", fmt.Errorf("file credential %q exceeds maximum size %d bytes", path, maxCredentialFileBytes)
 		}
 		val := strings.TrimSpace(string(data))
 		if r.scrubber != nil {

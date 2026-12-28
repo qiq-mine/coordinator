@@ -106,3 +106,13 @@ func TestCredentialResolver_RejectsHardLinkedSecretFile(t *testing.T) {
 		t.Fatalf("expected hard-linked secret file rejected, got %v", err)
 	}
 }
+
+func TestCredentialResolver_RejectsOversizedSecretFile(t *testing.T) {
+	root := t.TempDir()
+	big := filepath.Join(root, "oversized-token")
+	writeSecretFile(t, big, strings.Repeat("A", maxCredentialFileBytes+1), 0o600)
+	r := NewCredentialResolverWithRoot(redact.NewScrubber(), root)
+	if _, err := r.Resolve("file:" + big); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected oversize secret rejection, got %v", err)
+	}
+}

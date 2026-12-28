@@ -244,3 +244,33 @@ func TestValidateReadOnlyCommand_R8SymlinkFlagsAndSensitiveFilenames(t *testing.
 		}
 	}
 }
+
+func TestValidateReadOnlyCommand_MinorRejectUnboundedSampling(t *testing.T) {
+	allowed := []string{
+		"journalctl -u portal -n 100 --no-pager",
+		"journalctl --unit=portal --lines=20",
+		"free -m",
+		"free -c 1",
+		"free --count 3",
+	}
+	for _, cmd := range allowed {
+		if err := ValidateReadOnlyCommand(cmd, "linux"); err != nil {
+			t.Errorf("expected bounded read-only command allowed: %q, got %v", cmd, err)
+		}
+	}
+	blocked := []string{
+		"journalctl -f",
+		"journalctl --follow",
+		"journalctl -u portal -f",
+		"journalctl --follow --unit portal",
+		"free -s 1",
+		"free --seconds 1",
+		"free --seconds=1",
+		"free -s1",
+	}
+	for _, cmd := range blocked {
+		if err := ValidateReadOnlyCommand(cmd, "linux"); err == nil {
+			t.Errorf("expected unbounded command blocked: %q", cmd)
+		}
+	}
+}

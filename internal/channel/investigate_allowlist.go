@@ -157,7 +157,7 @@ func validateJournalctlReadOnly(args []string) error {
 	boolFlags := map[string]bool{
 		"--no-pager": true, "--no-hostname": true, "--utc": true,
 		"-e": true, "-x": true, "-q": true, "-r": true,
-		"-b": true, "--boot": true, "-f": true, "--follow": true,
+		"-b": true, "--boot": true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -167,6 +167,9 @@ func validateJournalctlReadOnly(args []string) error {
 			low == "--sync" || strings.HasPrefix(low, "--relinquish") || low == "--setup-keys" ||
 			low == "--update-catalog" {
 			return fmt.Errorf("journalctl flag %q is destructive and forbidden", a)
+		}
+		if a == "-f" || a == "--follow" || strings.HasPrefix(low, "--follow=") {
+			return fmt.Errorf("journalctl flag %q would follow logs indefinitely; use a bounded -n/--lines query", a)
 		}
 		if boolFlags[a] {
 			continue
@@ -635,8 +638,11 @@ func validateFreeReadOnly(args []string) error {
 			expectValue = false
 			continue
 		}
+		if a == "-s" || a == "--seconds" || strings.HasPrefix(a, "--seconds=") || (strings.HasPrefix(a, "-s") && len(a) > 2) {
+			return fmt.Errorf("free flag %q would sample indefinitely; use a bounded -c/--count query", a)
+		}
 		switch a {
-		case "-s", "--seconds", "-c", "--count":
+		case "-c", "--count":
 			expectValue = true
 		case "-b", "-k", "-m", "-g", "-h", "--human", "--si", "-t", "-l", "-v", "-w", "-L":
 		default:
@@ -644,7 +650,7 @@ func validateFreeReadOnly(args []string) error {
 		}
 	}
 	if expectValue {
-		return fmt.Errorf("free flag requires a numeric value")
+		return fmt.Errorf("free count flag requires a numeric value")
 	}
 	return nil
 }

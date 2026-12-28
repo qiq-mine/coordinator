@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,17 +104,63 @@ func TestWrapAndParseExitCode(t *testing.T) {
 		if !strings.HasPrefix(w, prefix) {
 			t.Fatalf("unexpected windows prefix: %s", w)
 		}
-		ps := decodeUTF16LEBase64(t, strings.TrimPrefix(w, prefix))
+		outer := decodeUTF16LEBase64(t, strings.TrimPrefix(w, prefix))
 		for _, want := range []string{
 			"$ErrorActionPreference = 'Stop'",
 			"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
 			"$LASTEXITCODE",
+			"-EncodedCommand",
 			ExitMarker(nonce),
+		} {
+			if !strings.Contains(outer, want) {
+				t.Errorf("decoded outer PowerShell missing %q:\n%s", want, outer)
+			}
+		}
+		innerMatch := regexp.MustCompile(`-EncodedCommand ([A-Za-z0-9+/=]+)`).FindStringSubmatch(outer)
+		if len(innerMatch) != 2 {
+			t.Fatalf("outer PowerShell does not invoke a child EncodedCommand:\n%s", outer)
+		}
+		inner := decodeUTF16LEBase64(t, innerMatch[1])
+		for _, want := range []string{
+			"$ErrorActionPreference = 'Stop'",
+			"$LASTEXITCODE",
 			"Get-Service portal",
 		} {
-			if !strings.Contains(ps, want) {
-				t.Errorf("decoded PowerShell missing %q:\n%s", want, ps)
+			if !strings.Contains(inner, want) {
+				t.Errorf("decoded inner PowerShell missing %q:\n%s", want, inner)
 			}
+		}
+	})
+
+	t.Run("windows wrapper captures exit 1 from child", func(t *testing.T) {
+		var psBin string
+		for _, name := range []string{"pwsh", "powershell", "powershell.exe"} {
+			if p, err := exec.LookPath(name); err == nil {
+				psBin = p
+				break
+			}
+		}
+		if psBin == "" {
+			t.Skip("PowerShell not available; decoded child-process structure is covered above")
+		}
+		const prefix = "powershell.exe -NoProfile -NonInteractive -EncodedCommand "
+		w := WrapWindows("Write-Output 'boom'; exit 1", nonce)
+		if !strings.HasPrefix(w, prefix) {
+			t.Fatalf("unexpected windows prefix: %s", w)
+		}
+		out, err := exec.Command(psBin, "-NoProfile", "-NonInteractive", "-EncodedCommand", strings.TrimPrefix(w, prefix)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("PowerShell parent failed: %v (out=%q)", err, out)
+		}
+		parsed, rc, found := ParseExitCode(string(out), nonce)
+		if !found {
+			t.Fatalf("marker not found in PowerShell output %q", out)
+		}
+		if rc != 1 {
+			t.Fatalf("exit-code marker=%d, want 1 (output=%q)", rc, parsed)
+		}
+		if !strings.Contains(parsed, "boom") {
+			t.Fatalf("output %q missing child stdout", parsed)
 		}
 	})
 }

@@ -46,22 +46,38 @@ func LinuxKillByNonce(nonce string) string {
 }
 
 // WrapWindows 生成经 UTF-16LE Base64 编码的 PowerShell -EncodedCommand 调用。
+// 实际命令在子 PowerShell 进程中执行，父进程只负责收回子进程退出码并输出 nonce 标记；
+// 这样脚本中的 exit N 只会结束子进程，无法跳过退出码捕获并伪造成功。
 func WrapWindows(script, nonce string) string {
 	marker := ExitMarker(nonce)
-	ps := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+	inner := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$__rc = 0
+$global:LASTEXITCODE = 0
 try {
-  $global:LASTEXITCODE = 0
 %s
-  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__rc = [int]$LASTEXITCODE }
+  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit [int]$LASTEXITCODE }
+  exit 0
 } catch {
   [Console]::Error.WriteLine($_.ToString())
-  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__rc = [int]$LASTEXITCODE } else { $__rc = 1 }
-} finally {
-  Write-Output "%s$__rc"
+  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit [int]$LASTEXITCODE }
+  exit 1
 }
-`, script, marker)
+`, script)
+	innerEncoded := encodeUTF16LEBase64(inner)
+	ps := "$ErrorActionPreference = 'Stop'\n" +
+		"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n" +
+		"$__rc = 0\n" +
+		"try {\n" +
+		"  $__ps = (Get-Process -Id $PID).Path\n" +
+		"  if ([string]::IsNullOrWhiteSpace($__ps)) { $__ps = 'powershell.exe' }\n" +
+		fmt.Sprintf("  & $__ps -NoProfile -NonInteractive -EncodedCommand %s\n", innerEncoded) +
+		"  if ($null -ne $LASTEXITCODE) { $__rc = [int]$LASTEXITCODE }\n" +
+		"} catch {\n" +
+		"  [Console]::Error.WriteLine($_.ToString())\n" +
+		"  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__rc = [int]$LASTEXITCODE } else { $__rc = 1 }\n" +
+		"} finally {\n" +
+		fmt.Sprintf("  Write-Output (\"`n\" + \"%s$__rc\")\n", marker) +
+		"}\n"
 	encoded := encodeUTF16LEBase64(ps)
 	return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded
 }

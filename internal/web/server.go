@@ -667,7 +667,13 @@ func (s *Server) handleChatSSE(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, flusher, s.scrubber, "done", map[string]string{})
 		return
 	}
-	_ = s.agents.ChatStreamSession(r.Context(), body.SessionID, body.Message, func(ev agents.StreamEvent) {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	if s.shutdownCtx != nil {
+		stopShutdown := context.AfterFunc(s.shutdownCtx, cancel)
+		defer stopShutdown()
+	}
+	_ = s.agents.ChatStreamSession(ctx, body.SessionID, body.Message, func(ev agents.StreamEvent) {
 		switch ev.Type {
 		case "plan_card":
 			if p, ok := ev.PlanCard.(*plan.Plan); ok {

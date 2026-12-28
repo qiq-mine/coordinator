@@ -246,14 +246,22 @@ func main() {
 
 	<-sigCtx.Done()
 	log.Println("shutting down coordinator...")
-	// HTTP 停机与执行器回滚使用独立超时，避免 SSE/HTTP 等待耗尽执行器回滚预算。
+	// HTTP 停机与执行器停机并发启动：不能等 HTTP Shutdown 返回后才取消执行器，
+	// 否则长连接/慢请求会挤占执行器回滚预算。两者各自使用独立超时。
 	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), 15*time.Second)
-	_ = httpSrv.Shutdown(httpShutdownCtx)
-	cancelHTTP()
-
+	defer cancelHTTP()
 	execShutdownCtx, cancelExec := context.WithTimeout(context.Background(), cfg.RollbackTimeout+30*time.Second)
-	if err := execEngine.Shutdown(execShutdownCtx); err != nil {
-		log.Printf("executor shutdown timed out: %v", err)
+	defer cancelExec()
+
+	execDone := make(chan error, 1)
+	go func() {
+		execDone <- execEngine.Shutdown(execShutdownCtx)
+	}()
+
+	if err := httpSrv.Shutdown(httpShutdownCtx); err != nil {
+		log.Printf("http shutdown error: %v", err)
 	}
-	cancelExec()
+	if err := <-execDone; err != nil {
+		log.Printf("executor shutdown error: %v", err)
+	}
 }

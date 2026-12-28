@@ -53,7 +53,7 @@ set -a && source .env && set +a
 | `COORDINATOR_PATROL_INTERVAL` | 否 | `30m` | 巡检间隔 |
 | `COORDINATOR_MIN_WATCHDOG_THRESHOLD` | 否 | `5m` | 看门狗最小阈值 |
 | `COORDINATOR_STEP_DEFAULT_TIMEOUT` | 否 | `5m` | 单步默认超时 |
-| `COORDINATOR_ROLLBACK_TIMEOUT` | 否 | `5m` | 回滚独立超时 |
+| `COORDINATOR_ROLLBACK_TIMEOUT` | 否 | `5m` | 回滚独立超时；修改后必须同步调整 systemd `TimeoutStopSec`（见下方 systemd 部署说明） |
 
 清单里的通道凭据（如 `env:OC_GZ_PROD_1`）也通过环境变量提供；`file:/path` 只允许读取 `COORDINATOR_SECRET_ROOT` 内权限为 `0600/0400` 的文件。产物下载凭据预置在目标机，不写进协调端命令。
 
@@ -94,6 +94,8 @@ sudo systemctl enable --now coordinator
 ```
 
 服务以 `coordinator` 用户运行，读取 `EnvironmentFile=/etc/coordinator/coordinator.env`，工作目录 `/opt/coordinator`。日志：`journalctl -u coordinator -f`。
+
+> 停机时序：`deploy/coordinator.service` 默认 `TimeoutStopSec=6min`，对应默认 `COORDINATOR_ROLLBACK_TIMEOUT=5m` + HTTP 停机 15s + 收尾余量。`COORDINATOR_ROLLBACK_TIMEOUT` 可配置，若调大该值，必须同步把 `TimeoutStopSec` 调到至少 `COORDINATOR_ROLLBACK_TIMEOUT + 45s`（建议留更多余量），否则 systemd 会在执行器回滚完成前强杀进程。
 
 ## 数据备份与恢复
 

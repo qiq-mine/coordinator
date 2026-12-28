@@ -873,3 +873,48 @@ func TestDisposePlan_ReturnsBusyErrorInsteadOfSilent200(t *testing.T) {
 		t.Fatalf("busy dispose changed plan status to %s", got.Status)
 	}
 }
+
+type blockingChatModel struct {
+	started chan struct{}
+}
+
+func (m *blockingChatModel) Complete(ctx context.Context, _, _ string) (string, error) {
+	close(m.started)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestChatSSE_UsesShutdownContext(t *testing.T) {
+	model := &blockingChatModel{started: make(chan struct{})}
+	rt := agents.NewRuntime(model, nil, tools.NewActionToolset(nil), nil, nil, nil, redact.NewScrubber())
+	shutdownCtx, cancel := context.WithCancel(context.Background())
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Agents:        rt,
+		ShutdownCtx:   shutdownCtx,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader([]byte(`{"message":"看看状态"}`)))
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		srv.Handler().ServeHTTP(rec, req)
+		close(done)
+	}()
+	select {
+	case <-model.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("chat model did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("chat SSE did not stop when shutdown signal fired")
+	}
+	if !strings.Contains(rec.Body.String(), "event: done") {
+		t.Fatalf("chat SSE should finish cleanly after shutdown, body=%s", rec.Body.String())
+	}
+}

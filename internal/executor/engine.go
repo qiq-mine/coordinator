@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -133,33 +134,43 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		// 强制停机时事务性清理运行状态与全部项目锁，避免遗留孤儿锁导致项目永久无法再发布。
-		tx, err := e.db.BeginTx(context.Background(), nil)
-		if err == nil {
-			_, _ = tx.ExecContext(context.Background(),
-				`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
-				string(plan.StatusHalted), now, string(plan.StatusRunning),
-			)
-			_, _ = tx.ExecContext(context.Background(),
-				`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
-				string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
-			)
-			_, _ = tx.ExecContext(context.Background(), `DELETE FROM project_locks`)
-			_ = tx.Commit()
-		} else {
-			_, _ = e.db.ExecContext(context.Background(),
-				`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
-				string(plan.StatusHalted), now, string(plan.StatusRunning),
-			)
-			_, _ = e.db.ExecContext(context.Background(),
-				`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
-				string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
-			)
-			_, _ = e.db.ExecContext(context.Background(), `DELETE FROM project_locks`)
+		if err := e.shutdownFallback(); err != nil {
+			log.Printf("executor forced shutdown fallback failed: %v", err)
 		}
 		return ctx.Err()
 	}
+}
+
+// shutdownFallback 在优雅停机超时后，用独立的短超时事务清理运行状态与全部项目锁，
+// 避免无超时等待被单条 DB 连接卡死；任何失败都记录日志，不再静默吞掉。
+func (e *Engine) shutdownFallback() error {
+	fallbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := e.db.BeginTx(fallbackCtx, nil)
+	if err != nil {
+		return fmt.Errorf("begin fallback tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(fallbackCtx,
+		`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
+		string(plan.StatusHalted), now, string(plan.StatusRunning),
+	); err != nil {
+		return fmt.Errorf("halt running plans: %w", err)
+	}
+	if _, err := tx.ExecContext(fallbackCtx,
+		`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
+		string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
+	); err != nil {
+		return fmt.Errorf("halt running plan_runs: %w", err)
+	}
+	if _, err := tx.ExecContext(fallbackCtx, `DELETE FROM project_locks`); err != nil {
+		return fmt.Errorf("delete project_locks: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit fallback tx: %w", err)
+	}
+	return nil
 }
 
 // Events 返回执行器事件总线。

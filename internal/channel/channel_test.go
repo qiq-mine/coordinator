@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
@@ -641,9 +642,13 @@ func TestOpencodeChannel_ErrorPathsStopRemoteAndTailTruncate(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte("HEAD-SENTINEL " + strings.Repeat("E", 2*maxOpencodeErrorBytes) + " TAIL-SENTINEL pass=" + "test-pass"))
 		}, messageMode: "normal", wantDelete: 1, wantInterrupt: 1, wantTailInErr: "TAIL-SENTINEL", secretInBody: true},
-		{name: "latestShell error with huge body", shell: func(w http.ResponseWriter, r *http.Request) {
+		{name: "latestShell error with huge body and no shellID only interrupts", shell: func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
-		}, messageMode: "error", wantInterrupt: 1, wantTailInErr: "MSG-TAIL", secretInBody: true},
+		}, messageMode: "error", wantDelete: 0, wantInterrupt: 1, wantTailInErr: "MSG-TAIL", secretInBody: true},
+		{name: "shell response carries shellID so message failure still deletes shell", shell: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"shellID":"sh-stop","output":""}`))
+		}, messageMode: "error", wantDelete: 1, wantInterrupt: 1, wantTailInErr: "MSG-TAIL", secretInBody: true},
 		{name: "missing exit code marker", shell: func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 		}, messageMode: "missing-marker", wantDelete: 1, wantInterrupt: 1},
@@ -695,11 +700,11 @@ func TestOpencodeChannel_ErrorPathsStopRemoteAndTailTruncate(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected error, got result %+v", res)
 			}
-			if got := deleteCalls.Load(); got < tc.wantDelete {
-				t.Fatalf("remote kill DELETE calls = %d, want >= %d", got, tc.wantDelete)
+			if got := deleteCalls.Load(); got != tc.wantDelete {
+				t.Fatalf("remote kill DELETE calls = %d, want exactly %d", got, tc.wantDelete)
 			}
-			if got := interruptCalls.Load(); got < tc.wantInterrupt {
-				t.Fatalf("remote interrupt calls = %d, want >= %d", got, tc.wantInterrupt)
+			if got := interruptCalls.Load(); got != tc.wantInterrupt {
+				t.Fatalf("remote interrupt calls = %d, want exactly %d", got, tc.wantInterrupt)
 			}
 			if len(res.Output) > maxOpencodeErrorBytes+128 {
 				t.Fatalf("ExecResult.Output length = %d, want tail-truncated", len(res.Output))
@@ -722,6 +727,20 @@ func TestOpencodeChannel_ErrorPathsStopRemoteAndTailTruncate(t *testing.T) {
 				t.Fatal("ExecResult.Output embedded over-limit raw body")
 			}
 		})
+	}
+}
+
+func TestOpencodeChannel_TailErrorTruncatesOnUTF8Boundary(t *testing.T) {
+	ch := NewOpencodeChannel(inventory.Server{Name: "utf8", OS: "linux"}, "", nil, redact.NewScrubber())
+	// 构造尾部窗口边界恰好落在多字节中文字符内部，确保不会切坏 UTF-8。
+	prefix := strings.Repeat("a", 16)
+	body := prefix + strings.Repeat("中", maxOpencodeErrorBytes/3+10)
+	got := ch.tailErrorText(body)
+	if !utf8.ValidString(got) {
+		t.Fatalf("tail-truncated error text is not valid UTF-8: %q", got)
+	}
+	if !strings.HasPrefix(got, "...[truncated]...") {
+		t.Fatal("expected truncation marker")
 	}
 }
 

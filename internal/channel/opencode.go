@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/qiq-mine/coordinator/internal/inventory"
 	"github.com/qiq-mine/coordinator/internal/redact"
@@ -30,7 +31,11 @@ func (c *OpencodeChannel) tailErrorText(s string) string {
 		s = c.scrubber.Scrub(s)
 	}
 	if len(s) > maxOpencodeErrorBytes {
-		return "...[truncated]..." + s[len(s)-maxOpencodeErrorBytes:]
+		start := len(s) - maxOpencodeErrorBytes
+		for start < len(s) && !utf8.RuneStart(s[start]) {
+			start++
+		}
+		return "...[truncated]..." + s[start:]
 	}
 	return s
 }
@@ -153,10 +158,30 @@ func (c *OpencodeChannel) killShell(shellID string) {
 	}
 }
 
-func (c *OpencodeChannel) stopRemote(sessionID string) {
-	shellID, _, _, _ := c.latestShell(context.Background(), sessionID)
+func (c *OpencodeChannel) stopRemote(sessionID, shellID string) {
+	if shellID == "" {
+		// 接口响应未返回 shellID 时才回退到 message 查询；message 接口本身失败时
+		// 只能 interrupt，残余风险在 PR 描述中明确标注（interrupt 不能保证杀后台 shell）。
+		shellID, _, _, _ = c.latestShell(context.Background(), sessionID)
+	}
 	c.killShell(shellID)
 	c.interruptSession(sessionID)
+}
+
+func extractOpencodeShellID(body []byte) string {
+	var wrapped struct {
+		ShellID string `json:"shellID"`
+		Data    struct {
+			ShellID string `json:"shellID"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &wrapped); err != nil {
+		return ""
+	}
+	if wrapped.ShellID != "" {
+		return wrapped.ShellID
+	}
+	return wrapped.Data.ShellID
 }
 
 func (c *OpencodeChannel) latestShell(ctx context.Context, sessionID string) (shellID, output, status string, err error) {
@@ -221,7 +246,7 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 	if c.server.OS == "windows" {
 		wrapped, err = WrapWindows(cmd, nonce)
 		if err != nil {
-			c.stopRemote(sessionID)
+			c.stopRemote(sessionID, "")
 			return ExecResult{Duration: time.Since(start)}, err
 		}
 	} else {
@@ -241,10 +266,11 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 	// 一旦发起 shell 请求，命令就可能已在远端启动。除成功取回带 nonce 的退出码外，
 	// 所有错误路径（连接错误、读 body 错误/超限、非 2xx、latestShell 失败、缺失标记）
 	// 都先停止远端 shell/session，避免遗留孤儿进程。
+	shellID := ""
 	cleanupRemote := true
 	defer func() {
 		if cleanupRemote {
-			c.stopRemote(sessionID)
+			c.stopRemote(sessionID, shellID)
 		}
 	}()
 
@@ -270,6 +296,7 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 			Duration: time.Since(start),
 		}, fmt.Errorf("opencode shell response (session %s): %s", sessionID, msg)
 	}
+	shellID = extractOpencodeShellID(body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := c.tailErrorText(string(body))
 		return ExecResult{
@@ -281,10 +308,13 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 
 	raw := extractOpencodeOutput(body)
 	if strings.TrimSpace(raw) == "" || resp.StatusCode == http.StatusNoContent {
-		_, msgOut, _, msgErr := c.latestShell(ctx, sessionID)
+		msgShellID, msgOut, _, msgErr := c.latestShell(ctx, sessionID)
 		if msgErr != nil {
 			msg := c.tailErrorText(msgErr.Error())
 			return ExecResult{Duration: time.Since(start), ExitCode: -1}, fmt.Errorf("opencode shell output (session %s): %s", sessionID, msg)
+		}
+		if msgShellID != "" {
+			shellID = msgShellID
 		}
 		if msgOut != "" {
 			raw = msgOut
@@ -309,11 +339,13 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 
 func extractOpencodeOutput(body []byte) string {
 	var structured struct {
-		Output string `json:"output"`
-		Stdout string `json:"stdout"`
-		Stderr string `json:"stderr"`
-		Data   struct {
-			Output json.RawMessage `json:"output"`
+		Output  string `json:"output"`
+		ShellID string `json:"shellID"`
+		Stdout  string `json:"stdout"`
+		Stderr  string `json:"stderr"`
+		Data    struct {
+			Output  json.RawMessage `json:"output"`
+			ShellID string          `json:"shellID"`
 		} `json:"data"`
 		Parts []struct {
 			Text  string `json:"text"`
@@ -351,6 +383,10 @@ func extractOpencodeOutput(body []byte) string {
 				sb.WriteString(p.Text)
 			}
 			return sb.String()
+		}
+		// shell 创建响应可能只返回 shellID 与空 output，是正常空输出，不是原始文本。
+		if structured.ShellID != "" || structured.Data.ShellID != "" {
+			return ""
 		}
 	}
 	return string(body)

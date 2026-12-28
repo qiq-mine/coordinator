@@ -274,3 +274,60 @@ func TestValidateReadOnlyCommand_MinorRejectUnboundedSampling(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateReadOnlyCommand_S5LsHAndSensitiveVariantsAndBounds(t *testing.T) {
+	allowed := []struct {
+		cmd string
+		os  string
+	}{
+		{"ls -la /srv/portal", "linux"},
+		{"ls -Ahl /srv/portal", "linux"},
+		{"df -H /srv/portal", "linux"},
+		{"cat /srv/portal/portal.log", "linux"},
+		{"cat /opt/app/app.conf", "linux"},
+		{"head -n 20 /srv/portal/config.json", "linux"},
+		{"Get-Content C:\\logs\\portal.log", "windows"},
+		{"Get-Content C:\\srv\\portal\\app.conf", "windows"},
+		{"journalctl -u portal -n 20", "linux"},
+		{"free -c 1", "linux"},
+		{"free -c 100", "linux"},
+	}
+	for _, tc := range allowed {
+		if err := ValidateReadOnlyCommand(tc.cmd, tc.os); err != nil {
+			t.Errorf("expected %s command allowed: %q, got %v", tc.os, tc.cmd, err)
+		}
+	}
+	blocked := []struct {
+		cmd string
+		os  string
+	}{
+		{"ls -H /srv/portal", "linux"},
+		{"ls -lH /srv/portal", "linux"},
+		{"ls -AHl /srv/portal", "linux"},
+		{"cat /opt/app/prod.env", "linux"},
+		{"cat /srv/portal/app.env", "linux"},
+		{"cat /opt/app/.envrc", "linux"},
+		{"cat /srv/portal/secret.json", "linux"},
+		{"cat /srv/portal/secrets.txt", "linux"},
+		{"cat /srv/portal/token.txt", "linux"},
+		{"cat /srv/portal/tokens.json", "linux"},
+		{"cat /srv/portal/password.txt", "linux"},
+		{"cat /srv/portal/id_rsa", "linux"},
+		{"cat /srv/portal/id_rsa.pub", "linux"},
+		{"cat /srv/portal/id_rsa_backup", "linux"},
+		{"Get-Content C:\\logs\\prod.env", "windows"},
+		{"Get-Content C:\\srv\\portal\\.envrc", "windows"},
+		{"Get-ChildItem C:\\srv\\portal\\id_rsa_backup", "windows"},
+		{"journalctl -u portal", "linux"},
+		{"journalctl --unit=portal --no-pager", "linux"},
+		{"journalctl --since today", "linux"},
+		{"free -c 0", "linux"},
+		{"free -c 101", "linux"},
+		{"free -c 99999", "linux"},
+	}
+	for _, tc := range blocked {
+		if err := ValidateReadOnlyCommand(tc.cmd, tc.os); err == nil {
+			t.Errorf("expected %s command blocked: %q", tc.os, tc.cmd)
+		}
+	}
+}

@@ -145,6 +145,7 @@ func validateSystemctlReadOnly(args []string) error {
 }
 
 func validateJournalctlReadOnly(args []string) error {
+	hasLines := false
 	valueFlags := map[string]bool{
 		"-u": true, "--unit": true,
 		"-p": true, "--priority": true,
@@ -181,6 +182,9 @@ func validateJournalctlReadOnly(args []string) error {
 			if err := validateJournalValue(name, val); err != nil {
 				return err
 			}
+			if name == "-n" || name == "--lines" {
+				hasLines = true
+			}
 			continue
 		}
 		if valueFlags[a] {
@@ -191,12 +195,18 @@ func validateJournalctlReadOnly(args []string) error {
 			if err := validateJournalValue(a, args[i]); err != nil {
 				return err
 			}
+			if a == "-n" || a == "--lines" {
+				hasLines = true
+			}
 			continue
 		}
 		if strings.HasPrefix(a, "-") {
 			return fmt.Errorf("journalctl flag %q is not allowed in read-only command", a)
 		}
 		return fmt.Errorf("journalctl positional argument %q is not allowed", a)
+	}
+	if !hasLines {
+		return fmt.Errorf("journalctl requires a bounded -n/--lines query to avoid full journal dump")
 	}
 	return nil
 }
@@ -311,8 +321,9 @@ func validatePathCommandReadOnly(cmd string, args []string) error {
 			"-l": true, "-a": true, "-A": true, "-h": true, "-t": true, "-r": true,
 			"-R": true, "-d": true, "-1": true, "-F": true, "-n": true, "-i": true,
 			"-s": true, "-u": true, "-S": true, "-X": true, "-p": true, "-C": true,
-			"-o": true, "-g": true, "-H": true, "-q": true, "--color=never": true,
-			// 明确不包含 -L/--dereference：禁止跟随目标机符号链接读取根目录外内容。
+			"-o": true, "-g": true, "-q": true, "--color=never": true,
+			// 明确不包含 -L/--dereference 与 -H/--dereference-command-line：
+			// 禁止跟随目标机符号链接读取根目录外内容（df 的 -H 是 human-readable，不受影响）。
 		},
 		"df": {
 			"-h": true, "-H": true, "-P": true, "-k": true, "-m": true, "-g": true,
@@ -629,13 +640,17 @@ func validateUptimeReadOnly(args []string) error {
 }
 
 func validateFreeReadOnly(args []string) error {
-	expectValue := false
+	expectCount := false
 	for _, a := range args {
-		if expectValue {
+		if expectCount {
 			if !reWinNumber.MatchString(a) {
-				return fmt.Errorf("free value %q is invalid", a)
+				return fmt.Errorf("free count %q is invalid", a)
 			}
-			expectValue = false
+			n, _ := strconv.Atoi(a)
+			if n < 1 || n > 100 {
+				return fmt.Errorf("free count %q must be between 1 and 100", a)
+			}
+			expectCount = false
 			continue
 		}
 		if a == "-s" || a == "--seconds" || strings.HasPrefix(a, "--seconds=") || (strings.HasPrefix(a, "-s") && len(a) > 2) {
@@ -643,13 +658,13 @@ func validateFreeReadOnly(args []string) error {
 		}
 		switch a {
 		case "-c", "--count":
-			expectValue = true
+			expectCount = true
 		case "-b", "-k", "-m", "-g", "-h", "--human", "--si", "-t", "-l", "-v", "-w", "-L":
 		default:
 			return fmt.Errorf("free flag %q is not allowed", a)
 		}
 	}
-	if expectValue {
+	if expectCount {
 		return fmt.Errorf("free count flag requires a numeric value")
 	}
 	return nil
@@ -711,18 +726,17 @@ func isDeniedReadOnlyPath(p string) bool {
 		}
 	}
 	base := strings.ToLower(segs[len(segs)-1])
-	if base == ".env" || strings.HasPrefix(base, ".env.") {
+	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") || base == ".envrc" || strings.HasPrefix(base, ".envrc.") {
 		return true
 	}
 	switch base {
 	case "credentials", "credentials.json", "credentials.yml", "credentials.yaml",
-		"secret", "secrets", "token", "password",
 		".netrc", ".npmrc", ".pypirc", ".git-credentials",
 		"authorized_keys", "known_hosts":
 		return true
 	}
-	for _, prefix := range []string{"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"} {
-		if base == prefix || strings.HasPrefix(base, prefix+".") {
+	for _, prefix := range []string{"secret", "token", "password", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"} {
+		if strings.HasPrefix(base, prefix) {
 			return true
 		}
 	}

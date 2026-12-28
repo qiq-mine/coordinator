@@ -523,3 +523,78 @@ func TestOpencodeChannel_ExecAbortAndRedact(t *testing.T) {
 		t.Fatalf("expected redacted auth error, got: %v", err)
 	}
 }
+
+func TestOpencodeChannel_LargeOutputKeepsTailMarker(t *testing.T) {
+	const pass = "test-pass"
+	for _, mode := range []string{"direct", "fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			var markerLine atomic.Value
+			markerLine.Store("")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				user, p, ok := r.BasicAuth()
+				if !ok || user != "opencode" || p != pass {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+					_, _ = w.Write([]byte(`{"data":{"id":"sess-big"}}`))
+				case r.Method == http.MethodPost && r.URL.Path == "/api/session/sess-big/shell":
+					var body struct {
+						Command string `json:"command"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					const prefix = "__COORDINATOR_RC_"
+					idx := strings.Index(body.Command, prefix)
+					nonce := ""
+					if idx >= 0 {
+						rest := body.Command[idx+len(prefix):]
+						if end := strings.Index(rest, "__="); end > 0 {
+							nonce = rest[:end]
+						}
+					}
+					big := "HEAD-SENTINEL\n" + strings.Repeat("A", 350*1024) + "\nTAIL-SENTINEL\n" + ExitMarker(nonce) + "0\n"
+					markerLine.Store(big)
+					if mode == "direct" {
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"output": big})
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/session/sess-big/message":
+					big, _ := markerLine.Load().(string)
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": []map[string]any{
+							{"type": "shell", "shellID": "sh-big", "status": "exited", "output": map[string]string{"output": big}},
+						},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			ch := NewOpencodeChannel(inventory.Server{
+				Name:   "big-1",
+				OS:     "linux",
+				Access: inventory.AccessSpec{Type: "opencode", URL: srv.URL, Credential: "env:OC"},
+			}, pass, srv.Client(), redact.NewScrubber())
+			res, err := ch.Exec(context.Background(), "big-output", 5*time.Second)
+			if err != nil {
+				t.Fatalf("Exec failed on >300KB output: %v", err)
+			}
+			if res.ExitCode != 0 {
+				t.Fatalf("ExitCode=%d, want 0", res.ExitCode)
+			}
+			if len(res.Output) > MaxCapturedBytes {
+				t.Fatalf("output length=%d exceeds tail cap %d", len(res.Output), MaxCapturedBytes)
+			}
+			if !strings.Contains(res.Output, "TAIL-SENTINEL") {
+				t.Fatalf("tail output was lost")
+			}
+			if strings.Contains(res.Output, "HEAD-SENTINEL") {
+				t.Fatalf("head should have been tail-truncated")
+			}
+		})
+	}
+}

@@ -17,6 +17,21 @@ import (
 // TargetOpencodeVersion 是协调端锁定的 opencode 服务端版本。内部机需升级到该版本。
 const TargetOpencodeVersion = "2.6.7"
 
+// maxOpencodeJSONBytes 是读取 opencode JSON 响应的上限。命令输出可能远超展示上限，
+// 必须读完整 JSON 提取输出与末尾退出码标记，再由 ParseExitCode 从尾部截断。
+const maxOpencodeJSONBytes = 16 * 1024 * 1024
+
+func readOpencodeBody(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxOpencodeJSONBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxOpencodeJSONBytes {
+		return nil, fmt.Errorf("opencode response exceeds %d bytes", maxOpencodeJSONBytes)
+	}
+	return body, nil
+}
+
 // OpencodeChannel 把 opencode serve 当作纯命令通道使用：创建会话 → 调用 shell 接口（不经过模型）→ 解析 nonce 退出码。
 type OpencodeChannel struct {
 	server   inventory.Server
@@ -143,7 +158,10 @@ func (c *OpencodeChannel) latestShell(ctx context.Context, sessionID string) (sh
 		return "", "", "", err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, MaxCapturedBytes+4096))
+	body, err := readOpencodeBody(resp.Body)
+	if err != nil {
+		return "", "", "", fmt.Errorf("opencode list messages read: %s", c.scrubber.Scrub(err.Error()))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", "", "", fmt.Errorf("opencode list messages HTTP %d: %s", resp.StatusCode, c.scrubber.Scrub(string(body)))
 	}
@@ -217,7 +235,14 @@ func (c *OpencodeChannel) Exec(ctx context.Context, cmd string, timeout time.Dur
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, MaxCapturedBytes+4096))
+	body, readErr := readOpencodeBody(resp.Body)
+	if readErr != nil {
+		return ExecResult{
+			Output:   c.scrubber.Scrub(readErr.Error()),
+			ExitCode: -1,
+			Duration: time.Since(start),
+		}, fmt.Errorf("opencode shell response (session %s): %s", sessionID, c.scrubber.Scrub(readErr.Error()))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ExecResult{
 			Output:   c.scrubber.Scrub(string(body)),

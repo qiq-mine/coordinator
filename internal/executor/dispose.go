@@ -18,6 +18,9 @@ type projectLease struct {
 	engine       *Engine
 	project      string
 	planID       string
+	ctx          context.Context
+	cancel       context.CancelFunc
+	tracked      bool
 	lockHeld     bool
 	activeMarked bool
 }
@@ -25,19 +28,35 @@ type projectLease struct {
 // acquireDisposeLease 同时登记 activeProjects 并原子占用数据库 project_locks；
 // 任一失败都精确释放已取得的部分，避免并发 Dispose/批准/执行互踩或遗留半占用。
 func (e *Engine) acquireDisposeLease(ctx context.Context, project, planID string) (*projectLease, error) {
+	leaseCtx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
 	if e.shuttingDown {
 		e.mu.Unlock()
+		cancel()
 		return nil, ErrShuttingDown
 	}
 	if e.activeProjects[project] {
 		e.mu.Unlock()
+		cancel()
 		return nil, fmt.Errorf("%w: %s", ErrProjectBusy, project)
 	}
+	if e.disposeCancels == nil {
+		e.disposeCancels = make(map[string]context.CancelFunc)
+	}
 	e.activeProjects[project] = true
+	e.disposeCancels[planID] = cancel
+	e.wg.Add(1)
 	e.mu.Unlock()
 
-	lease := &projectLease{engine: e, project: project, planID: planID, activeMarked: true}
+	lease := &projectLease{
+		engine:       e,
+		project:      project,
+		planID:       planID,
+		ctx:          leaseCtx,
+		cancel:       cancel,
+		tracked:      true,
+		activeMarked: true,
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := e.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
@@ -83,9 +102,10 @@ func (l *projectLease) release() {
 		l.engine.releaseProjectLockDB(l.project, l.planID)
 		l.lockHeld = false
 	}
+	l.finishTracking()
 }
 
-func (l *projectLease) releaseActive() {
+func (l *projectLease) releaseActiveOnly() {
 	if l == nil || !l.activeMarked {
 		return
 	}
@@ -95,23 +115,48 @@ func (l *projectLease) releaseActive() {
 	l.activeMarked = false
 }
 
+func (l *projectLease) finishTracking() {
+	if l == nil || !l.tracked {
+		return
+	}
+	l.tracked = false
+	if l.cancel != nil {
+		l.cancel()
+	}
+	l.engine.mu.Lock()
+	if l.engine.disposeCancels[l.planID] != nil {
+		delete(l.engine.disposeCancels, l.planID)
+	}
+	l.engine.mu.Unlock()
+	l.engine.wg.Done()
+}
+
+// validateDisposeState 校验计划当前状态是否仍允许对应 Dispose 动作。
+func validateDisposeState(p *plan.Plan, action string) error {
+	if p.Status != plan.StatusHalted && p.Status != plan.StatusFailed {
+		return fmt.Errorf("%w: dispose requires halted or failed plan", plan.ErrInvalidState)
+	}
+	switch action {
+	case "rollback":
+		return nil
+	case "continue":
+		if p.Status != plan.StatusHalted {
+			return fmt.Errorf("%w: continue is only allowed for halted plans", plan.ErrInvalidState)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown dispose action %q", action)
+	}
+}
+
 // Dispose 是失败或重启停下后的人工处置入口。不会在重启时自动调用。
 func (e *Engine) Dispose(ctx context.Context, planID, action string) error {
 	p, err := e.plans.Get(ctx, planID)
 	if err != nil {
 		return err
 	}
-	if p.Status != plan.StatusHalted && p.Status != plan.StatusFailed {
-		return fmt.Errorf("%w: dispose requires halted or failed plan", plan.ErrInvalidState)
-	}
-	switch action {
-	case "rollback":
-	case "continue":
-		if p.Status != plan.StatusHalted {
-			return fmt.Errorf("%w: continue is only allowed for halted plans", plan.ErrInvalidState)
-		}
-	default:
-		return fmt.Errorf("unknown dispose action %q", action)
+	if err := validateDisposeState(p, action); err != nil {
+		return err
 	}
 
 	lease, err := e.acquireDisposeLease(ctx, p.Project, p.ID)
@@ -120,29 +165,43 @@ func (e *Engine) Dispose(ctx context.Context, planID, action string) error {
 	}
 	handedOff := false
 	defer func() {
-		if !handedOff {
+		if handedOff {
+			lease.finishTracking()
+		} else {
 			lease.release()
 		}
 	}()
 
-	rec := e.ReconcileVersions(ctx, p)
+	// 租约拿到后重读并复核状态：在首次读取与拿到租约之间，计划可能已被继续执行
+	// 成功或人工 resolve；此时必须释放租约直接返回，绝不在已上线机器上执行回滚。
+	p, err = e.plans.Get(lease.ctx, planID)
+	if err != nil {
+		return err
+	}
+	if err := validateDisposeState(p, action); err != nil {
+		return err
+	}
+
+	rec := e.ReconcileVersions(lease.ctx, p)
 	e.publishReconcile(p, "dispose", rec)
 
 	switch action {
 	case "rollback":
-		return e.disposeRollback(ctx, p)
+		return e.disposeRollback(lease.ctx, p)
 	case "continue":
 		if len(rec.Mismatches) > 0 {
 			return fmt.Errorf("版本已变化，禁止继续，请回滚或人工闭环: %s", rec.Mismatches[0])
 		}
 		// halted -> approved 与批准路径一致：在同一事务内确认/占位项目锁。
-		if err := e.plans.ResumeHalted(ctx, p.ID); err != nil {
+		if err := e.plans.ResumeHalted(lease.ctx, p.ID); err != nil {
 			return err
 		}
-		// 锁保留给随后 Execute 认领，避免出现无锁 approved 孤儿；仅交接内存活跃标记。
-		lease.releaseActive()
+		// 锁交接给随后 Execute 认领；释放内存 active 标记但保留租约等待计数直到 Execute 返回，
+		// 避免 Shutdown WaitGroup 计数归零与新执行 Add 并发。Execute 负责最终释放/保留 DB 锁。
+		lease.releaseActiveOnly()
+		lease.lockHeld = false
 		handedOff = true
-		return e.Execute(ctx, p.ID)
+		return e.Execute(lease.ctx, p.ID)
 	default:
 		return fmt.Errorf("unknown dispose action %q", action)
 	}
@@ -264,7 +323,9 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	if len(errs) > 0 {
 		finalStatus = plan.StatusFailed
 	}
-	if err := e.plans.SetStatus(ctx, p.ID, []plan.PlanStatus{plan.StatusHalted, plan.StatusFailed}, finalStatus); err != nil {
+	finishPlanCtx, finishPlanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer finishPlanCancel()
+	if err := e.plans.SetStatus(finishPlanCtx, p.ID, []plan.PlanStatus{plan.StatusHalted, plan.StatusFailed}, finalStatus); err != nil {
 		_ = finishDisposeRun(plan.StatusFailed, "update plan status: "+err.Error())
 		return err
 	}

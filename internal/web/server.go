@@ -480,7 +480,8 @@ func (s *Server) handleDisposePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 		return
 	}
-	if err := s.exec.Dispose(r.Context(), id, body.Action); err != nil {
+	// 客户端断开不应取消已经开始的人工回滚；停机取消由执行器租约 context 负责。
+	if err := s.exec.Dispose(context.WithoutCancel(r.Context()), id, body.Action); err != nil {
 		status := http.StatusInternalServerError
 		switch {
 		case errors.Is(err, executor.ErrProjectBusy), errors.Is(err, plan.ErrProjectBusy), errors.Is(err, plan.ErrInvalidState):

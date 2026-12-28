@@ -52,6 +52,7 @@ type Engine struct {
 	mu             sync.Mutex
 	activeProjects map[string]bool
 	runningCancels map[string]context.CancelFunc
+	disposeCancels map[string]context.CancelFunc
 	shuttingDown   bool
 	wg             sync.WaitGroup
 	hooks          Hooks
@@ -101,6 +102,7 @@ func NewEngine(
 		cfg:            cfg,
 		activeProjects: make(map[string]bool),
 		runningCancels: make(map[string]context.CancelFunc),
+		disposeCancels: make(map[string]context.CancelFunc),
 	}
 }
 
@@ -111,8 +113,8 @@ func (e *Engine) IsShuttingDown() bool {
 	return e.shuttingDown
 }
 
-// Shutdown 触发优雅停机：停止接收新执行，取消所有运行中执行器，并等待落库为 halted。
-// 若等待超时，则兜底将仍处于 running 的计划直接置为 halted(shutdown)。
+// Shutdown 触发优雅停机：停止接收新执行，取消所有运行中执行器，等待执行与 Dispose
+// 回滚收尾；若等待超时，则取消仍在进行的 Dispose 回滚并兜底清理运行状态/项目锁。
 func (e *Engine) Shutdown(ctx context.Context) error {
 	e.mu.Lock()
 	e.shuttingDown = true
@@ -136,6 +138,16 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		// Dispose 回滚正常应完成后再退出；只有停机等待超时才取消已开始的处置回滚。
+		e.mu.Lock()
+		disposeCancels := make([]context.CancelFunc, 0, len(e.disposeCancels))
+		for _, cancel := range e.disposeCancels {
+			disposeCancels = append(disposeCancels, cancel)
+		}
+		e.mu.Unlock()
+		for _, cancel := range disposeCancels {
+			cancel()
+		}
 		if err := e.shutdownFallback(); err != nil {
 			log.Printf("executor forced shutdown fallback failed: %v", err)
 		}

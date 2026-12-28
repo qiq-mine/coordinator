@@ -2298,3 +2298,272 @@ func TestEngine_RecordStartupFailureDoesNotRetainDeterministicKeywordErrors(t *t
 		t.Fatalf("deterministic keyword error left %d lock(s)", locks)
 	}
 }
+
+func TestEngine_DisposeRechecksPlanStateAfterAcquiringLease(t *testing.T) {
+	cases := []struct {
+		name         string
+		newStatus    plan.PlanStatus
+		resolution   string
+		wantCodeCall int32
+	}{
+		{name: "manual resolve before lease", newStatus: plan.StatusResolved, resolution: "人工确认已上线", wantCodeCall: 0},
+		{name: "continue already succeeded before lease", newStatus: plan.StatusSucceeded, wantCodeCall: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var rollbackCalls atomic.Int32
+			eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+				switch {
+				case strings.Contains(cmd, "---VERSION---"):
+					return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+				case cmd == "echo deploy-fail":
+					return channel.ExecResult{ExitCode: 1}, nil
+				case strings.Contains(cmd, "echo rollback"):
+					rollbackCalls.Add(1)
+					return channel.ExecResult{ExitCode: 1}, nil
+				default:
+					return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+				}
+			}, PassThroughVerifier{})
+			p := makeApprovedPlan(t, ps, "plan-dispose-state-recheck-"+string(tc.newStatus), []plan.Wave{
+				{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+					Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+					Deploy:   []runbook.Step{{Name: "fail", Run: "echo deploy-fail"}},
+					Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+					Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+				}}},
+			}, nil)
+			if err := eng.Execute(context.Background(), p.ID); err == nil {
+				t.Fatal("expected setup deploy+rollback failure")
+			}
+			got, _ := ps.Get(context.Background(), p.ID)
+			if got.Status != plan.StatusFailed {
+				t.Fatalf("setup status = %s, want failed", got.Status)
+			}
+			if rollbackCalls.Load() != 1 {
+				t.Fatalf("setup rollback calls = %d, want 1", rollbackCalls.Load())
+			}
+
+			// 用另一连接持有写事务，拉宽 Dispose 首次读取与拿到租约之间的时序窗口；
+			// 期间计划状态被外部改为 resolved/succeeded。
+			var seq int
+			var dbName, dbPath string
+			if err := eng.db.QueryRow(`PRAGMA database_list`).Scan(&seq, &dbName, &dbPath); err != nil {
+				t.Fatal(err)
+			}
+			lockDB, err := store.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lockDB.Close()
+			tx, err := lockDB.BeginTx(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			if _, err := tx.ExecContext(context.Background(), `UPDATE plans SET updated_at = ? WHERE id = ?`, now, p.ID); err != nil {
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+			disposeDone := make(chan error, 1)
+			go func() { disposeDone <- eng.Dispose(context.Background(), p.ID, "rollback") }()
+			deadline := time.Now().Add(3 * time.Second)
+			for !eng.ActiveProjects()[p.Project] {
+				if time.Now().After(deadline) {
+					_ = tx.Rollback()
+					t.Fatal("Dispose did not reach lease acquisition / active registration")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			res, err := tx.ExecContext(context.Background(),
+				`UPDATE plans SET status = ?, resolution_note = ?, updated_at = ? WHERE id = ? AND status = ?`,
+				string(tc.newStatus), tc.resolution, now, p.ID, string(plan.StatusFailed))
+			if err != nil {
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				_ = tx.Rollback()
+				t.Fatalf("state change update affected %d rows, want 1", n)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-disposeDone; err == nil || !errors.Is(err, plan.ErrInvalidState) {
+				t.Fatalf("Dispose after state change = %v, want ErrInvalidState", err)
+			}
+			if got := rollbackCalls.Load(); got != 1+tc.wantCodeCall {
+				t.Fatalf("rollback command count after stale Dispose = %d, want %d (must not run rollback)", got, 1+tc.wantCodeCall)
+			}
+			got, _ = ps.Get(context.Background(), p.ID)
+			if got.Status != tc.newStatus {
+				t.Fatalf("plan status = %s, want %s", got.Status, tc.newStatus)
+			}
+			if len(eng.ActiveProjects()) != 0 {
+				t.Fatalf("rejected Dispose left activeProjects=%v", eng.ActiveProjects())
+			}
+			var locks int
+			if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = ?`, p.Project).Scan(&locks); err != nil {
+				t.Fatal(err)
+			}
+			if locks != 0 {
+				t.Fatalf("rejected Dispose left %d lock(s)", locks)
+			}
+		})
+	}
+}
+
+func TestEngine_ShutdownWaitsForDisposeRollback(t *testing.T) {
+	var blockDispose atomic.Bool
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var once sync.Once
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		switch {
+		case strings.Contains(cmd, "---VERSION---"):
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		case cmd == "echo deploy-fail":
+			return channel.ExecResult{ExitCode: 1}, nil
+		case strings.Contains(cmd, "echo rollback"):
+			if blockDispose.Load() {
+				once.Do(func() { close(rollbackStarted) })
+				<-releaseRollback
+			}
+			return channel.ExecResult{ExitCode: 0, Output: "rollback ok"}, nil
+		default:
+			return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+		}
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-dispose-shutdown-wait", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "fail", Run: "echo deploy-fail"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected setup deploy failure")
+	}
+	blockDispose.Store(true)
+	disposeDone := make(chan error, 1)
+	go func() { disposeDone <- eng.Dispose(context.Background(), p.ID, "rollback") }()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Dispose rollback did not start")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- eng.Shutdown(shutdownCtx) }()
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("Shutdown returned before Dispose rollback finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseRollback)
+	if err := <-disposeDone; err != nil {
+		t.Fatalf("Dispose rollback failed: %v", err)
+	}
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatalf("Shutdown error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Shutdown did not return after Dispose rollback finished")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusResolved {
+		t.Fatalf("plan status after Dispose completion = %s, want resolved", got.Status)
+	}
+	var runStatus, finished string
+	if err := eng.db.QueryRow(`SELECT status, finished_at FROM plan_runs WHERE plan_id = ? AND phase = 'dispose_rollback'`, p.ID).Scan(&runStatus, &finished); err != nil {
+		t.Fatal(err)
+	}
+	if runStatus != string(plan.StatusResolved) || finished == "" {
+		t.Fatalf("dispose run not finalized: status=%s finished=%q", runStatus, finished)
+	}
+	var locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks`).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 || len(eng.ActiveProjects()) != 0 {
+		t.Fatalf("Dispose after Shutdown leaked state: locks=%d active=%v", locks, eng.ActiveProjects())
+	}
+}
+
+func TestEngine_ShutdownTimeoutCancelsDisposeRollbackWithTerminalState(t *testing.T) {
+	var blockDispose atomic.Bool
+	rollbackStarted := make(chan struct{})
+	var once sync.Once
+	eng, ps, _, _ := setupTestEnv(t, func(ctx context.Context, _, cmd string) (channel.ExecResult, error) {
+		switch {
+		case strings.Contains(cmd, "---VERSION---"):
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		case cmd == "echo deploy-fail":
+			return channel.ExecResult{ExitCode: 1}, nil
+		case strings.Contains(cmd, "echo rollback"):
+			if blockDispose.Load() {
+				once.Do(func() { close(rollbackStarted) })
+				<-ctx.Done()
+				return channel.ExecResult{ExitCode: -1, TimedOut: true}, ctx.Err()
+			}
+			return channel.ExecResult{ExitCode: 0, Output: "rollback ok"}, nil
+		default:
+			return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+		}
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-dispose-shutdown-cancel", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "fail", Run: "echo deploy-fail"}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, nil)
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected setup deploy failure")
+	}
+	blockDispose.Store(true)
+	disposeDone := make(chan error, 1)
+	go func() { disposeDone <- eng.Dispose(context.Background(), p.ID, "rollback") }()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Dispose rollback did not start")
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := eng.Shutdown(shutdownCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown error = %v, want DeadlineExceeded", err)
+	}
+	select {
+	case err := <-disposeDone:
+		if err == nil {
+			t.Fatal("canceled Dispose rollback should return an error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Dispose rollback did not stop after shutdown timeout cancellation")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("canceled Dispose plan status = %s, want failed terminal state", got.Status)
+	}
+	var runStatus, finished string
+	if err := eng.db.QueryRow(`SELECT status, finished_at FROM plan_runs WHERE plan_id = ? AND phase = 'dispose_rollback'`, p.ID).Scan(&runStatus, &finished); err != nil {
+		t.Fatal(err)
+	}
+	if runStatus != string(plan.StatusFailed) || finished == "" {
+		t.Fatalf("canceled dispose run not finalized: status=%s finished=%q", runStatus, finished)
+	}
+	var locks int
+	if err := eng.db.QueryRow(`SELECT COUNT(1) FROM project_locks`).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 || len(eng.ActiveProjects()) != 0 {
+		t.Fatalf("canceled Dispose left state: locks=%d active=%v", locks, eng.ActiveProjects())
+	}
+}

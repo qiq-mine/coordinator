@@ -81,6 +81,7 @@ type StepRecord struct {
 	StepName      string    `json:"stepName"`
 	Command       string    `json:"command"`
 	DeployStarted bool      `json:"deployStarted"`
+	Irreversible  bool      `json:"irreversible,omitempty"`
 	Status        string    `json:"status"`
 	ExitCode      int       `json:"exitCode"`
 	TimedOut      bool      `json:"timedOut"`

@@ -139,6 +139,13 @@ CREATE TABLE IF NOT EXISTS project_locks (
 );
 `,
 	},
+	{
+		version: 4,
+		name:    "add_step_irreversible_marker",
+		sql: `
+ALTER TABLE run_steps ADD COLUMN irreversible INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 // Migrate 按版本号顺序执行未应用的 SQLite 迁移。

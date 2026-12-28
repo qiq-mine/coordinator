@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -359,7 +360,7 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	// 4. 逐波次、波次内逐台执行
 	for _, wave := range p.Waves {
 		var deployStartedTargets []plan.TargetSnapshot
-		executedIrreversible := make(map[string]bool)
+		executedIrreversible := make(map[string]map[string]bool)
 
 		for _, target := range wave.Targets {
 			// 严格使用批准时锁定的目标快照构造通道，不再查询可能已变化的实时清单。
@@ -373,7 +374,7 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 
 			// Precheck
 			for _, st := range target.Precheck {
-				if err := e.runStep(watchCtx, ch, runID, p, wave.Index, target.Server, "precheck", st, false); err != nil {
+				if err := e.runStep(watchCtx, ch, runID, p, wave.Index, target.Server, "precheck", st, false, nil); err != nil {
 					e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "precheck", err.Error(), start)
 					return err
 				}
@@ -395,12 +396,9 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 
 			// Deploy
 			for _, st := range target.Deploy {
-				if err := e.runStep(watchCtx, ch, runID, p, wave.Index, target.Server, "deploy", st, true); err != nil {
+				if err := e.runStep(watchCtx, ch, runID, p, wave.Index, target.Server, "deploy", st, true, executedIrreversible); err != nil {
 					e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "deploy", err.Error(), start)
 					return err
-				}
-				if st.Irreversible {
-					executedIrreversible[st.Name] = true
 				}
 			}
 
@@ -587,8 +585,10 @@ func (e *Engine) runStep(
 	server, phase string,
 	st runbook.Step,
 	deployStarted bool,
+	executedIrreversible map[string]map[string]bool,
 ) error {
-	e.recordStep(context.Background(), StepRecord{
+	isIrr := phase == "deploy" && st.Irreversible
+	startRec := StepRecord{
 		RunID:         runID,
 		PlanID:        p.ID,
 		WaveIndex:     waveIdx,
@@ -597,8 +597,19 @@ func (e *Engine) runStep(
 		StepName:      st.Name,
 		Command:       st.Run,
 		DeployStarted: deployStarted,
+		Irreversible:  isIrr,
 		Status:        "started",
-	})
+	}
+	if err := e.recordStep(context.Background(), startRec); err != nil && isIrr {
+		return fmt.Errorf("不可逆步骤 %q 标记落库失败，拒绝执行: %w", st.Name, err)
+	}
+	// 进入不可逆步骤之前先落库并在内存登记，步骤失败/超时/进程中断都视为已不可自动回滚。
+	if isIrr && executedIrreversible != nil {
+		if executedIrreversible[server] == nil {
+			executedIrreversible[server] = make(map[string]bool)
+		}
+		executedIrreversible[server][st.Name] = true
+	}
 	e.publishStep(p, runID, waveIdx, server, phase, st.Name, "started", 0, "", "")
 
 	res, err := e.execStepRaw(ctx, ch, st)
@@ -630,6 +641,7 @@ func (e *Engine) runStep(
 		StepName:      st.Name,
 		Command:       st.Run,
 		DeployStarted: deployStarted,
+		Irreversible:  isIrr,
 		Status:        status,
 		ExitCode:      res.ExitCode,
 		TimedOut:      res.TimedOut,
@@ -654,7 +666,7 @@ func (e *Engine) haltAndRollback(
 	p *plan.Plan,
 	waveIdx int,
 	deployStartedTargets []plan.TargetSnapshot,
-	executedIrreversible map[string]bool,
+	executedIrreversible map[string]map[string]bool,
 	phase, reason string,
 	start time.Time,
 ) {
@@ -666,25 +678,19 @@ func (e *Engine) haltAndRollback(
 	rbCtx, rbCancel := context.WithTimeout(context.Background(), e.cfg.RollbackTimeout)
 	defer rbCancel()
 
-	// 若已执行过不可逆步骤，在原因与事件中明确携带计划写明的失败处理方式。
-	if len(executedIrreversible) > 0 {
-		var notes []string
-		for _, ir := range p.Irreversible {
-			if executedIrreversible[ir.Step] {
-				notes = append(notes, fmt.Sprintf("%s: %s", ir.Step, ir.FailureHandling))
-			}
-		}
-		if len(notes) > 0 {
-			reason = reason + " | 已执行不可逆步骤，请按失败处理人工处置: " + strings.Join(notes, "; ")
-		}
-	}
-
 	rollbackFailed := false
 	var rbErrors []string
+	var manualNotes []string
 
 	// 逆序回滚当前波次中 deploy_started=true 的机器；同样只使用锁定快照连接，不受实时清单变化影响。
+	// 已进入声明不可逆步骤的目标严格排除在自动回滚之外，只给出计划写明的人工处置指引。
 	for i := len(deployStartedTargets) - 1; i >= 0; i-- {
 		target := deployStartedTargets[i]
+		if steps := executedIrreversible[target.Server]; len(steps) > 0 {
+			notes := manualHandlingNotes(p, target.Server, steps)
+			manualNotes = append(manualNotes, fmt.Sprintf("%s: %s", target.Server, strings.Join(notes, "; ")))
+			continue
+		}
 		srv := serverFromSnapshot(target)
 		ch, err := e.channels.ForServer(srv)
 		if err != nil {
@@ -693,12 +699,15 @@ func (e *Engine) haltAndRollback(
 			continue
 		}
 		for _, st := range target.Rollback {
-			if err := e.runStep(rbCtx, ch, runID, p, waveIdx, target.Server, "rollback", st, true); err != nil {
+			if err := e.runStep(rbCtx, ch, runID, p, waveIdx, target.Server, "rollback", st, true, nil); err != nil {
 				rollbackFailed = true
 				rbErrors = append(rbErrors, target.Server+": "+err.Error())
 				break
 			}
 		}
+	}
+	if len(manualNotes) > 0 {
+		reason = reason + " | 已进入不可逆步骤，跳过自动回滚并需人工处置: " + strings.Join(manualNotes, " | ")
 	}
 
 	if rollbackFailed {
@@ -713,6 +722,36 @@ func (e *Engine) haltAndRollback(
 	if e.hooks.OnHalted != nil {
 		e.hooks.OnHalted(context.Background(), p, phase, reason)
 	}
+}
+
+func manualHandlingNotes(p *plan.Plan, server string, steps map[string]bool) []string {
+	var notes []string
+	covered := make(map[string]bool)
+	for _, ir := range p.Irreversible {
+		if !steps[ir.Step] {
+			continue
+		}
+		if ir.Server != "" && ir.Server != server {
+			continue
+		}
+		covered[ir.Step] = true
+		handling := strings.TrimSpace(ir.FailureHandling)
+		if handling == "" {
+			handling = "未写明失败处理方式，请立即人工处置"
+		}
+		notes = append(notes, fmt.Sprintf("%s: %s", ir.Step, handling))
+	}
+	var missing []string
+	for step := range steps {
+		if !covered[step] {
+			missing = append(missing, step)
+		}
+	}
+	sort.Strings(missing)
+	for _, step := range missing {
+		notes = append(notes, fmt.Sprintf("%s: 不可逆步骤无自动回滚，请人工处置", step))
+	}
+	return notes
 }
 
 func (e *Engine) finishRun(ctx context.Context, runID string, p *plan.Plan, status plan.PlanStatus, phase, errMsg string, start time.Time) {
@@ -742,7 +781,7 @@ func (e *Engine) finishRun(ctx context.Context, runID string, p *plan.Plan, stat
 	}
 }
 
-func (e *Engine) recordStep(ctx context.Context, r StepRecord) {
+func (e *Engine) recordStep(ctx context.Context, r StepRecord) error {
 	if r.CreatedAt.IsZero() {
 		r.CreatedAt = time.Now().UTC()
 	}
@@ -754,13 +793,18 @@ func (e *Engine) recordStep(ctx context.Context, r StepRecord) {
 	if r.TimedOut {
 		to = 1
 	}
-	_, _ = e.db.ExecContext(ctx, `
-INSERT INTO run_steps(run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, status, exit_code, timed_out, output, verdict, verdict_reason, duration_ms, created_at)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	irr := 0
+	if r.Irreversible {
+		irr = 1
+	}
+	_, err := e.db.ExecContext(ctx, `
+INSERT INTO run_steps(run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, irreversible, status, exit_code, timed_out, output, verdict, verdict_reason, duration_ms, created_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.RunID, r.PlanID, r.WaveIndex, r.Server, r.Phase, r.StepName, r.Command,
-		ds, r.Status, r.ExitCode, to, r.Output, r.Verdict, r.VerdictReason, r.DurationMs,
+		ds, irr, r.Status, r.ExitCode, to, r.Output, r.Verdict, r.VerdictReason, r.DurationMs,
 		r.CreatedAt.Format(time.RFC3339Nano),
 	)
+	return err
 }
 
 func (e *Engine) publishStep(p *plan.Plan, runID string, waveIdx int, server, phase, stepName, status string, exitCode int, output, msg string) {
@@ -826,7 +870,7 @@ FROM plan_runs WHERE plan_id = ? ORDER BY started_at DESC`, planID)
 // ListSteps 查询某次执行的全部步骤日志。
 func (e *Engine) ListSteps(ctx context.Context, runID string) ([]StepRecord, error) {
 	rows, err := e.db.QueryContext(ctx, `
-SELECT id, run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, status, exit_code, timed_out, output, verdict, verdict_reason, duration_ms, created_at
+SELECT id, run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, irreversible, status, exit_code, timed_out, output, verdict, verdict_reason, duration_ms, created_at
 FROM run_steps WHERE run_id = ? ORDER BY id ASC`, runID)
 	if err != nil {
 		return nil, err
@@ -835,12 +879,13 @@ FROM run_steps WHERE run_id = ? ORDER BY id ASC`, runID)
 	var out []StepRecord
 	for rows.Next() {
 		var r StepRecord
-		var ds, to int
+		var ds, irr, to int
 		var created string
-		if err := rows.Scan(&r.ID, &r.RunID, &r.PlanID, &r.WaveIndex, &r.Server, &r.Phase, &r.StepName, &r.Command, &ds, &r.Status, &r.ExitCode, &to, &r.Output, &r.Verdict, &r.VerdictReason, &r.DurationMs, &created); err != nil {
+		if err := rows.Scan(&r.ID, &r.RunID, &r.PlanID, &r.WaveIndex, &r.Server, &r.Phase, &r.StepName, &r.Command, &ds, &irr, &r.Status, &r.ExitCode, &to, &r.Output, &r.Verdict, &r.VerdictReason, &r.DurationMs, &created); err != nil {
 			return nil, err
 		}
 		r.DeployStarted = ds != 0
+		r.Irreversible = irr != 0
 		r.TimedOut = to != 0
 		r.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 		out = append(out, r)

@@ -1220,3 +1220,235 @@ func TestEngine_ExecuteAdoptsApprovalReservationAndReleases(t *testing.T) {
 		t.Fatalf("reservation lock left behind after execution: %d", locks)
 	}
 }
+
+func TestEngine_IrreversibleStepPersistsMarkerBeforeRunAndSkipsRollback(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var rollbackRan bool
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if cmd == "migrate-schema" {
+			close(started)
+			<-release
+			return channel.ExecResult{ExitCode: 1}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			rollbackRan = true
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-irrev-persist", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy: []runbook.Step{
+				{Name: "prep", Run: "echo deploy"},
+				{Name: "migrate", Run: "migrate-schema", Irreversible: true},
+			},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, []plan.Irreversible{{Step: "migrate", Server: "gz-1", FailureHandling: "人工从备份恢复数据库并核对迁移版本"}})
+
+	var haltReason string
+	eng.SetHooks(Hooks{OnHalted: func(_ context.Context, _ *plan.Plan, _, reason string) {
+		haltReason = reason
+	}})
+
+	done := make(chan error, 1)
+	go func() { done <- eng.Execute(context.Background(), p.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("irreversible step did not start")
+	}
+
+	// 命令尚未返回/失败前，数据库里必须已经有 irreversible=1 的 started 标记。
+	runs, err := eng.ListRuns(context.Background(), p.ID)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("expected run record, err=%v runs=%v", err, runs)
+	}
+	steps, err := eng.ListSteps(context.Background(), runs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMarker := false
+	for _, st := range steps {
+		if st.StepName == "migrate" && st.Irreversible && st.Status == "started" {
+			foundMarker = true
+			break
+		}
+	}
+	if !foundMarker {
+		t.Fatalf("irreversible marker must be persisted before step execution, got steps=%+v", steps)
+	}
+
+	close(release)
+	if err := <-done; err == nil {
+		t.Fatal("expected irreversible step failure")
+	}
+	if rollbackRan {
+		t.Fatal("target with executed irreversible step must be excluded from automatic rollback")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("status = %s, want halted with manual handling required", got.Status)
+	}
+	if !strings.Contains(haltReason, "人工从备份恢复数据库") || !strings.Contains(haltReason, "不可逆") {
+		t.Fatalf("halt reason missing explicit manual handling guidance: %q", haltReason)
+	}
+}
+
+func TestEngine_NormalFailureBeforeIrreversibleStepStillRollsBack(t *testing.T) {
+	var rollbackRan bool
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if cmd == "echo fail-before-irreversible" {
+			return channel.ExecResult{ExitCode: 1}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			rollbackRan = true
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-irrev-not-entered", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy: []runbook.Step{
+				{Name: "prep", Run: "echo fail-before-irreversible"},
+				{Name: "migrate", Run: "migrate-schema", Irreversible: true},
+			},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, []plan.Irreversible{{Step: "migrate", Server: "gz-1", FailureHandling: "人工处理"}})
+
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected failure before irreversible step")
+	}
+	if !rollbackRan {
+		t.Fatal("rollback must run when irreversible step was never entered")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("status = %s, want halted", got.Status)
+	}
+}
+
+func TestEngine_RollbackExcludesOnlyIrreversibleTargets(t *testing.T) {
+	var mu sync.Mutex
+	rollbackServers := map[string]bool{}
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, server, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if cmd == "migrate-schema" {
+			return channel.ExecResult{ExitCode: 0}, nil
+		}
+		if cmd == "fail-prod" {
+			return channel.ExecResult{ExitCode: 1}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			mu.Lock()
+			rollbackServers[server] = true
+			mu.Unlock()
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+
+	p := makeApprovedPlan(t, ps, "plan-irrev-multi", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{
+			{
+				Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+				Deploy: []runbook.Step{
+					{Name: "migrate", Run: "migrate-schema", Irreversible: true},
+				},
+				Verify:   []runbook.Step{{Name: "v1", Run: "echo verify"}},
+				Rollback: []runbook.Step{{Name: "r1", Run: "echo rollback"}},
+			},
+			{
+				Server: "gz-2", OS: "linux", Dir: "/srv/portal",
+				Deploy: []runbook.Step{
+					{Name: "d2", Run: "fail-prod"},
+				},
+				Verify:   []runbook.Step{{Name: "v2", Run: "echo verify"}},
+				Rollback: []runbook.Step{{Name: "r2", Run: "echo rollback"}},
+			},
+		}},
+	}, []plan.Irreversible{{Step: "migrate", Server: "gz-1", FailureHandling: "人工修复灰度数据库"}})
+
+	var haltReason string
+	eng.SetHooks(Hooks{OnHalted: func(_ context.Context, _ *plan.Plan, _, reason string) {
+		haltReason = reason
+	}})
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected prod deploy failure")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if rollbackServers["gz-1"] {
+		t.Fatal("irreversible target gz-1 must NOT be auto-rolled back")
+	}
+	if !rollbackServers["gz-2"] {
+		t.Fatal("normal target gz-2 in failing wave must still be rolled back")
+	}
+	if !strings.Contains(haltReason, "人工修复灰度数据库") {
+		t.Fatalf("halt reason missing gz-1 manual guidance: %q", haltReason)
+	}
+}
+
+func TestEngine_DisposeRollbackRejectsIrreversibleTarget(t *testing.T) {
+	var rollbackRan bool
+	eng, ps, _, _ := setupTestEnv(t, func(_ context.Context, _, cmd string) (channel.ExecResult, error) {
+		if strings.Contains(cmd, "---VERSION---") {
+			return channel.ExecResult{Output: probeHealthyOut("v1.2.2"), ExitCode: 0}, nil
+		}
+		if strings.Contains(cmd, "echo rollback") {
+			rollbackRan = true
+		}
+		return channel.ExecResult{ExitCode: 0}, nil
+	}, PassThroughVerifier{})
+	p := makeApprovedPlan(t, ps, "plan-dispose-irrev", []plan.Wave{
+		{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "migrate", Run: "migrate-schema", Irreversible: true}},
+			Verify:   []runbook.Step{{Name: "v", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "r", Run: "echo rollback"}},
+		}}},
+	}, []plan.Irreversible{{Step: "migrate", Server: "gz-1", FailureHandling: "人工恢复数据"}})
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	releasePlanLock(t, eng, p.ID)
+	if _, err := eng.db.ExecContext(context.Background(), `
+INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
+VALUES(?, ?, ?, ?, ?, ?)`,
+		"run-dispose-irrev", p.ID, p.Project, string(plan.StatusHalted), "deploy", time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.db.ExecContext(context.Background(), `
+INSERT INTO run_steps(run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, irreversible, status, created_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"run-dispose-irrev", p.ID, 0, "gz-1", "deploy", "migrate", "migrate-schema", 1, 1, "started", time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	err := eng.Dispose(context.Background(), p.ID, "rollback")
+	if err == nil || !strings.Contains(err.Error(), "人工恢复数据") {
+		t.Fatalf("dispose rollback must reject irreversible target with guidance, got %v", err)
+	}
+	if rollbackRan {
+		t.Fatal("dispose rollback must not execute rollback steps for irreversible target")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("status after rejected dispose rollback = %s, want failed", got.Status)
+	}
+}

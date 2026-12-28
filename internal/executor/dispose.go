@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/qiq-mine/coordinator/internal/plan"
@@ -56,6 +57,28 @@ func (e *Engine) disposeRollback(ctx context.Context, p *plan.Plan) error {
 			}
 		}
 	}
+	irreversibleByServer := map[string]map[string]bool{}
+	irrRows, err := e.db.QueryContext(ctx,
+		`SELECT server, step_name FROM run_steps WHERE plan_id = ? AND irreversible = 1`, p.ID)
+	if err != nil {
+		return err
+	}
+	for irrRows.Next() {
+		var server, stepName string
+		if err := irrRows.Scan(&server, &stepName); err != nil {
+			_ = irrRows.Close()
+			return err
+		}
+		if irreversibleByServer[server] == nil {
+			irreversibleByServer[server] = make(map[string]bool)
+		}
+		irreversibleByServer[server][stepName] = true
+	}
+	if err := irrRows.Err(); err != nil {
+		_ = irrRows.Close()
+		return err
+	}
+	_ = irrRows.Close()
 	runID := "dispose-" + p.ID
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	_, _ = e.db.ExecContext(ctx, `
@@ -72,6 +95,11 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 			if len(started) > 0 && !started[target.Server] {
 				continue
 			}
+			if steps := irreversibleByServer[target.Server]; len(steps) > 0 {
+				notes := manualHandlingNotes(p, target.Server, steps)
+				errs = append(errs, fmt.Sprintf("%s: 已进入不可逆步骤，禁止自动回滚，请人工处置: %s", target.Server, strings.Join(notes, "; ")))
+				continue
+			}
 			srv := serverFromSnapshot(target)
 			ch, err := e.channels.ForServer(srv)
 			if err != nil {
@@ -79,7 +107,7 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 				continue
 			}
 			for _, st := range target.Rollback {
-				if err := e.runStep(rbCtx, ch, runID, p, wave.Index, target.Server, "rollback", st, true); err != nil {
+				if err := e.runStep(rbCtx, ch, runID, p, wave.Index, target.Server, "rollback", st, true, nil); err != nil {
 					errs = append(errs, target.Server+": "+err.Error())
 					break
 				}

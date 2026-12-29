@@ -307,12 +307,42 @@ func (s *Store) ResumeHalted(ctx context.Context, planID string) error {
 }
 
 // ResolveFailed 对回滚也失败的计划执行人工闭环并记录备注（需认证）。
+// 同一事务内检查该计划是否仍持有 project_locks：正常 failed 计划无锁，有锁说明
+// Dispose 回滚租约正在运行，此时必须拒绝并把项目置 busy，不修改计划状态。
 func (s *Store) ResolveFailed(ctx context.Context, planID, note string) error {
 	if _, err := auth.RequireAuthenticated(ctx); err != nil {
 		return err
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var project string
+	err = tx.QueryRowContext(ctx,
+		`SELECT project FROM plans WHERE id = ? AND status = ?`,
+		planID, string(StatusFailed),
+	).Scan(&project)
+	if err == sql.ErrNoRows {
+		return ErrInvalidState
+	}
+	if err != nil {
+		return err
+	}
+	var lockPlanID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT plan_id FROM project_locks WHERE plan_id = ? LIMIT 1`, planID,
+	).Scan(&lockPlanID)
+	if err == nil {
+		return fmt.Errorf("%w: %s (plan %s dispose rollback in progress)", ErrProjectBusy, project, planID)
+	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.ExecContext(ctx,
+	res, err := tx.ExecContext(ctx,
 		`UPDATE plans SET status = ?, resolution_note = ?, updated_at = ? WHERE id = ? AND status = ?`,
 		string(StatusResolved), note, now, planID, string(StatusFailed),
 	)
@@ -320,10 +350,10 @@ func (s *Store) ResolveFailed(ctx context.Context, planID, note string) error {
 		return err
 	}
 	n, _ := res.RowsAffected()
-	if n == 0 {
+	if n != 1 {
 		return ErrInvalidState
 	}
-	return nil
+	return tx.Commit()
 }
 
 // SetStatusUnsafe 供执行器内部在已持锁前提下更新状态（如 approved->running->succeeded/halted/failed）。

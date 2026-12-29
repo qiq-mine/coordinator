@@ -509,7 +509,11 @@ func (s *Server) handleResolvePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if err := s.plans.ResolveFailed(r.Context(), id, body.Note); err != nil {
-		s.writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		msg := err.Error()
+		if errors.Is(err, plan.ErrProjectBusy) {
+			msg = "项目正忙（Dispose 回滚进行中），请等待回滚结束后再人工闭环"
+		}
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": s.scrubber.Scrub(msg)})
 		return
 	}
 	p, _ := s.plans.Get(r.Context(), id)

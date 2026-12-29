@@ -289,6 +289,10 @@ func TestStore_ApproveConcurrencyAndTransitions(t *testing.T) {
 	_ = ps.ApprovePlan(authCtx, p2.ID, p2.Hash)
 	_ = ps.SetStatus(ctx, p2.ID, []PlanStatus{StatusApproved}, StatusRunning)
 	_ = ps.SetStatus(ctx, p2.ID, []PlanStatus{StatusRunning}, StatusFailed)
+	// 正常执行失败路径已由执行器释放项目锁；无处置在跑时 Resolve 行为不变。
+	if _, err := db.ExecContext(ctx, `DELETE FROM project_locks WHERE plan_id = ?`, p2.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := ps.ResolveFailed(authCtx, p2.ID, "手动切回并恢复"); err != nil {
 		t.Fatalf("ResolveFailed failed: %v", err)
 	}

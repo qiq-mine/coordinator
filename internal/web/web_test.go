@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -1159,5 +1160,142 @@ func TestStartApprovedPlan_ManualEndpointRecoversRetainedReservation(t *testing.
 	}
 	if locks != 0 {
 		t.Fatalf("manual start left %d project lock(s)", locks)
+	}
+}
+
+type funcExecChannel struct {
+	fn func(ctx context.Context, cmd string) (channel.ExecResult, error)
+}
+
+func (c *funcExecChannel) Exec(ctx context.Context, cmd string, _ time.Duration) (channel.ExecResult, error) {
+	return c.fn(ctx, cmd)
+}
+
+type singleChannelProvider struct{ ch channel.Channel }
+
+func (p singleChannelProvider) ForServer(inventory.Server) (channel.Channel, error) { return p.ch, nil }
+
+func TestResolvePlan_RejectedWhileDisposeRollbackInProgress(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "resolve-dispose.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	var phase atomic.Int32
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var startOnce sync.Once
+	ch := &funcExecChannel{fn: func(_ context.Context, cmd string) (channel.ExecResult, error) {
+		switch {
+		case strings.Contains(cmd, "echo deploy-fail"):
+			return channel.ExecResult{ExitCode: 1}, nil
+		case strings.Contains(cmd, "echo rollback-step"):
+			if phase.Load() == 1 {
+				startOnce.Do(func() { close(rollbackStarted) })
+				<-releaseRollback
+			}
+			return channel.ExecResult{ExitCode: 1}, nil
+		default:
+			return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+		}
+	}}
+	eng := executor.NewEngine(db, ps, nil, singleChannelProvider{ch: ch}, nil, nil,
+		executor.PassThroughVerifier{}, redact.NewScrubber(), executor.NewEventBus(), executor.Config{
+			StepDefaultTimeout:   2 * time.Second,
+			MinWatchdogThreshold: time.Second,
+			RollbackTimeout:      3 * time.Second,
+		})
+	p := &plan.Plan{
+		ID: "plan-resolve-dispose", Project: "portal", Ref: "v1", Version: "v1",
+		Waves: []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "deploy", Run: "echo deploy-fail"}},
+			Verify:   []runbook.Step{{Name: "verify", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "rollback", Run: "echo rollback-step"}},
+		}}}},
+	}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.10", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	// 真实执行失败（自动回滚也失败）进入 failed，执行器释放项目锁。
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected setup deploy/rollback failure")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("setup status = %s, want failed", got.Status)
+	}
+	var locks int
+	if err := db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("setup failed plan left %d lock(s)", locks)
+	}
+
+	phase.Store(1)
+	disposeDone := make(chan error, 1)
+	go func() { disposeDone <- eng.Dispose(context.Background(), p.ID, "rollback") }()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Dispose rollback did not start")
+	}
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Plans:         ps,
+		Executor:      eng,
+	})
+	resolveReq := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/plans/"+p.ID+"/resolve", bytes.NewReader([]byte(`{"note":"人工确认恢复"}`)))
+		req.RemoteAddr = "10.0.0.10:5555"
+		req.Header.Set("Authorization", "Bearer secret-operator-token")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	rec := resolveReq()
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("resolve during Dispose rollback = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Dispose") && !strings.Contains(rec.Body.String(), "busy") && !strings.Contains(rec.Body.String(), "项目正忙") {
+		t.Fatalf("resolve busy body should explain Dispose rollback: %s", rec.Body.String())
+	}
+	got, _ = ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("rejected resolve changed status to %s, want failed", got.Status)
+	}
+	if err := db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 1 {
+		t.Fatalf("Dispose rollback lock count = %d, want 1", locks)
+	}
+
+	close(releaseRollback)
+	if err := <-disposeDone; err == nil {
+		t.Fatal("expected Dispose rollback command failure")
+	}
+	// Dispose 失败结束后锁已释放，人工闭环恢复正常。
+	rec = resolveReq()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resolve after Dispose rollback = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	got, _ = ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusResolved {
+		t.Fatalf("status after resolve = %s, want resolved", got.Status)
 	}
 }

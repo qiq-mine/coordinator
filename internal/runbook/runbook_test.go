@@ -86,6 +86,20 @@ func TestParse_GoldenSamplesAndIrreversible(t *testing.T) {
 	}
 }
 
+func TestParse_AcceptsScalarOSWithTopLevelSteps(t *testing.T) {
+	md := "# scalar os\n```yaml coordinator-runbook\nos: linux\ndeploy:\n  - name: d\n    run: echo deploy {{version}}\nverify:\n  - name: v\n    run: echo ok\nrollback:\n  - name: r\n    run: echo rollback\n```\n"
+	doc, err := Parse(md, "linux")
+	if err != nil {
+		t.Fatalf("Parse scalar os failed: %v", err)
+	}
+	if len(doc.Spec.Deploy) != 1 {
+		t.Fatalf("deploy steps = %d, want 1", len(doc.Spec.Deploy))
+	}
+	if _, err := Parse(md, "windows"); err == nil {
+		t.Fatal("windows parse should fail when scalar os is linux")
+	}
+}
+
 func TestRenderSpec_InjectionRejected(t *testing.T) {
 	cases := []struct {
 		name   string

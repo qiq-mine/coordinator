@@ -13,11 +13,33 @@ import (
 var reRunbookBlock = regexp.MustCompile("(?s)```yaml\\s+coordinator-runbook\\s*\\n(.*?)```")
 
 type rawEnvelope struct {
-	OS       map[string]Spec `yaml:"os"`
-	Precheck []Step          `yaml:"precheck"`
-	Deploy   []Step          `yaml:"deploy"`
-	Verify   []Step          `yaml:"verify"`
-	Rollback []Step          `yaml:"rollback"`
+	OS       osSections `yaml:"os"`
+	Precheck []Step     `yaml:"precheck"`
+	Deploy   []Step     `yaml:"deploy"`
+	Verify   []Step     `yaml:"verify"`
+	Rollback []Step     `yaml:"rollback"`
+}
+
+// osSections 接受标准写法 `os: { linux: ... }`，也接受模型常见误写 `os: linux`。
+type osSections struct {
+	byName map[string]Spec
+	single string
+}
+
+func (o *osSections) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil || value.Kind == 0 {
+		return nil
+	}
+	switch value.Kind {
+	case yaml.ScalarNode:
+		o.single = strings.TrimSpace(value.Value)
+		return nil
+	case yaml.MappingNode:
+		o.byName = map[string]Spec{}
+		return value.Decode(&o.byName)
+	default:
+		return fmt.Errorf("os must be a mapping or OS name string")
+	}
 }
 
 // Parse 从部署手册 Markdown 中提取指定 OS 的步骤规格并校验必填区块。
@@ -38,13 +60,16 @@ func Parse(markdown, osName string) (*Document, error) {
 	}
 
 	var spec Spec
-	if len(env.OS) > 0 {
-		s, ok := env.OS[osName]
+	if len(env.OS.byName) > 0 {
+		s, ok := env.OS.byName[osName]
 		if !ok {
 			return nil, fmt.Errorf("runbook has no section for os %q", osName)
 		}
 		spec = s
 	} else {
+		if env.OS.single != "" && env.OS.single != osName {
+			return nil, fmt.Errorf("runbook has no section for os %q", osName)
+		}
 		spec = Spec{
 			Precheck: env.Precheck,
 			Deploy:   env.Deploy,

@@ -123,6 +123,11 @@ func BuildFromIntent(
 			var err error
 			if strings.TrimSpace(intent.RunbookDraft) != "" {
 				doc, err = runbook.Parse(intent.RunbookDraft, cell.Server.OS)
+				if err != nil && rbStore != nil {
+					if loaded, loadErr := rbStore.Load(intent.Project, cell.Server.OS); loadErr == nil {
+						doc, err = loaded, nil
+					}
+				}
 				if err != nil {
 					return nil, fmt.Errorf("parse runbookDraft for %s (%s): %w", intent.Project, cell.Server.OS, err)
 				}

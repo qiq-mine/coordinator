@@ -349,3 +349,54 @@ func TestLintSafety_RejectsVariableAndShellInterpreterBypasses(t *testing.T) {
 		t.Fatalf("existing broad subdir deletion policy must remain blocked, got %+v", issues)
 	}
 }
+
+func TestLintSafety_RejectsPowerShellColonPrefixAndAssignmentSpacingVariants(t *testing.T) {
+	windowsDir := `C:\srv\portal`
+	cases := []struct {
+		name string
+		run  string
+	}{
+		{name: "literalpath colon variable", run: `$d = "{{dir}}"; Remove-Item -Recurse -LiteralPath:$d`},
+		{name: "path colon variable", run: `$d = "{{dir}}"; Remove-Item -Recurse -Path:$d`},
+		{name: "literalpath prefix Lit", run: `Remove-Item -Recurse -Lit:{{dir}}`},
+		{name: "path prefix Pa", run: `Remove-Item -Recurse -Pa:{{dir}}`},
+		{name: "literalpath prefix Liter", run: `Remove-Item -Recurse -Liter:{{dir}}`},
+		{name: "path prefix Pat", run: `Remove-Item -Recurse -Pat:{{dir}}`},
+		{name: "assignment equal space before value", run: `$d= "{{dir}}"; Remove-Item -Recurse $d`},
+		{name: "assignment equal attached value with leading space", run: `$d ="{{dir}}"; Remove-Item -Recurse $d`},
+		{name: "assignment spaced equals", run: `$d = "{{dir}}"; Remove-Item -Recurse $d`},
+		{name: "assignment literalpath variable compact", run: `$d="{{dir}}"; Remove-Item -Recurse -Lit:$d`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := Spec{
+				Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+				Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+				Rollback: []Step{{Name: "wipe", Run: tc.run}},
+			}
+			if issues := LintSafetyWithDir(spec, "windows", windowsDir); !HasErrors(issues) {
+				t.Fatalf("expected dangerous rollback rejected: %q, got %+v", tc.run, issues)
+			}
+		})
+	}
+	// 合法回滚仍放行。
+	for _, run := range []string{"ln -sfn releases/v1 current", "systemctl restart portal", "rm -f current.new"} {
+		spec := Spec{
+			Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+			Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+			Rollback: []Step{{Name: "restore", Run: run}},
+		}
+		if issues := LintSafetyWithDir(spec, "windows", windowsDir); HasErrors(issues) {
+			t.Fatalf("safe rollback %q should be allowed, got %+v", run, issues)
+		}
+	}
+	// 既有子目录缓存清理拦截口径维持不变。
+	cacheSpec := Spec{
+		Deploy:   []Step{{Name: "deploy", Run: "ln -sfn releases/v1 current"}},
+		Verify:   []Step{{Name: "verify", Run: "echo ok"}},
+		Rollback: []Step{{Name: "wipe", Run: "Remove-Item -Recurse C:\\srv\\portal\\tmp-cache"}},
+	}
+	if issues := LintSafetyWithDir(cacheSpec, "windows", windowsDir); !HasErrors(issues) {
+		t.Fatalf("existing broad subdir deletion policy must remain blocked, got %+v", issues)
+	}
+}

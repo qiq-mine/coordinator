@@ -189,19 +189,36 @@ func linuxCommandName(tok string) string {
 func updateDangerousAssignments(tokens []string, dir string, vars map[string]bool) {
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
-		// POSIX / PowerShell 紧凑写法：NAME=value、$name=value。
+		// POSIX / PowerShell 紧凑写法：NAME=value、$name=value；
+		// 等号与值之间允许被 shellSegments 拆到下一 token：$d= "{{dir}}"。
 		if eq := strings.IndexByte(tok, '='); eq > 0 {
-			name, ok := shellAssignmentName(tok[:eq])
-			rhs := strings.Trim(tok[eq+1:], `"'`)
-			if ok && targetOrVariableDangerous(rhs, dir, vars) {
-				vars[name] = true
+			if name, ok := shellAssignmentName(tok[:eq]); ok {
+				rhs := strings.Trim(tok[eq+1:], `"'`)
+				if rhs == "" && i+1 < len(tokens) {
+					rhs = strings.Trim(tokens[i+1], `"'`)
+				}
+				if targetOrVariableDangerous(rhs, dir, vars) {
+					vars[name] = true
+				}
 			}
 		}
-		// PowerShell 空格写法：$name = value。
-		if strings.HasPrefix(tok, "$") && i+2 < len(tokens) && tokens[i+1] == "=" {
-			name, ok := shellAssignmentName(tok)
-			if ok && targetOrVariableDangerous(tokens[i+2], dir, vars) {
-				vars[name] = true
+		// PowerShell 空格变体：$name = value、$name =value、$name= value。
+		if strings.HasPrefix(tok, "$") {
+			if name, ok := shellAssignmentName(tok); ok && i+1 < len(tokens) {
+				switch {
+				case tokens[i+1] == "=" && i+2 < len(tokens):
+					if targetOrVariableDangerous(strings.Trim(tokens[i+2], `"'`), dir, vars) {
+						vars[name] = true
+					}
+				case strings.HasPrefix(tokens[i+1], "="):
+					rhs := strings.Trim(strings.TrimPrefix(tokens[i+1], "="), `"'`)
+					if rhs == "" && i+2 < len(tokens) {
+						rhs = strings.Trim(tokens[i+2], `"'`)
+					}
+					if targetOrVariableDangerous(rhs, dir, vars) {
+						vars[name] = true
+					}
+				}
 			}
 		}
 	}
@@ -379,6 +396,17 @@ func linuxFindDangerous(tokens []string, dir string, vars map[string]bool) bool 
 	return false
 }
 
+// isPowerShellPathOption 识别 -LiteralPath/-Path 的全称及合法前缀缩写（含 -lp 兼容旧写法）。
+func isPowerShellPathOption(opt string) bool {
+	if opt == "-lp" {
+		return true
+	}
+	if len(opt) < 2 {
+		return false
+	}
+	return strings.HasPrefix("-literalpath", opt) || strings.HasPrefix("-path", opt)
+}
+
 func windowsRemoveDangerous(tokens []string, dir string, vars map[string]bool) bool {
 	for i, tok := range tokens {
 		rawCmd := strings.ToLower(trimCommandToken(tok))
@@ -393,9 +421,10 @@ func windowsRemoveDangerous(tokens []string, dir string, vars map[string]bool) b
 					opt := low
 					if colon := strings.IndexByte(opt, ':'); colon >= 0 {
 						opt = opt[:colon]
-						// PowerShell 允许把路径值直接粘在参数后：-LiteralPath:{{dir}}、-Path:{{dir}}。
-						if opt == "-literalpath" || opt == "-path" || opt == "-lp" {
-							if c := strings.IndexByte(a, ':'); c >= 0 && isDangerousDeletionTarget(a[c+1:], dir) {
+						// PowerShell 允许把路径值直接粘在参数后：-LiteralPath:{{dir}}、-Path:$d
+						// 及其合法前缀缩写（-Lit:、-Pa: 等）；变量追踪与普通目标一致。
+						if isPowerShellPathOption(opt) {
+							if c := strings.IndexByte(a, ':'); c >= 0 && targetOrVariableDangerous(a[c+1:], dir, vars) {
 								dangerousTarget = true
 							}
 						}

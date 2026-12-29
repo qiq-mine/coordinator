@@ -75,28 +75,29 @@ func TestLoadFromEnv_DefaultsAndRequired(t *testing.T) {
 
 	t.Run("reads all overrides and redacts operator token in String", func(t *testing.T) {
 		env := map[string]string{
-			"COORDINATOR_LISTEN_ADDR":             "10.0.0.5:9090",
-			"COORDINATOR_DATA_DIR":                "/var/lib/coordinator",
-			"COORDINATOR_INVENTORY_REPO_URL":      "https://gitlab.internal/ops/inv.git",
-			"COORDINATOR_GITLAB_TOKEN":            "glpat-abcdef123456",
-			"COORDINATOR_MODEL_BASE_URL":          "https://model.internal/v1",
-			"COORDINATOR_MODEL_API_KEY":           "sk-1234567890abcdef",
-			"COORDINATOR_MODEL_NAME":              "qwen-max",
-			"COORDINATOR_OPERATOR_TOKEN":          "super-secret-operator-token",
+			"COORDINATOR_LISTEN_ADDR":               "10.0.0.5:9090",
+			"COORDINATOR_DATA_DIR":                  "/var/lib/coordinator",
+			"COORDINATOR_INVENTORY_REPO_URL":        "https://gitlab.internal/ops/inv.git",
+			"COORDINATOR_GITLAB_TOKEN":              "glpat-abcdef123456",
+			"COORDINATOR_MODEL_BASE_URL":            "https://model.internal/v1",
+			"COORDINATOR_MODEL_API_KEY":             "sk-1234567890abcdef",
+			"COORDINATOR_MODEL_NAME":                "qwen-max",
+			"COORDINATOR_OPERATOR_TOKEN":            "super-secret-operator-token",
+			"COORDINATOR_SECRET_ROOT":               "/etc/coordinator/keys",
 			"COORDINATOR_ARTIFACT_STORE_URL":        "https://rustfs.internal",
 			"COORDINATOR_ARTIFACT_STORE_CREDENTIAL": "env:RUSTFS_TOKEN",
 			"RUSTFS_TOKEN":                          "rustfs-secret-token-value",
-			"COORDINATOR_INVESTIGATE_MODE":        "disabled",
-			"COORDINATOR_PATROL_INTERVAL":         "15m",
-			"COORDINATOR_MIN_WATCHDOG_THRESHOLD":  "3m",
-			"COORDINATOR_STEP_DEFAULT_TIMEOUT":    "2m",
-			"COORDINATOR_ROLLBACK_TIMEOUT":        "4m",
+			"COORDINATOR_INVESTIGATE_MODE":          "disabled",
+			"COORDINATOR_PATROL_INTERVAL":           "15m",
+			"COORDINATOR_MIN_WATCHDOG_THRESHOLD":    "3m",
+			"COORDINATOR_STEP_DEFAULT_TIMEOUT":      "2m",
+			"COORDINATOR_ROLLBACK_TIMEOUT":          "4m",
 		}
 		cfg, err := LoadFromEnv(func(k string) string { return env[k] })
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if cfg.ListenAddr != "10.0.0.5:9090" || cfg.ModelName != "qwen-max" || cfg.InvestigateMode != InvestigateDisabled {
+		if cfg.ListenAddr != "10.0.0.5:9090" || cfg.ModelName != "qwen-max" || cfg.InvestigateMode != InvestigateDisabled || cfg.SecretRoot != "/etc/coordinator/keys" {
 			t.Fatalf("unexpected parsed config: %+v", cfg)
 		}
 		if cfg.PatrolInterval.String() != "15m0s" || cfg.RollbackTimeout.String() != "4m0s" {

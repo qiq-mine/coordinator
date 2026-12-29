@@ -398,8 +398,8 @@ stateDiagram-v2
   pending_approval --> superseded: 人一句话修改，生成新版本
   pending_approval --> rejected: 人驳回
   approved --> cancelled: 执行前人工撤回
-  approved --> running: 执行器开跑（项目互斥）
-  approved --> halted: 执行前复核不一致（不回滚，phase=preflight）
+  approved --> running: 执行器原子认领（项目互斥）并进入执行前复核
+  running --> halted: 执行前复核不一致（不回滚，phase=preflight）
   running --> succeeded: 全部波次通过
   running --> halted: 计划外，已按预案回滚当前波次
   running --> failed: 回滚也失败，需要人工处理
@@ -438,7 +438,7 @@ flowchart TD
 
 要点：
 
-- **项目级互斥**：同一项目同时只允许一个执行（DB 状态检查 + 进程内锁）；不同项目之间可以并行。
+- **项目级互斥**：同一项目同时只允许一个执行（DB 状态检查 + 进程内锁）；不同项目之间可以并行。批准时即原子占位项目锁，执行器在进入执行前复核之前先在同一事务内原子认领 `approved → running` 并创建 run 记录，杜绝复核期间被撤回造成状态分裂。
 - **波次内逐台执行**：不并发，便于第一台失败时立即停下。
 - **五类计划外情况**均进入停下流程：
   1. 步骤退出码非 0 或验证硬门控/判定 `fail`；

@@ -3,7 +3,9 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -22,18 +24,19 @@ import (
 
 // Server 提供 coordinator HTTP API、SSE 与静态前端托管。
 type Server struct {
-	guard    *TokenGuard
-	scrubber *redact.Scrubber
-	inv      *inventory.Manager
-	obs      *observe.Store
-	kh       *channel.KnownHostsStore
-	plans    *plan.Store
-	exec     *executor.Engine
-	agents   *agents.Runtime
-	suggest  *suggest.Store
-	patrol   *patrol.Patrol
-	staticFS fs.FS
-	mux      *http.ServeMux
+	guard       *TokenGuard
+	scrubber    *redact.Scrubber
+	inv         *inventory.Manager
+	obs         *observe.Store
+	kh          *channel.KnownHostsStore
+	plans       *plan.Store
+	exec        *executor.Engine
+	agents      *agents.Runtime
+	suggest     *suggest.Store
+	patrol      *patrol.Patrol
+	staticFS    fs.FS
+	mux         *http.ServeMux
+	shutdownCtx context.Context
 }
 
 // Config 汇总 Web Server 依赖。
@@ -49,6 +52,7 @@ type Config struct {
 	Suggestions   *suggest.Store
 	Patrol        *patrol.Patrol
 	StaticFS      fs.FS
+	ShutdownCtx   context.Context
 }
 
 // NewServer 创建 HTTP 服务并注册全部路由。
@@ -57,35 +61,47 @@ func NewServer(cfg Config) *Server {
 	if scrubber == nil {
 		scrubber = redact.NewScrubber()
 	}
-	s := &Server{
-		guard:    NewTokenGuard(cfg.OperatorToken),
-		scrubber: scrubber,
-		inv:      cfg.Inventory,
-		obs:      cfg.Observe,
-		kh:       cfg.KnownHosts,
-		plans:    cfg.Plans,
-		exec:     cfg.Executor,
-		agents:   cfg.Agents,
-		suggest:  cfg.Suggestions,
-		patrol:   cfg.Patrol,
-		staticFS: cfg.StaticFS,
-		mux:      http.NewServeMux(),
+	shutdownCtx := cfg.ShutdownCtx
+	if shutdownCtx == nil {
+		shutdownCtx = context.Background()
 	}
-	if s.agents != nil && s.exec != nil {
+	s := &Server{
+		guard:       NewTokenGuard(cfg.OperatorToken),
+		scrubber:    scrubber,
+		inv:         cfg.Inventory,
+		obs:         cfg.Observe,
+		kh:          cfg.KnownHosts,
+		plans:       cfg.Plans,
+		exec:        cfg.Executor,
+		agents:      cfg.Agents,
+		suggest:     cfg.Suggestions,
+		patrol:      cfg.Patrol,
+		staticFS:    cfg.StaticFS,
+		mux:         http.NewServeMux(),
+		shutdownCtx: shutdownCtx,
+	}
+	if s.agents != nil {
+		// 即使未配置执行器也接线：批准回调会释放占位并显式失败，不能留下永久 busy 的 approved 锁。
 		s.agents.SetOnPlanApproved(s.startApprovedPlan)
 	}
 	s.routes()
 	return s
 }
 
-// startApprovedPlan 是看板批准与对话批准共用的「批准 → 异步启动纯 Go 执行器」路径。
+// startApprovedPlan 是看板批准、对话批准与人工「启动已批准计划」入口共用的
+// 「批准 → 异步启动纯 Go 执行器」路径；无执行器时释放占位并失败化。
 func (s *Server) startApprovedPlan(planID string) {
-	if s.exec == nil || s.exec.IsShuttingDown() {
+	if s.exec == nil {
+		// 无执行器时不能静默返回让 approved 占位锁永久阻塞项目：释放占位并落为 failed。
+		if s.plans != nil {
+			if err := s.plans.FailApprovedStartup(context.Background(), planID, "executor not configured"); err != nil {
+				log.Printf("plan %s approved but executor is not configured; failed to release reservation: %v", planID, err)
+			}
+		}
+		log.Printf("plan %s approved but executor is not configured; released approval reservation", planID)
 		return
 	}
-	go func(id string) {
-		_ = s.exec.Execute(context.Background(), id)
-	}(planID)
+	s.exec.LaunchApprovedPlan(planID)
 }
 
 // Handler 返回实现 http.Handler 的路由入口。
@@ -108,6 +124,7 @@ func (s *Server) routes() {
 	// 写接口（统一 RequireToken 中间件）
 	s.mux.HandleFunc("POST /api/chat", s.guard.RequireToken(s.handleChatSSE))
 	s.mux.HandleFunc("POST /api/plans/{id}/approve", s.guard.RequireToken(s.handleApprovePlan))
+	s.mux.HandleFunc("POST /api/plans/{id}/start", s.guard.RequireToken(s.handleStartApprovedPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/reject", s.guard.RequireToken(s.handleRejectPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/cancel", s.guard.RequireToken(s.handleCancelPlan))
 	s.mux.HandleFunc("POST /api/plans/{id}/resolve", s.guard.RequireToken(s.handleResolvePlan))
@@ -349,7 +366,11 @@ func (s *Server) handleResetKnownHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
-	if s.exec != nil && s.exec.IsShuttingDown() {
+	if s.exec == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "executor not configured"})
+		return
+	}
+	if s.exec.IsShuttingDown() {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordinator is shutting down; new approvals are rejected"})
 		return
 	}
@@ -377,7 +398,11 @@ func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(err.Error(), "not found") {
 			status = http.StatusNotFound
 		}
-		s.writeJSON(w, status, map[string]string{"error": err.Error()})
+		msg := err.Error()
+		if errors.Is(err, plan.ErrProjectBusy) {
+			msg = "项目正忙，已有计划正在执行，请等待当前执行完成"
+		}
+		s.writeJSON(w, status, map[string]string{"error": msg})
 		return
 	}
 	p, err := s.plans.Get(r.Context(), id)
@@ -386,6 +411,34 @@ func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 异步触发纯 Go 执行器（与对话批准共用同一条启动路径）
+	s.startApprovedPlan(id)
+	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
+}
+
+func (s *Server) handleStartApprovedPlan(w http.ResponseWriter, r *http.Request) {
+	if s.exec == nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "executor not configured"})
+		return
+	}
+	if s.exec.IsShuttingDown() {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordinator is shutting down; cannot start approved plans"})
+		return
+	}
+	id := r.PathValue("id")
+	p, err := s.plans.Get(r.Context(), id)
+	if err != nil {
+		status := http.StatusNotFound
+		if !errors.Is(err, plan.ErrNotFound) {
+			status = http.StatusInternalServerError
+		}
+		s.writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if p.Status != plan.StatusApproved {
+		status := http.StatusConflict
+		s.writeJSON(w, status, map[string]string{"error": "only approved plans can be started; current status is " + string(p.Status)})
+		return
+	}
 	s.startApprovedPlan(id)
 	s.writeJSON(w, http.StatusOK, BuildPlanCardView(p, nil, s.scrubber))
 }
@@ -427,9 +480,20 @@ func (s *Server) handleDisposePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 		return
 	}
-	go func(planID, action string) {
-		_ = s.exec.Dispose(context.Background(), planID, action)
-	}(id, body.Action)
+	// 客户端断开不应取消已经开始的人工回滚；停机取消由执行器租约 context 负责。
+	if err := s.exec.Dispose(context.WithoutCancel(r.Context()), id, body.Action); err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, executor.ErrProjectBusy), errors.Is(err, plan.ErrProjectBusy), errors.Is(err, plan.ErrInvalidState):
+			status = http.StatusConflict
+		case errors.Is(err, plan.ErrNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, executor.ErrShuttingDown):
+			status = http.StatusServiceUnavailable
+		}
+		s.writeJSON(w, status, map[string]string{"error": s.scrubber.Scrub(err.Error())})
+		return
+	}
 	p, err := s.plans.Get(r.Context(), id)
 	if err != nil {
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -445,7 +509,11 @@ func (s *Server) handleResolvePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if err := s.plans.ResolveFailed(r.Context(), id, body.Note); err != nil {
-		s.writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		msg := err.Error()
+		if errors.Is(err, plan.ErrProjectBusy) {
+			msg = "项目正忙（Dispose 回滚进行中），请等待回滚结束后再人工闭环"
+		}
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": s.scrubber.Scrub(msg)})
 		return
 	}
 	p, _ := s.plans.Get(r.Context(), id)
@@ -584,23 +652,31 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.exec == nil {
-		writeSSE(w, flusher, "ping", map[string]string{"status": "ok"})
-		<-r.Context().Done()
+		writeSSE(w, flusher, s.scrubber, "ping", map[string]string{"status": "ok"})
+		select {
+		case <-r.Context().Done():
+		case <-s.shutdownCtx.Done():
+		}
 		return
 	}
 	ch, cancel := s.exec.Events().Subscribe()
 	defer cancel()
 
-	writeSSE(w, flusher, "connected", map[string]string{"status": "ok"})
+	writeSSE(w, flusher, s.scrubber, "connected", map[string]string{"status": "ok"})
 	for {
+		if s.shutdownCtx.Err() != nil {
+			return
+		}
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.shutdownCtx.Done():
 			return
 		case ev, open := <-ch:
 			if !open {
 				return
 			}
-			writeSSE(w, flusher, ev.Type, ev)
+			writeSSE(w, flusher, s.scrubber, ev.Type, ev)
 		}
 	}
 }
@@ -619,20 +695,26 @@ func (s *Server) handleChatSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.agents == nil {
-		writeSSE(w, flusher, "text", map[string]string{"text": "智能体运行时未配置"})
-		writeSSE(w, flusher, "done", map[string]string{})
+		writeSSE(w, flusher, s.scrubber, "text", map[string]string{"text": "智能体运行时未配置"})
+		writeSSE(w, flusher, s.scrubber, "done", map[string]string{})
 		return
 	}
-	_ = s.agents.ChatStreamSession(r.Context(), body.SessionID, body.Message, func(ev agents.StreamEvent) {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	if s.shutdownCtx != nil {
+		stopShutdown := context.AfterFunc(s.shutdownCtx, cancel)
+		defer stopShutdown()
+	}
+	_ = s.agents.ChatStreamSession(ctx, body.SessionID, body.Message, func(ev agents.StreamEvent) {
 		switch ev.Type {
 		case "plan_card":
 			if p, ok := ev.PlanCard.(*plan.Plan); ok {
-				writeSSE(w, flusher, "plan_card", BuildPlanCardView(p, nil, s.scrubber))
+				writeSSE(w, flusher, s.scrubber, "plan_card", BuildPlanCardView(p, nil, s.scrubber))
 				return
 			}
-			writeSSE(w, flusher, "plan_card", ev.PlanCard)
+			writeSSE(w, flusher, s.scrubber, "plan_card", ev.PlanCard)
 		default:
-			writeSSE(w, flusher, ev.Type, ev)
+			writeSSE(w, flusher, s.scrubber, ev.Type, ev)
 		}
 	})
 }

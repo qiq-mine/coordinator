@@ -143,10 +143,50 @@ deployments:
 	}
 
 	// 合法的只读 versionCmd 应通过校验
-	for _, validCmd := range []string{"cat VERSION", "git describe --tags --always", "./app --version", "Get-Content VERSION"} {
+	for _, validCmd := range []string{
+		"cat VERSION",
+		"git describe --tags --always",
+		"./app --version",
+		"Get-Content VERSION",
+		"Get-Content -Path VERSION",
+		"Get-Content C:/portal/VERSION",
+		"head -n 1 VERSION",
+		"git rev-parse --short HEAD",
+	} {
 		y := strings.ReplaceAll(validYAML, "rollback: 切回上一版本目录", "rollback: 切回上一版本目录\n    probe:\n      versionCmd: \""+validCmd+"\"")
 		if _, err := ParseYAMLStrict([]byte(y)); err != nil {
 			t.Errorf("expected valid versionCmd %q to pass, got: %v", validCmd, err)
+		}
+	}
+}
+
+func TestValidateVersionCmd_RejectsGroupingAndNonAllowlistedReads(t *testing.T) {
+	blocked := []string{
+		"(cat VERSION)",
+		"cat VERSION)",
+		"echo {id}",
+		"echo hi}",
+		"cat ${HOME}/.ssh/id_rsa",
+		"cat $HOME/.ssh/id_rsa",
+		"cat VERSION | sh",
+		"cat VERSION; rm -rf /",
+		"rm -rf /",
+		"cat /etc/shadow",
+		"cat ../secret",
+		"cat /var/log/portal.log",
+		"./app --version; id",
+		"./app --output=/tmp/x",
+		"git -c core.pager=sh describe --tags",
+		"git log --oneline",
+		"echo $(id)",
+		"Get-Content C:\\Windows\\System32\\config\\SAM",
+		"Get-Content C:\\logs\\..\\Windows\\win.ini",
+		"Get-Content VERSION; whoami",
+		"Get-Content -Path VERSION -Raw",
+	}
+	for _, cmd := range blocked {
+		if err := ValidateVersionCmd(cmd); err == nil {
+			t.Errorf("expected versionCmd BLOCKED: %q", cmd)
 		}
 	}
 }

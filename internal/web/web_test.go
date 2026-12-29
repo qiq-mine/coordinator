@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -10,11 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/qiq-mine/coordinator/internal/agents"
+	"github.com/qiq-mine/coordinator/internal/auth"
 	"github.com/qiq-mine/coordinator/internal/channel"
 	"github.com/qiq-mine/coordinator/internal/executor"
 	"github.com/qiq-mine/coordinator/internal/inventory"
@@ -45,6 +49,7 @@ func setupTestServer(t *testing.T) (*Server, *plan.Store, *suggest.Store) {
 
 	ps := plan.NewStore(db)
 	ss := suggest.NewStore(db)
+	execEng := newDummyExecutor(db, ps)
 	ro := tools.NewReadOnlyToolset(invMgr, nil, nil, nil, nil, ps, nil, redact.NewScrubber())
 	ac := tools.NewActionToolset(ps)
 	rt := agents.NewRuntime(nil, ro, ac, invMgr, nil, ps, redact.NewScrubber())
@@ -59,6 +64,7 @@ func setupTestServer(t *testing.T) (*Server, *plan.Store, *suggest.Store) {
 		Plans:         ps,
 		Suggestions:   ss,
 		Agents:        rt,
+		Executor:      execEng,
 		StaticFS:      static,
 	})
 	return srv, ps, ss
@@ -230,6 +236,17 @@ func TestApproveAndChatSSE_DeterministicCard(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approve = %d body=%s", rec.Code, rec.Body.String())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got, _ := ps.Get(context.Background(), p.ID)
+		if got != nil && (got.Status == plan.StatusSucceeded || got.Status == plan.StatusFailed || got.Status == plan.StatusHalted) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("approved plan did not finish execution, status=%v", got)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -585,5 +602,700 @@ deployments:
 	}
 	if invMgr.Current().Servers[0].Name != "gz-9" {
 		t.Fatalf("expected reloaded server gz-9, got %s", invMgr.Current().Servers[0].Name)
+	}
+}
+
+func TestEventsSSE_ClosesWhenShutdownSignalFires(t *testing.T) {
+	for _, withExecutor := range []bool{false, true} {
+		name := "without-executor"
+		if withExecutor {
+			name = "connected-executor"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := store.Open(filepath.Join(dir, "sse.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if err := store.Migrate(context.Background(), db); err != nil {
+				t.Fatal(err)
+			}
+			ps := plan.NewStore(db)
+			cfg := Config{
+				OperatorToken: "secret-operator-token",
+				Scrubber:      redact.NewScrubber(),
+				Plans:         ps,
+			}
+			stopCtx, cancel := context.WithCancel(context.Background())
+			cfg.ShutdownCtx = stopCtx
+			if withExecutor {
+				cfg.Executor = newDummyExecutor(db, ps)
+			}
+			srv := NewServer(cfg)
+			ts := httptest.NewServer(srv.Handler())
+			t.Cleanup(ts.Close)
+
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/events", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			br := bufio.NewReader(resp.Body)
+			// Wait until the handler has registered the stream and flushed the initial event (through its blank line).
+			wantEvent := "event: ping"
+			if withExecutor {
+				wantEvent = "event: connected"
+			}
+			sawEvent := false
+			for {
+				line, readErr := br.ReadString('\n')
+				if readErr != nil {
+					t.Fatalf("SSE stream closed before initial event: %v", readErr)
+				}
+				if strings.TrimSpace(line) == wantEvent {
+					sawEvent = true
+					continue
+				}
+				if sawEvent && strings.TrimSpace(line) == "" {
+					break
+				}
+			}
+
+			cancel()
+			eof := make(chan error, 1)
+			go func() {
+				_, readErr := br.ReadByte()
+				eof <- readErr
+			}()
+			select {
+			case readErr := <-eof:
+				if readErr == nil {
+					t.Fatal("expected SSE stream to close on shutdown signal")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("SSE stream stayed open after shutdown signal")
+			}
+		})
+	}
+}
+
+type blockingExecChannel struct {
+	release chan struct{}
+}
+
+func (c *blockingExecChannel) Exec(ctx context.Context, _ string, _ time.Duration) (channel.ExecResult, error) {
+	select {
+	case <-c.release:
+		return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+	case <-ctx.Done():
+		return channel.ExecResult{ExitCode: -1, TimedOut: true}, ctx.Err()
+	}
+}
+
+type blockingChannelProvider struct {
+	ch *blockingExecChannel
+}
+
+func (p *blockingChannelProvider) ForServer(inventory.Server) (channel.Channel, error) {
+	return p.ch, nil
+}
+
+func TestApprovePlan_ConcurrentSameProjectOnlyOneSucceeds(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "approve-race.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	wave := []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy: []runbook.Step{{Name: "deploy", Run: "sleep"}},
+	}}}}
+	for _, id := range []string{"plan-race-a", "plan-race-b"} {
+		p := &plan.Plan{ID: id, Project: "portal", Ref: "v1", Version: "v1", Waves: wave}
+		if err := ps.CreateDraft(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		if err := ps.MarkPendingApproval(context.Background(), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	planA, _ := ps.Get(context.Background(), "plan-race-a")
+	planB, _ := ps.Get(context.Background(), "plan-race-b")
+	bch := &blockingExecChannel{release: make(chan struct{})}
+	eng := executor.NewEngine(db, ps, nil, &blockingChannelProvider{ch: bch}, nil, nil, executor.PassThroughVerifier{}, redact.NewScrubber(), executor.NewEventBus(), executor.Config{})
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Plans:         ps,
+		Executor:      eng,
+	})
+	h := srv.Handler()
+
+	codes := make(chan int, 2)
+	var wg sync.WaitGroup
+	for _, p := range []*plan.Plan{planA, planB} {
+		wg.Add(1)
+		go func(p *plan.Plan) {
+			defer wg.Done()
+			body, _ := json.Marshal(map[string]string{"hash": p.Hash})
+			req := httptest.NewRequest(http.MethodPost, "/api/plans/"+p.ID+"/approve", bytes.NewReader(body))
+			req.RemoteAddr = "10.0.0.10:5555"
+			req.Header.Set("Authorization", "Bearer secret-operator-token")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			codes <- rec.Code
+		}(p)
+	}
+	wg.Wait()
+	close(codes)
+	var okCount, conflictCount int
+	for code := range codes {
+		switch code {
+		case http.StatusOK:
+			okCount++
+		case http.StatusConflict:
+			conflictCount++
+		default:
+			t.Fatalf("unexpected HTTP status %d", code)
+		}
+	}
+	if okCount != 1 || conflictCount != 1 {
+		t.Fatalf("200=%d 409=%d, want exactly one winner", okCount, conflictCount)
+	}
+	gotA, _ := ps.Get(context.Background(), "plan-race-a")
+	gotB, _ := ps.Get(context.Background(), "plan-race-b")
+	pendingCount := 0
+	var winnerID string
+	for _, p := range []*plan.Plan{gotA, gotB} {
+		if p.Status == plan.StatusPendingApproval {
+			pendingCount++
+		} else {
+			winnerID = p.ID
+		}
+	}
+	if pendingCount != 1 {
+		t.Fatalf("loser must remain pending_approval, pending=%d", pendingCount)
+	}
+	close(bch.release)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got, _ := ps.Get(context.Background(), winnerID)
+		if got != nil && got.Status == plan.StatusSucceeded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("winner %s did not finish after unblock, status=%v", winnerID, got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestStartApprovedPlan_RecordsDeterministicStartupFailure(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "start-fail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	p := &plan.Plan{
+		ID:      "plan-start-fail",
+		Title:   "发布 portal",
+		Project: "portal",
+		Ref:     "v1.2.4",
+		Version: "v1.2.4",
+		Impact:  plan.Impact{EstimatedDuration: time.Minute},
+	}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.10", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟确定性启动失败：批准后数据库中的锁定哈希被破坏，Execute 将稳定返回哈希不匹配。
+	if _, err := db.ExecContext(context.Background(), `UPDATE plans SET hash = 'tampered-hash' WHERE id = ?`, p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := executor.NewEngine(db, ps, nil, nil, nil, nil, nil, redact.NewScrubber(), executor.NewEventBus(), executor.Config{})
+	srv := NewServer(Config{
+		Scrubber: redact.NewScrubber(),
+		Plans:    ps,
+		Executor: eng,
+	})
+	ch, cancel := eng.Events().Subscribe()
+	defer cancel()
+	srv.startApprovedPlan(p.ID)
+
+	var got executor.Event
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "plan_failed" && ev.Phase == "execute_start" && ev.PlanID == p.ID {
+				got = ev
+				goto found
+			}
+		case <-deadline:
+			t.Fatal("expected SSE startup failure alert event")
+		}
+	}
+found:
+	if !strings.Contains(got.Message, "hash mismatch") {
+		t.Fatalf("alert message = %q, want hash mismatch detail", got.Message)
+	}
+	after, err := ps.Get(context.Background(), p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != plan.StatusFailed {
+		t.Fatalf("plan status = %s, want failed after deterministic startup failure", after.Status)
+	}
+	var locks int
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("startup failure left %d approval lock(s)", locks)
+	}
+	var runStatus, runPhase, runErr string
+	if err := db.QueryRowContext(context.Background(), `SELECT status, phase, error FROM plan_runs WHERE plan_id = ? ORDER BY started_at DESC LIMIT 1`, p.ID).Scan(&runStatus, &runPhase, &runErr); err != nil {
+		t.Fatalf("expected failed startup run record: %v", err)
+	}
+	if runStatus != string(plan.StatusFailed) || runPhase != "execute_start" || !strings.Contains(runErr, "hash mismatch") {
+		t.Fatalf("startup run record = (%s,%s,%q)", runStatus, runPhase, runErr)
+	}
+}
+
+func TestStartApprovedPlan_ShutdownKeepsApprovalReservation(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "start-shutdown.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	p := &plan.Plan{ID: "plan-start-shutdown", Project: "portal", Ref: "v1", Version: "v1"}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.10", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	eng := executor.NewEngine(db, ps, nil, nil, nil, nil, nil, redact.NewScrubber(), executor.NewEventBus(), executor.Config{})
+	if err := eng.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.RecordStartupFailure(context.Background(), p.ID, executor.ErrShuttingDown); err != nil {
+		t.Fatalf("transient shutdown startup failure should not fail recording: %v", err)
+	}
+	after, _ := ps.Get(context.Background(), p.ID)
+	if after.Status != plan.StatusApproved {
+		t.Fatalf("approved reservation during shutdown must stay approved, got %s", after.Status)
+	}
+	var locks int
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 1 {
+		t.Fatalf("shutdown startup failure must keep approval lock, got %d", locks)
+	}
+}
+
+func TestApprovePlan_NoExecutorExplicitErrorAndRelease(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "no-exec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	p := &plan.Plan{ID: "plan-no-exec", Project: "portal", Ref: "v1", Version: "v1"}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{OperatorToken: "secret-operator-token", Scrubber: redact.NewScrubber(), Plans: ps})
+	body, _ := json.Marshal(map[string]string{"hash": p.Hash})
+	req := httptest.NewRequest(http.MethodPost, "/api/plans/"+p.ID+"/approve", bytes.NewReader(body))
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("approve without executor = %d body=%s, want 503 explicit error", rec.Code, rec.Body.String())
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusPendingApproval {
+		t.Fatalf("approve without executor must keep pending_approval, got %s", got.Status)
+	}
+
+	// 兼容异步/对话批准回调先落库 approved 的路径：startApprovedPlan 必须释放占位锁。
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.10", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	srv.startApprovedPlan(p.ID)
+	got, _ = ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("approved plan without executor should be failed after callback, got %s", got.Status)
+	}
+	var locks int
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("approved plan without executor leaked %d project lock(s)", locks)
+	}
+}
+
+func TestDisposePlan_ReturnsBusyErrorInsteadOfSilent200(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "dispose-busy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	p := &plan.Plan{ID: "plan-dispose-web-busy", Project: "portal", Ref: "v1", Version: "v1"}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.SetStatus(context.Background(), p.ID, []plan.PlanStatus{plan.StatusDraft}, plan.StatusHalted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(context.Background(),
+		`INSERT INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		"portal", "plan-other-running", time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatal(err)
+	}
+	eng := newDummyExecutor(db, ps)
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Plans:         ps,
+		Executor:      eng,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/plans/"+p.ID+"/dispose", bytes.NewReader([]byte(`{"action":"rollback"}`)))
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("dispose busy HTTP = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "busy") && !strings.Contains(rec.Body.String(), "running") && !strings.Contains(rec.Body.String(), "项目") {
+		t.Fatalf("dispose busy error should explain project busy: %s", rec.Body.String())
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusHalted {
+		t.Fatalf("busy dispose changed plan status to %s", got.Status)
+	}
+}
+
+type blockingChatModel struct {
+	started chan struct{}
+}
+
+func (m *blockingChatModel) Complete(ctx context.Context, _, _ string) (string, error) {
+	close(m.started)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestChatSSE_UsesShutdownContext(t *testing.T) {
+	model := &blockingChatModel{started: make(chan struct{})}
+	rt := agents.NewRuntime(model, nil, tools.NewActionToolset(nil), nil, nil, nil, redact.NewScrubber())
+	shutdownCtx, cancel := context.WithCancel(context.Background())
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Agents:        rt,
+		ShutdownCtx:   shutdownCtx,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader([]byte(`{"message":"看看状态"}`)))
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		srv.Handler().ServeHTTP(rec, req)
+		close(done)
+	}()
+	select {
+	case <-model.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("chat model did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("chat SSE did not stop when shutdown signal fired")
+	}
+	if !strings.Contains(rec.Body.String(), "event: done") {
+		t.Fatalf("chat SSE should finish cleanly after shutdown, body=%s", rec.Body.String())
+	}
+}
+
+func TestStartApprovedPlan_ManualEndpointRecoversRetainedReservation(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "manual-start.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	wave := []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+		Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+		Deploy:   []runbook.Step{{Name: "deploy", Run: "echo deploy"}},
+		Verify:   []runbook.Step{{Name: "verify", Run: "echo verify"}},
+		Rollback: []runbook.Step{{Name: "rollback", Run: "echo rollback"}},
+	}}}}
+	p := &plan.Plan{ID: "plan-manual-start", Project: "portal", Ref: "v1", Version: "v1", Waves: wave}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.10", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	eng := executor.NewEngine(db, ps, nil, fakeWebProbeProvider{ch: fakeWebProbeChannel{out: "ok"}}, nil, nil,
+		executor.PassThroughVerifier{}, redact.NewScrubber(), executor.NewEventBus(), executor.Config{
+			StepDefaultTimeout:   2 * time.Second,
+			MinWatchdogThreshold: time.Second,
+			RollbackTimeout:      2 * time.Second,
+		})
+	// 模拟 R11 可重试启动失败：计划仍 approved 且保留批准占位锁。
+	if err := eng.RecordStartupFailure(context.Background(), p.ID, executor.ErrProjectBusy); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusApproved {
+		t.Fatalf("retryable failure status = %s, want approved", got.Status)
+	}
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Plans:         ps,
+		Executor:      eng,
+	})
+	h := srv.Handler()
+
+	// 非 approved 计划不能通过手动启动入口执行。
+	pending := &plan.Plan{ID: "plan-not-approved", Project: "other", Ref: "v1", Version: "v1"}
+	if err := ps.CreateDraft(context.Background(), pending); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/plans/"+pending.ID+"/start", nil)
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("start non-approved = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/plans/"+p.ID+"/start", nil)
+	req.RemoteAddr = "10.0.0.10:5555"
+	req.Header.Set("Authorization", "Bearer secret-operator-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start approved retained plan = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got, _ = ps.Get(context.Background(), p.ID)
+		if got != nil && got.Status == plan.StatusSucceeded {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manual start did not execute retained approved plan: status=%v", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var locks int
+	if err := db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE project = ?`, p.Project).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("manual start left %d project lock(s)", locks)
+	}
+}
+
+type funcExecChannel struct {
+	fn func(ctx context.Context, cmd string) (channel.ExecResult, error)
+}
+
+func (c *funcExecChannel) Exec(ctx context.Context, cmd string, _ time.Duration) (channel.ExecResult, error) {
+	return c.fn(ctx, cmd)
+}
+
+type singleChannelProvider struct{ ch channel.Channel }
+
+func (p singleChannelProvider) ForServer(inventory.Server) (channel.Channel, error) { return p.ch, nil }
+
+func TestResolvePlan_RejectedWhileDisposeRollbackInProgress(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "resolve-dispose.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := plan.NewStore(db)
+	var phase atomic.Int32
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var startOnce sync.Once
+	ch := &funcExecChannel{fn: func(_ context.Context, cmd string) (channel.ExecResult, error) {
+		switch {
+		case strings.Contains(cmd, "echo deploy-fail"):
+			return channel.ExecResult{ExitCode: 1}, nil
+		case strings.Contains(cmd, "echo rollback-step"):
+			if phase.Load() == 1 {
+				startOnce.Do(func() { close(rollbackStarted) })
+				<-releaseRollback
+			}
+			return channel.ExecResult{ExitCode: 1}, nil
+		default:
+			return channel.ExecResult{ExitCode: 0, Output: "ok"}, nil
+		}
+	}}
+	eng := executor.NewEngine(db, ps, nil, singleChannelProvider{ch: ch}, nil, nil,
+		executor.PassThroughVerifier{}, redact.NewScrubber(), executor.NewEventBus(), executor.Config{
+			StepDefaultTimeout:   2 * time.Second,
+			MinWatchdogThreshold: time.Second,
+			RollbackTimeout:      3 * time.Second,
+		})
+	p := &plan.Plan{
+		ID: "plan-resolve-dispose", Project: "portal", Ref: "v1", Version: "v1",
+		Waves: []plan.Wave{{Index: 0, Name: "灰度", Targets: []plan.TargetSnapshot{{
+			Server: "gz-1", OS: "linux", Dir: "/srv/portal",
+			Deploy:   []runbook.Step{{Name: "deploy", Run: "echo deploy-fail"}},
+			Verify:   []runbook.Step{{Name: "verify", Run: "echo verify"}},
+			Rollback: []runbook.Step{{Name: "rollback", Run: "echo rollback-step"}},
+		}}}},
+	}
+	if err := ps.CreateDraft(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.MarkPendingApproval(context.Background(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+	authCtx := auth.WithPrincipal(context.Background(), auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.10", Authenticated: true})
+	if err := ps.ApprovePlan(authCtx, p.ID, p.Hash); err != nil {
+		t.Fatal(err)
+	}
+	// 真实执行失败（自动回滚也失败）进入 failed，执行器释放项目锁。
+	if err := eng.Execute(context.Background(), p.ID); err == nil {
+		t.Fatal("expected setup deploy/rollback failure")
+	}
+	got, _ := ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("setup status = %s, want failed", got.Status)
+	}
+	var locks int
+	if err := db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("setup failed plan left %d lock(s)", locks)
+	}
+
+	phase.Store(1)
+	disposeDone := make(chan error, 1)
+	go func() { disposeDone <- eng.Dispose(context.Background(), p.ID, "rollback") }()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Dispose rollback did not start")
+	}
+	srv := NewServer(Config{
+		OperatorToken: "secret-operator-token",
+		Scrubber:      redact.NewScrubber(),
+		Plans:         ps,
+		Executor:      eng,
+	})
+	resolveReq := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/plans/"+p.ID+"/resolve", bytes.NewReader([]byte(`{"note":"人工确认恢复"}`)))
+		req.RemoteAddr = "10.0.0.10:5555"
+		req.Header.Set("Authorization", "Bearer secret-operator-token")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	rec := resolveReq()
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("resolve during Dispose rollback = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Dispose") && !strings.Contains(rec.Body.String(), "busy") && !strings.Contains(rec.Body.String(), "项目正忙") {
+		t.Fatalf("resolve busy body should explain Dispose rollback: %s", rec.Body.String())
+	}
+	got, _ = ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusFailed {
+		t.Fatalf("rejected resolve changed status to %s, want failed", got.Status)
+	}
+	if err := db.QueryRow(`SELECT COUNT(1) FROM project_locks WHERE plan_id = ?`, p.ID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 1 {
+		t.Fatalf("Dispose rollback lock count = %d, want 1", locks)
+	}
+
+	close(releaseRollback)
+	if err := <-disposeDone; err == nil {
+		t.Fatal("expected Dispose rollback command failure")
+	}
+	// Dispose 失败结束后锁已释放，人工闭环恢复正常。
+	rec = resolveReq()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resolve after Dispose rollback = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	got, _ = ps.Get(context.Background(), p.ID)
+	if got.Status != plan.StatusResolved {
+		t.Fatalf("status after resolve = %s, want resolved", got.Status)
 	}
 }

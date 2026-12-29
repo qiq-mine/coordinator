@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -324,19 +325,199 @@ func Validate(inv *Inventory) error {
 	return nil
 }
 
-// ValidateVersionCmd 校验 probe.versionCmd 仅包含只读安全命令，拒绝任何 shell 元字符、重定向、命令替换与换行。
+// ValidateVersionCmd 校验 probe.versionCmd 仅包含白名单只读版本查询命令。
+// 命令会嵌入 Linux 子 shell / PowerShell 括号中执行，因此默认拒绝任何 shell
+// 元字符、变量与命令替换、括号/花括号分组、通配符、引号与重定向。
 func ValidateVersionCmd(cmd string) error {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
 		return nil
 	}
-	forbidden := []string{";", "&&", "||", "|", "&", ">", "<", "`", "$(", "${", "\n", "\r", "\x00"}
-	for _, tok := range forbidden {
-		if strings.Contains(cmd, tok) {
-			return fmt.Errorf("forbidden shell token %q in versionCmd", tok)
+	if strings.ContainsAny(trimmed, "\r\n\t\x00") {
+		return fmt.Errorf("versionCmd contains control characters")
+	}
+	forbidden := ";&|`><$(){}[]*?'\"!~#%"
+	if strings.ContainsAny(trimmed, forbidden) {
+		return fmt.Errorf("versionCmd contains forbidden shell metacharacters")
+	}
+	tokens := strings.Fields(trimmed)
+	if len(tokens) == 0 {
+		return fmt.Errorf("versionCmd is empty")
+	}
+
+	switch tokens[0] {
+	case "cat":
+		return validateVersionCat(tokens[1:])
+	case "head", "tail":
+		return validateVersionHeadTail(tokens[0], tokens[1:])
+	case "git":
+		return validateVersionGit(tokens[1:])
+	case "Get-Content", "Get-Item":
+		return validateVersionWindowsFile(tokens[0], tokens[1:])
+	default:
+		if strings.HasPrefix(tokens[0], "./") {
+			return validateVersionLocalBinary(tokens[0], tokens[1:])
+		}
+		return fmt.Errorf("versionCmd command %q is not in read-only allowlist", tokens[0])
+	}
+}
+
+var (
+	reVersionRelativePath = regexp.MustCompile(`^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$`)
+	reVersionLocalBinary  = regexp.MustCompile(`^\./[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$`)
+	reVersionNumber       = regexp.MustCompile(`^[0-9]{1,6}$`)
+	reVersionPathSegment  = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+)
+
+func isSafeVersionRelativePath(p string) bool {
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") || !reVersionRelativePath.MatchString(p) {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." || seg == "." {
+			return false
+		}
+	}
+	return true
+}
+
+func validateVersionCat(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("versionCmd cat requires exactly one safe relative path")
+	}
+	if !isSafeVersionRelativePath(args[0]) {
+		return fmt.Errorf("versionCmd cat path %q is not allowed", args[0])
+	}
+	return nil
+}
+
+func validateVersionHeadTail(cmd string, args []string) error {
+	if len(args) != 3 || args[0] != "-n" || !reVersionNumber.MatchString(args[1]) || !isSafeVersionRelativePath(args[2]) {
+		return fmt.Errorf("versionCmd %s supports only: %s -n <count> <safe-relative-path>", cmd, cmd)
+	}
+	return nil
+}
+
+func validateVersionGit(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("versionCmd git requires describe or rev-parse subcommand")
+	}
+	switch args[0] {
+	case "describe":
+		if len(args) < 2 {
+			return fmt.Errorf("versionCmd git describe requires arguments")
+		}
+		for _, a := range args[1:] {
+			if a == "--tags" || a == "--always" || a == "--long" || a == "--dirty" || a == "--abbrev" ||
+				strings.HasPrefix(a, "--abbrev=") && reVersionNumber.MatchString(strings.TrimPrefix(a, "--abbrev=")) {
+				continue
+			}
+			if a == "HEAD" {
+				continue
+			}
+			return fmt.Errorf("versionCmd git describe argument %q is not allowed", a)
+		}
+		return nil
+	case "rev-parse":
+		if len(args) < 2 {
+			return fmt.Errorf("versionCmd git rev-parse requires arguments")
+		}
+		for _, a := range args[1:] {
+			switch a {
+			case "--short", "--verify", "HEAD", "--abbrev-ref":
+			default:
+				if strings.HasPrefix(a, "--short=") && reVersionNumber.MatchString(strings.TrimPrefix(a, "--short=")) {
+					continue
+				}
+				return fmt.Errorf("versionCmd git rev-parse argument %q is not allowed", a)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("versionCmd git subcommand %q is not allowed", args[0])
+	}
+}
+
+func validateVersionLocalBinary(bin string, args []string) error {
+	if !reVersionLocalBinary.MatchString(bin) {
+		return fmt.Errorf("versionCmd binary %q is not allowed", bin)
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(bin, "./"), "/") {
+		if seg == ".." || seg == "." {
+			return fmt.Errorf("versionCmd binary %q contains traversal", bin)
+		}
+	}
+	if len(args) == 0 {
+		return fmt.Errorf("versionCmd %s requires --version or version argument", bin)
+	}
+	for _, a := range args {
+		switch a {
+		case "--version", "-v", "version", "--short":
+		default:
+			return fmt.Errorf("versionCmd %s argument %q is not allowed", bin, a)
 		}
 	}
 	return nil
+}
+
+func validateVersionWindowsFile(cmd string, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("versionCmd %s requires a safe file path", cmd)
+	}
+	pathArg := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.EqualFold(a, "-Path") || strings.EqualFold(a, "-LiteralPath") {
+			if i+1 >= len(args) {
+				return fmt.Errorf("versionCmd %s %s requires a path", cmd, a)
+			}
+			i++
+			if pathArg != "" {
+				return fmt.Errorf("versionCmd %s accepts only one path", cmd)
+			}
+			pathArg = args[i]
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("versionCmd %s argument %q is not allowed", cmd, a)
+		}
+		if pathArg != "" {
+			return fmt.Errorf("versionCmd %s accepts only one path", cmd)
+		}
+		pathArg = a
+	}
+	if pathArg == "" || !isSafeWindowsVersionPath(pathArg) {
+		return fmt.Errorf("versionCmd %s path %q is not allowed", cmd, pathArg)
+	}
+	return nil
+}
+
+func isSafeWindowsVersionPath(p string) bool {
+	if p == "" || strings.Contains(p, ":") {
+		if len(p) < 4 || !((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) || p[1] != ':' || (p[2] != '\\' && p[2] != '/') {
+			return false
+		}
+		rest := strings.ReplaceAll(p[3:], "\\", "/")
+		if strings.Contains(rest, ":") {
+			return false
+		}
+		segs := strings.Split(rest, "/")
+		if len(segs) == 0 {
+			return false
+		}
+		for _, seg := range segs {
+			if seg == "" || seg == ".." || seg == "." || !reVersionPathSegment.MatchString(seg) {
+				return false
+			}
+		}
+		switch strings.ToLower(segs[0]) {
+		case "logs", "srv", "portal", "apps", "deploy":
+			return true
+		default:
+			return false
+		}
+	}
+	return isSafeVersionRelativePath(p)
 }
 
 func isValidCredentialRef(ref string) bool {

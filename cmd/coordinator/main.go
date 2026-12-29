@@ -75,7 +75,7 @@ func main() {
 	}
 
 	// 通道、探测、观测、部署手册、计划
-	creds := channel.NewCredentialResolver(scrubber)
+	creds := channel.NewCredentialResolverWithRoot(scrubber, cfg.SecretRoot)
 	kh := channel.NewKnownHostsStore(mainDB)
 	chReg := channel.NewRegistry(creds, kh, scrubber, cfg.InvestigateMode)
 	prober := probe.NewProber(chReg, 30*time.Second)
@@ -170,11 +170,17 @@ func main() {
 		},
 	})
 
-	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑
+	// 启动恢复：遗留 running 计划一律置 halted(process_restarted)，绝不自动续跑；
+	// 保留的空闲 approved 计划在恢复完成后补启动，避免批准占位永久占锁。
 	if recovered, err := execEngine.RecoverOnStartup(context.Background()); err != nil {
 		log.Fatalf("recover on startup: %v", err)
 	} else if len(recovered) > 0 {
 		log.Printf("recovered %d interrupted plans to halted(process_restarted): %v", len(recovered), recovered)
+	}
+	if relaunched, err := execEngine.LaunchRetainedApprovedPlans(context.Background()); err != nil {
+		log.Printf("relaunch retained approved plans skipped: %v", err)
+	} else if len(relaunched) > 0 {
+		log.Printf("relaunching %d retained approved plans: %v", len(relaunched), relaunched)
 	}
 
 	patrolScheduler := patrol.New(patrol.Config{
@@ -210,6 +216,10 @@ func main() {
 		log.Fatalf("load embedded web dist: %v", err)
 	}
 
+	// 优雅停机信号上下文：同时注入 SSE，使停机时优先关闭 /api/events 长连接。
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
 	webSrv := web.NewServer(web.Config{
 		OperatorToken: cfg.OperatorToken,
 		Scrubber:      scrubber,
@@ -222,6 +232,7 @@ func main() {
 		Suggestions:   suggestStore,
 		Patrol:        patrolScheduler,
 		StaticFS:      staticFS,
+		ShutdownCtx:   sigCtx,
 	})
 
 	httpSrv := &http.Server{
@@ -230,9 +241,6 @@ func main() {
 	}
 
 	// 优雅停机
-	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-
 	go patrolScheduler.Start(sigCtx)
 
 	go func() {
@@ -244,10 +252,22 @@ func main() {
 
 	<-sigCtx.Done()
 	log.Println("shutting down coordinator...")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
-	if err := execEngine.Shutdown(shutdownCtx); err != nil {
-		log.Printf("executor shutdown timed out: %v", err)
+	// HTTP 停机与执行器停机并发启动：不能等 HTTP Shutdown 返回后才取消执行器，
+	// 否则长连接/慢请求会挤占执行器回滚预算。两者各自使用独立超时。
+	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelHTTP()
+	execShutdownCtx, cancelExec := context.WithTimeout(context.Background(), cfg.RollbackTimeout+30*time.Second)
+	defer cancelExec()
+
+	execDone := make(chan error, 1)
+	go func() {
+		execDone <- execEngine.Shutdown(execShutdownCtx)
+	}()
+
+	if err := httpSrv.Shutdown(httpShutdownCtx); err != nil {
+		log.Printf("http shutdown error: %v", err)
+	}
+	if err := <-execDone; err != nil {
+		log.Printf("executor shutdown error: %v", err)
 	}
 }

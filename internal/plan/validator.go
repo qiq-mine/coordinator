@@ -108,7 +108,7 @@ func Validate(p *Plan, inv *inventory.Inventory, depReports map[string][]probe.C
 				Verify:   t.Verify,
 				Rollback: t.Rollback,
 			}
-			if issues := runbook.LintSafety(spec, t.OS); runbook.HasErrors(issues) {
+			if issues := runbook.LintSafetyWithDir(spec, t.OS, t.Dir); runbook.HasErrors(issues) {
 				for _, is := range issues {
 					if is.Severity == runbook.SeverityError {
 						add("waves.rollback", key.String()+": "+is.Message)

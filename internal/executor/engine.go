@@ -3,7 +3,11 @@ package executor
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +52,7 @@ type Engine struct {
 	mu             sync.Mutex
 	activeProjects map[string]bool
 	runningCancels map[string]context.CancelFunc
+	disposeCancels map[string]context.CancelFunc
 	shuttingDown   bool
 	wg             sync.WaitGroup
 	hooks          Hooks
@@ -97,6 +102,7 @@ func NewEngine(
 		cfg:            cfg,
 		activeProjects: make(map[string]bool),
 		runningCancels: make(map[string]context.CancelFunc),
+		disposeCancels: make(map[string]context.CancelFunc),
 	}
 }
 
@@ -107,8 +113,8 @@ func (e *Engine) IsShuttingDown() bool {
 	return e.shuttingDown
 }
 
-// Shutdown 触发优雅停机：停止接收新执行，取消所有运行中执行器，并等待落库为 halted。
-// 若等待超时，则兜底将仍处于 running 的计划直接置为 halted(shutdown)。
+// Shutdown 触发优雅停机：停止接收新执行，取消所有运行中执行器，等待执行与 Dispose
+// 回滚收尾；若等待超时，则取消仍在进行的 Dispose 回滚并兜底清理运行状态/项目锁。
 func (e *Engine) Shutdown(ctx context.Context) error {
 	e.mu.Lock()
 	e.shuttingDown = true
@@ -132,17 +138,53 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		_, _ = e.db.ExecContext(context.Background(),
-			`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
-			string(plan.StatusHalted), now, string(plan.StatusRunning),
-		)
-		_, _ = e.db.ExecContext(context.Background(),
-			`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
-			string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
-		)
+		// Dispose 回滚正常应完成后再退出；只有停机等待超时才取消已开始的处置回滚。
+		e.mu.Lock()
+		disposeCancels := make([]context.CancelFunc, 0, len(e.disposeCancels))
+		for _, cancel := range e.disposeCancels {
+			disposeCancels = append(disposeCancels, cancel)
+		}
+		e.mu.Unlock()
+		for _, cancel := range disposeCancels {
+			cancel()
+		}
+		if err := e.shutdownFallback(); err != nil {
+			log.Printf("executor forced shutdown fallback failed: %v", err)
+		}
 		return ctx.Err()
 	}
+}
+
+// shutdownFallback 在优雅停机超时后，用独立的短超时事务清理运行状态与全部项目锁，
+// 避免无超时等待被单条 DB 连接卡死；任何失败都记录日志，不再静默吞掉。
+func (e *Engine) shutdownFallback() error {
+	fallbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := e.db.BeginTx(fallbackCtx, nil)
+	if err != nil {
+		return fmt.Errorf("begin fallback tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(fallbackCtx,
+		`UPDATE plans SET status = ?, updated_at = ? WHERE status = ?`,
+		string(plan.StatusHalted), now, string(plan.StatusRunning),
+	); err != nil {
+		return fmt.Errorf("halt running plans: %w", err)
+	}
+	if _, err := tx.ExecContext(fallbackCtx,
+		`UPDATE plan_runs SET status = ?, phase = ?, error = ?, finished_at = ? WHERE status = ?`,
+		string(plan.StatusHalted), "shutdown", "协调端优雅停机超时，强制置为 halted", now, string(plan.StatusRunning),
+	); err != nil {
+		return fmt.Errorf("halt running plan_runs: %w", err)
+	}
+	if _, err := tx.ExecContext(fallbackCtx, `DELETE FROM project_locks`); err != nil {
+		return fmt.Errorf("delete project_locks: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit fallback tx: %w", err)
+	}
+	return nil
 }
 
 // Events 返回执行器事件总线。
@@ -263,10 +305,6 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 		e.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
 	}
-	if !e.acquireProjectLockDB(parentCtx, p.Project, p.ID) {
-		e.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrProjectBusy, p.Project)
-	}
 	execCtx, execCancel := context.WithCancel(parentCtx)
 	e.activeProjects[p.Project] = true
 	e.runningCancels[p.ID] = execCancel
@@ -275,25 +313,33 @@ func (e *Engine) Execute(parentCtx context.Context, planID string) error {
 
 	defer func() {
 		execCancel()
-		e.releaseProjectLockDB(p.Project, p.ID)
+		// 先移除内存 active 标记，再删除 DB 占位锁：若顺序相反，新计划会在锁已释放、
+		// active 尚未清理的窗口内批准成功，随后启动却撞 ErrProjectBusy 而被保留占位。
 		e.mu.Lock()
 		delete(e.runningCancels, p.ID)
 		delete(e.activeProjects, p.Project)
 		e.mu.Unlock()
+		e.releaseProjectLockDB(p.Project, p.ID)
 		e.wg.Done()
 	}()
 
 	runID := "run-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
-	nowStr := start.UTC().Format(time.RFC3339Nano)
-	if _, err := e.db.ExecContext(execCtx, `
-INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
-VALUES(?, ?, ?, ?, ?, ?)`,
-		runID, p.ID, p.Project, string(plan.StatusRunning), "preflight", nowStr,
-	); err != nil {
+	// 1. 原子认领计划并创建 run：approved -> running 与 plan_runs 插入在同一事务完成。
+	// 若期间计划已被 CancelApproved 撤回，认领失败且不产生任何 run，避免 cancelled/halted 分裂。
+	if err := e.claimApprovedForExecution(execCtx, p, runID, start); err != nil {
 		return err
 	}
+	p.Status = plan.StatusRunning
+	e.events.Publish(Event{
+		Type:    "run_started",
+		PlanID:  p.ID,
+		RunID:   runID,
+		Project: p.Project,
+		Status:  string(plan.StatusRunning),
+		Message: "开始执行已批准计划",
+	})
 
-	// 1. 执行前复核现状（若与 Basis 不一致，直接 halted phase=preflight，不回滚，但仍触发经验沉淀与诊断钩子）
+	// 2. 执行前复核现状（若与 Basis 不一致，直接 halted phase=preflight，不回滚，但仍触发经验沉淀与诊断钩子）
 	if e.prober != nil {
 		if mismatch := e.preflightCheck(execCtx, p); mismatch != "" {
 			e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", mismatch, start)
@@ -304,44 +350,20 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 		}
 	}
 
-	// 2. 原子置为 running
-	if err := e.plans.SetStatus(execCtx, p.ID, []plan.PlanStatus{plan.StatusApproved}, plan.StatusRunning); err != nil {
-		e.finishRun(context.Background(), runID, p, plan.StatusHalted, "preflight", err.Error(), start)
-		if e.hooks.OnHalted != nil {
-			e.hooks.OnHalted(context.Background(), p, "preflight", err.Error())
-		}
-		return err
-	}
-	e.events.Publish(Event{
-		Type:    "run_started",
-		PlanID:  p.ID,
-		RunID:   runID,
-		Project: p.Project,
-		Status:  string(plan.StatusRunning),
-		Message: "开始执行已批准计划",
-	})
-
 	// 3. 启动整体看门狗 ctx（回滚绝不复用此 ctx）
 	watchCtx, watchCancel := context.WithTimeout(execCtx, e.watchdogDuration(p))
 	defer watchCancel()
 
 	// 4. 逐波次、波次内逐台执行
+	// executedIrreversible 必须覆盖整个 Execute 生命周期：同一服务器跨波次再次出现、
+	// 或前一灰度波次已进入不可逆步骤后后续波次失败，都不能再被自动回滚。
+	executedIrreversible := make(map[string]map[string]bool)
 	for _, wave := range p.Waves {
 		var deployStartedTargets []plan.TargetSnapshot
-		executedIrreversible := make(map[string]bool)
 
 		for _, target := range wave.Targets {
-			srv, ok := e.lookupServer(target.Server)
-			if !ok {
-				reason := fmt.Sprintf("服务器 %s 不在当前清单中", target.Server)
-				e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "connect", reason, start)
-				return fmt.Errorf("%s", reason)
-			}
-			if mismatch := checkTargetConnectionSnapshot(target, srv); mismatch != "" {
-				reason := fmt.Sprintf("服务器 %s 连接信息与批准快照不一致，已中止且未开始 deploy: %s", target.Server, mismatch)
-				e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "connect", reason, start)
-				return fmt.Errorf("%s", reason)
-			}
+			// 严格使用批准时锁定的目标快照构造通道，不再查询可能已变化的实时清单。
+			srv := serverFromSnapshot(target)
 			ch, err := e.channels.ForServer(srv)
 			if err != nil {
 				reason := fmt.Sprintf("连接 %s 失败: %s", target.Server, e.scrubber.Scrub(err.Error()))
@@ -351,7 +373,7 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 
 			// Precheck
 			for _, st := range target.Precheck {
-				if err := e.runStep(watchCtx, ch, runID, p, wave.Index, target.Server, "precheck", st, false); err != nil {
+				if err := e.runStep(watchCtx, ch, runID, p, wave.Index, target.Server, "precheck", st, false, nil); err != nil {
 					e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "precheck", err.Error(), start)
 					return err
 				}
@@ -373,12 +395,9 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 
 			// Deploy
 			for _, st := range target.Deploy {
-				if err := e.runStep(watchCtx, ch, runID, p, wave.Index, target.Server, "deploy", st, true); err != nil {
+				if err := e.runStep(watchCtx, ch, runID, p, wave.Index, target.Server, "deploy", st, true, executedIrreversible); err != nil {
 					e.haltAndRollback(runID, p, wave.Index, deployStartedTargets, executedIrreversible, "deploy", err.Error(), start)
 					return err
-				}
-				if st.Irreversible {
-					executedIrreversible[st.Name] = true
 				}
 			}
 
@@ -476,6 +495,230 @@ VALUES(?, ?, ?, ?, ?, ?)`,
 	return nil
 }
 
+// isRetryableStartupFailure 区分可重试/可恢复保留 approved 占位的启动错误：
+// 仅已知哨兵/错误类型（停机、项目忙、context 取消/超时、数据库连接错误及 SQLite
+// BUSY/LOCKED/IOERR/PROTOCOL 错误码）视为瞬时；不再用 timeout/temporary/unavailable
+// 等宽泛子串匹配，避免确定性错误被误保留占位。
+type sqliteErrorCoder interface {
+	Code() int
+}
+
+func isRetryableStartupFailure(cause error) bool {
+	if cause == nil {
+		return false
+	}
+	if errors.Is(cause, ErrShuttingDown) ||
+		errors.Is(cause, ErrProjectBusy) ||
+		errors.Is(cause, plan.ErrProjectBusy) ||
+		errors.Is(cause, context.Canceled) ||
+		errors.Is(cause, context.DeadlineExceeded) ||
+		errors.Is(cause, sql.ErrConnDone) ||
+		errors.Is(cause, driver.ErrBadConn) {
+		return true
+	}
+	var coded sqliteErrorCoder
+	if errors.As(cause, &coded) {
+		switch coded.Code() & 0xff {
+		case 5, 6, 10, 15: // SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_PROTOCOL
+			return true
+		}
+	}
+	return false
+}
+
+// RecordStartupFailure 在异步启动执行器失败（计划仍为 approved）时分类处理：
+//   - ErrShuttingDown / ErrProjectBusy / 瞬时 DB 错误：保留 approved 与批准占位锁，
+//     供停机恢复或后续重试，绝不误标 failed 或删除合法占位；
+//   - 确定性启动失败（如哈希不匹配）：原子置 failed、释放占位锁并记录 execute_start run 与 SSE 告警。
+func (e *Engine) RecordStartupFailure(ctx context.Context, planID string, cause error) error {
+	p, err := e.plans.Get(ctx, planID)
+	if err != nil {
+		return err
+	}
+	if p.Status != plan.StatusApproved {
+		return nil
+	}
+	msg := e.scrubber.Scrub(cause.Error())
+	if isRetryableStartupFailure(cause) {
+		log.Printf("plan %s startup failure is retryable (%s); keeping approved reservation for recovery/retry", planID, msg)
+		return nil
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	runID := "run-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+
+	tx, err := e.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE plans SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		string(plan.StatusFailed), nowStr, planID, string(plan.StatusApproved),
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM project_locks WHERE project = ? AND plan_id = ?`,
+		p.Project, planID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO plan_runs(id, plan_id, project, status, phase, error, started_at, finished_at, duration_ms)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		runID, planID, p.Project, string(plan.StatusFailed), "execute_start", msg, nowStr, nowStr, 0,
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	e.events.Publish(Event{
+		Type:    "plan_failed",
+		PlanID:  planID,
+		RunID:   runID,
+		Project: p.Project,
+		Phase:   "execute_start",
+		Status:  string(plan.StatusFailed),
+		Message: "执行启动失败: " + msg,
+	})
+	if latest, getErr := e.plans.Get(context.Background(), planID); getErr == nil && e.hooks.OnFailed != nil {
+		e.hooks.OnFailed(context.Background(), latest, "execute_start", msg)
+	}
+	return nil
+}
+
+// LaunchApprovedPlan 异步启动一份 approved 计划；启动失败按 R11 分类处理。
+// 看板批准、对话批准、人工「启动已批准计划」入口与启动恢复补启动共用该路径。
+func (e *Engine) LaunchApprovedPlan(planID string) {
+	go func(id string) {
+		if err := e.Execute(context.Background(), id); err != nil {
+			if failErr := e.RecordStartupFailure(context.Background(), id, err); failErr != nil {
+				msg := e.scrubber.Scrub(err.Error())
+				log.Printf("plan %s execution start failed: %s (record failure: %s)", id, msg, e.scrubber.Scrub(failErr.Error()))
+				e.events.Publish(Event{
+					Type:    "plan_failed",
+					PlanID:  id,
+					Phase:   "execute_start",
+					Status:  string(plan.StatusFailed),
+					Message: "执行启动失败: " + msg,
+				})
+			}
+		}
+	}(planID)
+}
+
+// LaunchRetainedApprovedPlans 在启动恢复完成后，为保留的空闲 approved 计划补启动。
+// 只选择仍持有自身批准占位锁且没有 running run 的 approved 计划；认领失败仍走
+// Execute/RecordStartupFailure 的 R11 分类，不会绕开哈希与锁校验。
+func (e *Engine) LaunchRetainedApprovedPlans(ctx context.Context) ([]string, error) {
+	rows, err := e.db.QueryContext(ctx, `
+SELECT p.id FROM plans p
+JOIN project_locks l ON l.project = p.project AND l.plan_id = p.id
+WHERE p.status = ?
+  AND NOT EXISTS (SELECT 1 FROM plan_runs r WHERE r.plan_id = p.id AND r.status = ?)
+ORDER BY p.id`, string(plan.StatusApproved), string(plan.StatusRunning))
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	for _, id := range ids {
+		e.LaunchApprovedPlan(id)
+	}
+	return ids, nil
+}
+
+// claimApprovedForExecution 在单个 SQLite 事务内完成项目锁校验/占位、
+// approved -> running 状态认领与 plan_runs 插入，彻底关闭“复核期间仍为 approved
+// 而被 CancelApproved 并发撤回”导致 plans=cancelled 与 plan_runs=halted 分裂的窗口。
+func (e *Engine) claimApprovedForExecution(ctx context.Context, p *plan.Plan, runID string, start time.Time) error {
+	tx, err := e.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE plans SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		string(plan.StatusRunning), nowStr, p.ID, string(plan.StatusApproved),
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		var status string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM plans WHERE id = ?`, p.ID).Scan(&status)
+		if err == sql.ErrNoRows {
+			return plan.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: plan %s status is %s (want approved)", plan.ErrInvalidState, p.ID, status)
+	}
+
+	var project string
+	if err := tx.QueryRowContext(ctx, `SELECT project FROM plans WHERE id = ?`, p.ID).Scan(&project); err != nil {
+		return err
+	}
+
+	// 沿用批准阶段的占位锁；也兼容历史 approved 计划或 Dispose 继续执行时无锁的情况。
+	res, err = tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		project, p.ID, nowStr,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ = res.RowsAffected()
+	if n != 1 {
+		var owner string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT plan_id FROM project_locks WHERE project = ?`, project,
+		).Scan(&owner); err != nil {
+			return err
+		}
+		if owner != p.ID {
+			return fmt.Errorf("%w: %s", ErrProjectBusy, project)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO plan_runs(id, plan_id, project, status, phase, started_at)
+VALUES(?, ?, ?, ?, ?, ?)`,
+		runID, p.ID, project, string(plan.StatusRunning), "preflight", start.UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	p.Project = project
+	return nil
+}
+
 func (e *Engine) preflightCheck(ctx context.Context, p *plan.Plan) string {
 	for _, bi := range p.Basis {
 		cell, ok := e.inv.CellByKey(bi.Cell)
@@ -502,8 +745,10 @@ func (e *Engine) runStep(
 	server, phase string,
 	st runbook.Step,
 	deployStarted bool,
+	executedIrreversible map[string]map[string]bool,
 ) error {
-	e.recordStep(context.Background(), StepRecord{
+	isIrr := phase == "deploy" && st.Irreversible
+	startRec := StepRecord{
 		RunID:         runID,
 		PlanID:        p.ID,
 		WaveIndex:     waveIdx,
@@ -512,8 +757,19 @@ func (e *Engine) runStep(
 		StepName:      st.Name,
 		Command:       st.Run,
 		DeployStarted: deployStarted,
+		Irreversible:  isIrr,
 		Status:        "started",
-	})
+	}
+	if err := e.recordStep(context.Background(), startRec); err != nil && isIrr {
+		return fmt.Errorf("不可逆步骤 %q 标记落库失败，拒绝执行: %w", st.Name, err)
+	}
+	// 进入不可逆步骤之前先落库并在内存登记，步骤失败/超时/进程中断都视为已不可自动回滚。
+	if isIrr && executedIrreversible != nil {
+		if executedIrreversible[server] == nil {
+			executedIrreversible[server] = make(map[string]bool)
+		}
+		executedIrreversible[server][st.Name] = true
+	}
 	e.publishStep(p, runID, waveIdx, server, phase, st.Name, "started", 0, "", "")
 
 	res, err := e.execStepRaw(ctx, ch, st)
@@ -545,6 +801,7 @@ func (e *Engine) runStep(
 		StepName:      st.Name,
 		Command:       st.Run,
 		DeployStarted: deployStarted,
+		Irreversible:  isIrr,
 		Status:        status,
 		ExitCode:      res.ExitCode,
 		TimedOut:      res.TimedOut,
@@ -569,7 +826,7 @@ func (e *Engine) haltAndRollback(
 	p *plan.Plan,
 	waveIdx int,
 	deployStartedTargets []plan.TargetSnapshot,
-	executedIrreversible map[string]bool,
+	executedIrreversible map[string]map[string]bool,
 	phase, reason string,
 	start time.Time,
 ) {
@@ -581,36 +838,24 @@ func (e *Engine) haltAndRollback(
 	rbCtx, rbCancel := context.WithTimeout(context.Background(), e.cfg.RollbackTimeout)
 	defer rbCancel()
 
-	// 若已执行过不可逆步骤，在原因与事件中明确携带计划写明的失败处理方式。
-	if len(executedIrreversible) > 0 {
-		var notes []string
-		for _, ir := range p.Irreversible {
-			if executedIrreversible[ir.Step] {
-				notes = append(notes, fmt.Sprintf("%s: %s", ir.Step, ir.FailureHandling))
-			}
-		}
-		if len(notes) > 0 {
-			reason = reason + " | 已执行不可逆步骤，请按失败处理人工处置: " + strings.Join(notes, "; ")
-		}
-	}
-
 	rollbackFailed := false
 	var rbErrors []string
+	var manualNotes []string
+	manualNoted := make(map[string]bool)
 
-	// 逆序回滚当前波次中 deploy_started=true 的机器
+	// 逆序回滚当前波次中 deploy_started=true 的机器；同样只使用锁定快照连接，不受实时清单变化影响。
+	// 已进入声明不可逆步骤的目标严格排除在自动回滚之外，只给出计划写明的人工处置指引。
 	for i := len(deployStartedTargets) - 1; i >= 0; i-- {
 		target := deployStartedTargets[i]
-		srv, ok := e.lookupServer(target.Server)
-		if !ok {
-			rollbackFailed = true
-			rbErrors = append(rbErrors, target.Server+": server missing")
+		if steps := executedIrreversible[target.Server]; len(steps) > 0 {
+			if !manualNoted[target.Server] {
+				notes := manualHandlingNotes(p, target.Server, steps)
+				manualNotes = append(manualNotes, fmt.Sprintf("%s: %s", target.Server, strings.Join(notes, "; ")))
+				manualNoted[target.Server] = true
+			}
 			continue
 		}
-		if mismatch := checkTargetConnectionSnapshot(target, srv); mismatch != "" {
-			rollbackFailed = true
-			rbErrors = append(rbErrors, target.Server+": connection snapshot mismatch: "+mismatch)
-			continue
-		}
+		srv := serverFromSnapshot(target)
 		ch, err := e.channels.ForServer(srv)
 		if err != nil {
 			rollbackFailed = true
@@ -618,12 +863,28 @@ func (e *Engine) haltAndRollback(
 			continue
 		}
 		for _, st := range target.Rollback {
-			if err := e.runStep(rbCtx, ch, runID, p, waveIdx, target.Server, "rollback", st, true); err != nil {
+			if err := e.runStep(rbCtx, ch, runID, p, waveIdx, target.Server, "rollback", st, true, nil); err != nil {
 				rollbackFailed = true
 				rbErrors = append(rbErrors, target.Server+": "+err.Error())
 				break
 			}
 		}
+	}
+	// 不可逆步骤可能发生在更早的成功波次（例如灰度已成功、正式波失败），
+	// 即使该服务器不在当前失败波次中，也必须在 halt 结论里保留人工处置指引。
+	var irrServers []string
+	for server := range executedIrreversible {
+		if !manualNoted[server] {
+			irrServers = append(irrServers, server)
+		}
+	}
+	sort.Strings(irrServers)
+	for _, server := range irrServers {
+		manualNotes = append(manualNotes, fmt.Sprintf("%s: %s", server,
+			strings.Join(manualHandlingNotes(p, server, executedIrreversible[server]), "; ")))
+	}
+	if len(manualNotes) > 0 {
+		reason = reason + " | 已进入不可逆步骤，跳过自动回滚并需人工处置: " + strings.Join(manualNotes, " | ")
 	}
 
 	if rollbackFailed {
@@ -638,6 +899,36 @@ func (e *Engine) haltAndRollback(
 	if e.hooks.OnHalted != nil {
 		e.hooks.OnHalted(context.Background(), p, phase, reason)
 	}
+}
+
+func manualHandlingNotes(p *plan.Plan, server string, steps map[string]bool) []string {
+	var notes []string
+	covered := make(map[string]bool)
+	for _, ir := range p.Irreversible {
+		if !steps[ir.Step] {
+			continue
+		}
+		if ir.Server != "" && ir.Server != server {
+			continue
+		}
+		covered[ir.Step] = true
+		handling := strings.TrimSpace(ir.FailureHandling)
+		if handling == "" {
+			handling = "未写明失败处理方式，请立即人工处置"
+		}
+		notes = append(notes, fmt.Sprintf("%s: %s", ir.Step, handling))
+	}
+	var missing []string
+	for step := range steps {
+		if !covered[step] {
+			missing = append(missing, step)
+		}
+	}
+	sort.Strings(missing)
+	for _, step := range missing {
+		notes = append(notes, fmt.Sprintf("%s: 不可逆步骤无自动回滚，请人工处置", step))
+	}
+	return notes
 }
 
 func (e *Engine) finishRun(ctx context.Context, runID string, p *plan.Plan, status plan.PlanStatus, phase, errMsg string, start time.Time) {
@@ -667,7 +958,7 @@ func (e *Engine) finishRun(ctx context.Context, runID string, p *plan.Plan, stat
 	}
 }
 
-func (e *Engine) recordStep(ctx context.Context, r StepRecord) {
+func (e *Engine) recordStep(ctx context.Context, r StepRecord) error {
 	if r.CreatedAt.IsZero() {
 		r.CreatedAt = time.Now().UTC()
 	}
@@ -679,13 +970,18 @@ func (e *Engine) recordStep(ctx context.Context, r StepRecord) {
 	if r.TimedOut {
 		to = 1
 	}
-	_, _ = e.db.ExecContext(ctx, `
-INSERT INTO run_steps(run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, status, exit_code, timed_out, output, verdict, verdict_reason, duration_ms, created_at)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	irr := 0
+	if r.Irreversible {
+		irr = 1
+	}
+	_, err := e.db.ExecContext(ctx, `
+INSERT INTO run_steps(run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, irreversible, status, exit_code, timed_out, output, verdict, verdict_reason, duration_ms, created_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.RunID, r.PlanID, r.WaveIndex, r.Server, r.Phase, r.StepName, r.Command,
-		ds, r.Status, r.ExitCode, to, r.Output, r.Verdict, r.VerdictReason, r.DurationMs,
+		ds, irr, r.Status, r.ExitCode, to, r.Output, r.Verdict, r.VerdictReason, r.DurationMs,
 		r.CreatedAt.Format(time.RFC3339Nano),
 	)
+	return err
 }
 
 func (e *Engine) publishStep(p *plan.Plan, runID string, waveIdx int, server, phase, stepName, status string, exitCode int, output, msg string) {
@@ -705,46 +1001,22 @@ func (e *Engine) publishStep(p *plan.Plan, runID string, waveIdx int, server, ph
 	})
 }
 
-func checkTargetConnectionSnapshot(target plan.TargetSnapshot, srv inventory.Server) string {
-	var diffs []string
-	if target.Address != "" && target.Address != srv.Address {
-		diffs = append(diffs, fmt.Sprintf("address %q -> %q", target.Address, srv.Address))
+// serverFromSnapshot 从锁定目标快照构造通道所需的 inventory.Server，
+// 确保批准后修改或删除实时清单不会改变执行/回滚目标或阻断回滚。
+func serverFromSnapshot(target plan.TargetSnapshot) inventory.Server {
+	return inventory.Server{
+		Name:    target.Server,
+		Address: target.Address,
+		OS:      target.OS,
+		Access: inventory.AccessSpec{
+			Type:       target.AccessType,
+			URL:        target.AccessURL,
+			User:       target.AccessUser,
+			Port:       target.AccessPort,
+			Credential: target.Credential,
+		},
+		Tags: append([]string(nil), target.Tags...),
 	}
-	if target.OS != "" && target.OS != srv.OS {
-		diffs = append(diffs, fmt.Sprintf("os %q -> %q", target.OS, srv.OS))
-	}
-	if target.AccessType != "" && target.AccessType != srv.Access.Type {
-		diffs = append(diffs, fmt.Sprintf("access.type %q -> %q", target.AccessType, srv.Access.Type))
-	}
-	if target.AccessURL != "" && target.AccessURL != srv.Access.URL {
-		diffs = append(diffs, fmt.Sprintf("access.url %q -> %q", target.AccessURL, srv.Access.URL))
-	}
-	if target.AccessUser != "" && target.AccessUser != srv.Access.User {
-		diffs = append(diffs, fmt.Sprintf("access.user %q -> %q", target.AccessUser, srv.Access.User))
-	}
-	if target.AccessPort != 0 && target.AccessPort != srv.Access.Port {
-		diffs = append(diffs, fmt.Sprintf("access.port %d -> %d", target.AccessPort, srv.Access.Port))
-	}
-	if target.Credential != "" && target.Credential != srv.Access.Credential {
-		diffs = append(diffs, fmt.Sprintf("access.credential %q -> %q", target.Credential, srv.Access.Credential))
-	}
-	return strings.Join(diffs, ", ")
-}
-
-func (e *Engine) lookupServer(name string) (inventory.Server, bool) {
-	if e.inv == nil {
-		return inventory.Server{}, false
-	}
-	inv := e.inv.Current()
-	if inv == nil {
-		return inventory.Server{}, false
-	}
-	for _, s := range inv.Servers {
-		if s.Name == name {
-			return s, true
-		}
-	}
-	return inventory.Server{}, false
 }
 
 // ListRuns 查询某计划的执行记录。
@@ -775,7 +1047,7 @@ FROM plan_runs WHERE plan_id = ? ORDER BY started_at DESC`, planID)
 // ListSteps 查询某次执行的全部步骤日志。
 func (e *Engine) ListSteps(ctx context.Context, runID string) ([]StepRecord, error) {
 	rows, err := e.db.QueryContext(ctx, `
-SELECT id, run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, status, exit_code, timed_out, output, verdict, verdict_reason, duration_ms, created_at
+SELECT id, run_id, plan_id, wave_index, server, phase, step_name, command, deploy_started, irreversible, status, exit_code, timed_out, output, verdict, verdict_reason, duration_ms, created_at
 FROM run_steps WHERE run_id = ? ORDER BY id ASC`, runID)
 	if err != nil {
 		return nil, err
@@ -784,12 +1056,13 @@ FROM run_steps WHERE run_id = ? ORDER BY id ASC`, runID)
 	var out []StepRecord
 	for rows.Next() {
 		var r StepRecord
-		var ds, to int
+		var ds, irr, to int
 		var created string
-		if err := rows.Scan(&r.ID, &r.RunID, &r.PlanID, &r.WaveIndex, &r.Server, &r.Phase, &r.StepName, &r.Command, &ds, &r.Status, &r.ExitCode, &to, &r.Output, &r.Verdict, &r.VerdictReason, &r.DurationMs, &created); err != nil {
+		if err := rows.Scan(&r.ID, &r.RunID, &r.PlanID, &r.WaveIndex, &r.Server, &r.Phase, &r.StepName, &r.Command, &ds, &irr, &r.Status, &r.ExitCode, &to, &r.Output, &r.Verdict, &r.VerdictReason, &r.DurationMs, &created); err != nil {
 			return nil, err
 		}
 		r.DeployStarted = ds != 0
+		r.Irreversible = irr != 0
 		r.TimedOut = to != 0
 		r.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 		out = append(out, r)

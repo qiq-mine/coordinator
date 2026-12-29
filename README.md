@@ -43,6 +43,7 @@ set -a && source .env && set +a
 | `COORDINATOR_INVENTORY_REPO_URL` | 是 | — | 清单 Git 仓库 URL |
 | `COORDINATOR_GITLAB_TOKEN` | 否 | 空 | 克隆/推送清单仓库的令牌，经 `GIT_ASKPASS` 注入 |
 | `COORDINATOR_OPERATOR_TOKEN` | 是 | — | 写接口与批准口令，只放请求头 |
+| `COORDINATOR_SECRET_ROOT` | 否 | 空 | 清单 `file:` 凭据密钥根目录；仅允许根目录内 `0600/0400` 普通文件，留空时拒绝全部 `file:` 凭据 |
 | `COORDINATOR_MODEL_BASE_URL` | 否 | 空 | OpenAI 兼容接口根路径 |
 | `COORDINATOR_MODEL_API_KEY` | 否 | 空 | 模型 API key |
 | `COORDINATOR_MODEL_NAME` | 否 | 空 | 模型名；与 Base URL 同时配置才启用对话规划 |
@@ -52,9 +53,9 @@ set -a && source .env && set +a
 | `COORDINATOR_PATROL_INTERVAL` | 否 | `30m` | 巡检间隔 |
 | `COORDINATOR_MIN_WATCHDOG_THRESHOLD` | 否 | `5m` | 看门狗最小阈值 |
 | `COORDINATOR_STEP_DEFAULT_TIMEOUT` | 否 | `5m` | 单步默认超时 |
-| `COORDINATOR_ROLLBACK_TIMEOUT` | 否 | `5m` | 回滚独立超时 |
+| `COORDINATOR_ROLLBACK_TIMEOUT` | 否 | `5m` | 回滚独立超时；修改后必须同步调整 systemd `TimeoutStopSec`（见下方 systemd 部署说明） |
 
-清单里的通道凭据（如 `env:OC_GZ_PROD_1`）也通过环境变量提供。产物下载凭据预置在目标机，不写进协调端命令。
+清单里的通道凭据（如 `env:OC_GZ_PROD_1`）也通过环境变量提供；`file:/path` 只允许读取 `COORDINATOR_SECRET_ROOT` 内权限为 `0600/0400` 的文件。产物下载凭据预置在目标机，不写进协调端命令。
 
 内部机 opencode 锁定 **2.6.7**（v2 API：`/api/session`、`/api/session/:id/shell`）。旧版 1.x `/session` 路径不再兼容。
 
@@ -93,6 +94,8 @@ sudo systemctl enable --now coordinator
 ```
 
 服务以 `coordinator` 用户运行，读取 `EnvironmentFile=/etc/coordinator/coordinator.env`，工作目录 `/opt/coordinator`。日志：`journalctl -u coordinator -f`。
+
+> 停机时序：`deploy/coordinator.service` 默认 `TimeoutStopSec=6min`，对应默认 `COORDINATOR_ROLLBACK_TIMEOUT=5m` + HTTP 停机 15s + 收尾余量。`COORDINATOR_ROLLBACK_TIMEOUT` 可配置，若调大该值，必须同步把 `TimeoutStopSec` 调到至少 `COORDINATOR_ROLLBACK_TIMEOUT + 45s`（建议留更多余量），否则 systemd 会在执行器回滚完成前强杀进程。
 
 ## 数据备份与恢复
 

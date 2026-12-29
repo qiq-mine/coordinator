@@ -101,7 +101,9 @@ func TestComputeHash_CoversExecutionSnapshot(t *testing.T) {
 		{"basis", func(p *Plan) { p.Basis[0].Version = "v1.0.0" }},
 		{"target dir", func(p *Plan) { p.Waves[0].Targets[0].Dir = "/srv/other" }},
 		{"step cmd", func(p *Plan) { p.Waves[0].Targets[0].Deploy[0].Run = "echo evil" }},
-		{"untouched", func(p *Plan) { p.Untouched = []UntouchedItem{{Cell: inventory.CellKey{Project: "portal", Server: "gz-4"}, Reason: "skip"}} }},
+		{"untouched", func(p *Plan) {
+			p.Untouched = []UntouchedItem{{Cell: inventory.CellKey{Project: "portal", Server: "gz-4"}, Reason: "skip"}}
+		}},
 		{"failurePlan", func(p *Plan) { p.FailurePlan.StopAt = "other" }},
 		{"deviations", func(p *Plan) { p.Deviations = []Deviation{{Step: "d", Reason: "special"}} }},
 		{"artifact sha256", func(p *Plan) { p.Artifact.SHA256 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" }},
@@ -287,7 +289,106 @@ func TestStore_ApproveConcurrencyAndTransitions(t *testing.T) {
 	_ = ps.ApprovePlan(authCtx, p2.ID, p2.Hash)
 	_ = ps.SetStatus(ctx, p2.ID, []PlanStatus{StatusApproved}, StatusRunning)
 	_ = ps.SetStatus(ctx, p2.ID, []PlanStatus{StatusRunning}, StatusFailed)
+	// 正常执行失败路径已由执行器释放项目锁；无处置在跑时 Resolve 行为不变。
+	if _, err := db.ExecContext(ctx, `DELETE FROM project_locks WHERE plan_id = ?`, p2.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := ps.ResolveFailed(authCtx, p2.ID, "手动切回并恢复"); err != nil {
 		t.Fatalf("ResolveFailed failed: %v", err)
+	}
+}
+
+func TestValidate_RejectsConcreteRenderedDirDeletionInRollback(t *testing.T) {
+	now := time.Now().UTC()
+	depHealthy := map[string][]probe.CellReport{"api": {{Status: probe.StatusHealthy}}}
+	inv, p := sampleInvAndPlan(now)
+	p.Waves[0].Targets[0].Rollback[0].Run = "rm -r -f /srv/portal"
+	if errs := Validate(p, inv, depHealthy, now); len(errs) == 0 {
+		t.Fatal("expected post-render lint to reject concrete dir deletion inside rollback")
+	}
+}
+
+func TestStore_ApprovePlanAtomicallyReservesProjectLock(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "plan-lock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	ps := NewStore(db)
+	ctx := context.Background()
+	authCtx := auth.WithPrincipal(ctx, auth.Principal{Actor: "口令持有人", SourceIP: "10.0.0.9", Authenticated: true})
+
+	for _, id := range []string{"plan-lock-a", "plan-lock-b"} {
+		p := &Plan{ID: id, Project: "portal", Ref: "v1", Version: "v1"}
+		if err := ps.CreateDraft(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		if err := ps.MarkPendingApproval(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	planA, _ := ps.Get(ctx, "plan-lock-a")
+	planB, _ := ps.Get(ctx, "plan-lock-b")
+
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, item := range []*Plan{planA, planB} {
+		wg.Add(1)
+		go func(p *Plan) {
+			defer wg.Done()
+			errs <- ps.ApprovePlan(authCtx, p.ID, p.Hash)
+		}(item)
+	}
+	wg.Wait()
+	close(errs)
+
+	var okCount, busyCount int
+	for err := range errs {
+		if err == nil {
+			okCount++
+		} else if errors.Is(err, ErrProjectBusy) {
+			busyCount++
+		} else {
+			t.Fatalf("unexpected approve error: %v", err)
+		}
+	}
+	if okCount != 1 || busyCount != 1 {
+		t.Fatalf("ok=%d busy=%d, want exactly one success and one ErrProjectBusy", okCount, busyCount)
+	}
+
+	gotA, _ := ps.Get(ctx, "plan-lock-a")
+	gotB, _ := ps.Get(ctx, "plan-lock-b")
+	winner := gotA
+	loser := gotB
+	if gotB.Status == StatusApproved {
+		winner, loser = gotB, gotA
+	}
+	if winner.Status != StatusApproved || loser.Status != StatusPendingApproval {
+		t.Fatalf("winner=%s loser=%s, want approved/pending_approval", winner.Status, loser.Status)
+	}
+	var lockPlanID string
+	if err := db.QueryRowContext(ctx, `SELECT plan_id FROM project_locks WHERE project = ?`, "portal").Scan(&lockPlanID); err != nil {
+		t.Fatalf("expected one project lock: %v", err)
+	}
+	if lockPlanID != winner.ID {
+		t.Fatalf("project lock owned by %q, want winner %q", lockPlanID, winner.ID)
+	}
+
+	// 撤回已批准计划必须释放占位锁，允许下一份计划批准。
+	if err := ps.CancelApproved(authCtx, winner.ID); err != nil {
+		t.Fatalf("CancelApproved: %v", err)
+	}
+	var locks int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(1) FROM project_locks WHERE project = ?`, "portal").Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("project_locks after cancel = %d, want 0", locks)
+	}
+	if err := ps.ApprovePlan(authCtx, loser.ID, loser.Hash); err != nil {
+		t.Fatalf("approve loser after cancel: %v", err)
 	}
 }

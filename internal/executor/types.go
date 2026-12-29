@@ -8,8 +8,8 @@ import (
 	"github.com/qiq-mine/coordinator/internal/plan"
 )
 
-// ErrProjectBusy 表示同一项目已有正在运行的执行。
-var ErrProjectBusy = errors.New("project already has a running execution")
+// ErrProjectBusy 表示同一项目已有正在运行的执行或已批准占位。
+var ErrProjectBusy = plan.ErrProjectBusy
 
 // ErrShuttingDown 表示协调端正在优雅停机，不再接收新的执行。
 var ErrShuttingDown = errors.New("coordinator is shutting down")
@@ -81,6 +81,7 @@ type StepRecord struct {
 	StepName      string    `json:"stepName"`
 	Command       string    `json:"command"`
 	DeployStarted bool      `json:"deployStarted"`
+	Irreversible  bool      `json:"irreversible,omitempty"`
 	Status        string    `json:"status"`
 	ExitCode      int       `json:"exitCode"`
 	TimedOut      bool      `json:"timedOut"`

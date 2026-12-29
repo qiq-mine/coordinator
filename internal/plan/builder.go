@@ -158,6 +158,9 @@ func BuildFromIntent(
 				vars.Port = ""
 			}
 
+			if issues := runbook.LintSafetyWithDir(doc.Spec, cell.Server.OS, cell.Deployment.Dir); runbook.HasErrors(issues) {
+				return nil, fmt.Errorf("runbook safety lint failed for %s: %v", key, issues)
+			}
 			rendered, err := runbook.RenderSpec(doc.Spec, vars, cell.Server.OS)
 			if err != nil {
 				return nil, fmt.Errorf("render runbook for %s: %w", key, err)

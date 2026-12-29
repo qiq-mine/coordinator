@@ -15,6 +15,7 @@ var (
 	ErrNotFound     = errors.New("plan not found")
 	ErrHashMismatch = errors.New("plan hash mismatch")
 	ErrInvalidState = errors.New("plan status transition not allowed")
+	ErrProjectBusy  = errors.New("project already has a running execution")
 )
 
 // Store 持久化计划及其锁定状态机（SQLite 原子条件更新）。
@@ -82,7 +83,8 @@ func (s *Store) Supersede(ctx context.Context, planID string) error {
 	return nil
 }
 
-// ApprovePlan 强制校验已认证 Principal 与锁定哈希，原子条件更新状态为 approved。
+// ApprovePlan 强制校验已认证 Principal 与锁定哈希，并在同一事务内原子完成
+// 项目互斥校验、project_locks 批准占位与状态更新为 approved。
 func (s *Store) ApprovePlan(ctx context.Context, planID, hash string) error {
 	principal, err := auth.RequireAuthenticated(ctx)
 	if err != nil {
@@ -91,11 +93,46 @@ func (s *Store) ApprovePlan(ctx context.Context, planID, hash string) error {
 	if hash == "" {
 		return ErrHashMismatch
 	}
-	now := time.Now().UTC()
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	actor := principal.DisplayActor()
 
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var project, status, currentHash string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT project, status, hash FROM plans WHERE id = ?`, planID,
+	).Scan(&project, &status, &currentHash); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
+	}
+	if PlanStatus(status) != StatusPendingApproval {
+		return fmt.Errorf("%w: current status is %s", ErrInvalidState, status)
+	}
+	if currentHash != hash {
+		return ErrHashMismatch
+	}
+
+	// project_locks 的 project 主键保证跨进程原子互斥；
+	// 批准即占位，避免并发批准同项目两份计划后其中一份卡死在 approved。
+	res, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		project, planID, nowStr,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return fmt.Errorf("%w: %s", ErrProjectBusy, project)
+	}
+
+	res, err = tx.ExecContext(ctx, `
 UPDATE plans
 SET status = ?, approved_by = ?, approved_at = ?, updated_at = ?
 WHERE id = ? AND status = ? AND hash = ?`,
@@ -105,23 +142,49 @@ WHERE id = ? AND status = ? AND hash = ?`,
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 1 {
+	n, _ = res.RowsAffected()
+	if n != 1 {
+		return ErrInvalidState
+	}
+	return tx.Commit()
+}
+
+// FailApprovedStartup 在未配置执行器等无法启动执行的配置错误下，原子释放 approved 计划的
+// 批准占位锁并将其置为 failed，避免合法批准永久占用 project_locks。仅处理仍为 approved 的计划。
+func (s *Store) FailApprovedStartup(ctx context.Context, planID, reason string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var project string
+	err = tx.QueryRowContext(ctx, `SELECT project FROM plans WHERE id = ? AND status = ?`,
+		planID, string(StatusApproved)).Scan(&project)
+	if err == sql.ErrNoRows {
 		return nil
 	}
-
-	// 区分错误原因
-	p, getErr := s.Get(ctx, planID)
-	if getErr != nil {
-		return getErr
+	if err != nil {
+		return err
 	}
-	if p.Status != StatusPendingApproval {
-		return fmt.Errorf("%w: current status is %s", ErrInvalidState, p.Status)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE plans SET status = ?, resolution_note = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		string(StatusFailed), reason, now, planID, string(StatusApproved),
+	)
+	if err != nil {
+		return err
 	}
-	if p.Hash != hash {
-		return ErrHashMismatch
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return nil
 	}
-	return ErrInvalidState
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM project_locks WHERE project = ? AND plan_id = ?`, project, planID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RejectPlan 驳回待批准计划（需认证）。
@@ -145,20 +208,141 @@ func (s *Store) RejectPlan(ctx context.Context, planID, reason string) error {
 }
 
 // CancelApproved 撤回已批准但尚未执行的计划（需认证）。
+// 状态更新与释放批准占位的 project_locks 在同一事务中完成；
+// 若执行器已原子认领为 running，则条件更新失败，不会出现 cancelled/halted 分裂。
 func (s *Store) CancelApproved(ctx context.Context, planID string) error {
 	if _, err := auth.RequireAuthenticated(ctx); err != nil {
 		return err
 	}
-	return s.transition(ctx, planID, StatusApproved, StatusCancelled)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var project string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT project FROM plans WHERE id = ? AND status = ?`,
+		planID, string(StatusApproved),
+	).Scan(&project); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrInvalidState
+		}
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE plans SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		string(StatusCancelled), now, planID, string(StatusApproved),
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return ErrInvalidState
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM project_locks WHERE project = ? AND plan_id = ?`,
+		project, planID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ResumeHalted 将 halted 计划重新置为 approved，并在同一事务内像批准路径一样原子占位 project_locks。
+// 若项目忙则保持 halted 且不覆盖任何锁，调用方可稍后重试。
+func (s *Store) ResumeHalted(ctx context.Context, planID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var project, status string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT project, status FROM plans WHERE id = ?`, planID,
+	).Scan(&project, &status); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
+	}
+	if PlanStatus(status) != StatusHalted {
+		return fmt.Errorf("%w: resume requires halted plan, current status is %s", ErrInvalidState, status)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO project_locks(project, plan_id, acquired_at) VALUES(?, ?, ?)`,
+		project, planID, nowStr,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		var owner string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT plan_id FROM project_locks WHERE project = ?`, project,
+		).Scan(&owner); err != nil {
+			return err
+		}
+		if owner != planID {
+			return fmt.Errorf("%w: %s", ErrProjectBusy, project)
+		}
+	}
+	res, err = tx.ExecContext(ctx,
+		`UPDATE plans SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		string(StatusApproved), nowStr, planID, string(StatusHalted),
+	)
+	if err != nil {
+		return err
+	}
+	n, _ = res.RowsAffected()
+	if n != 1 {
+		return ErrInvalidState
+	}
+	return tx.Commit()
 }
 
 // ResolveFailed 对回滚也失败的计划执行人工闭环并记录备注（需认证）。
+// 同一事务内检查该计划是否仍持有 project_locks：正常 failed 计划无锁，有锁说明
+// Dispose 回滚租约正在运行，此时必须拒绝并把项目置 busy，不修改计划状态。
 func (s *Store) ResolveFailed(ctx context.Context, planID, note string) error {
 	if _, err := auth.RequireAuthenticated(ctx); err != nil {
 		return err
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var project string
+	err = tx.QueryRowContext(ctx,
+		`SELECT project FROM plans WHERE id = ? AND status = ?`,
+		planID, string(StatusFailed),
+	).Scan(&project)
+	if err == sql.ErrNoRows {
+		return ErrInvalidState
+	}
+	if err != nil {
+		return err
+	}
+	var lockPlanID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT plan_id FROM project_locks WHERE plan_id = ? LIMIT 1`, planID,
+	).Scan(&lockPlanID)
+	if err == nil {
+		return fmt.Errorf("%w: %s (plan %s dispose rollback in progress)", ErrProjectBusy, project, planID)
+	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.ExecContext(ctx,
+	res, err := tx.ExecContext(ctx,
 		`UPDATE plans SET status = ?, resolution_note = ?, updated_at = ? WHERE id = ? AND status = ?`,
 		string(StatusResolved), note, now, planID, string(StatusFailed),
 	)
@@ -166,10 +350,10 @@ func (s *Store) ResolveFailed(ctx context.Context, planID, note string) error {
 		return err
 	}
 	n, _ := res.RowsAffected()
-	if n == 0 {
+	if n != 1 {
 		return ErrInvalidState
 	}
-	return nil
+	return tx.Commit()
 }
 
 // SetStatusUnsafe 供执行器内部在已持锁前提下更新状态（如 approved->running->succeeded/halted/failed）。

@@ -8,6 +8,7 @@ interface PlanCardProps {
   onApprove?: (id: string, hash: string) => void;
   onReject?: (id: string, reason: string) => void;
   onCancel?: (id: string) => void;
+  onStart?: (id: string) => void;
   onResolve?: (id: string, note: string) => void;
   onDispose?: (id: string, action: 'rollback' | 'continue') => void;
   onReviseRequest?: (planId: string, instruction: string) => void;
@@ -26,6 +27,7 @@ export function PlanCard({
   onApprove,
   onReject,
   onCancel,
+  onStart,
   onResolve,
   onDispose,
   onReviseRequest,
@@ -35,6 +37,7 @@ export function PlanCard({
   const [noteInput, setNoteInput] = useState('');
   const canApprove = plan.status === 'pending_approval';
   const canCancel = plan.status === 'approved';
+  const canStart = plan.status === 'approved';
   const canResolve = plan.status === 'failed';
   const canDispose = plan.status === 'halted' || plan.status === 'failed';
 
@@ -182,7 +185,7 @@ export function PlanCard({
       )}
 
       {/* 操作栏 */}
-      {(canApprove || canCancel || canResolve || canDispose) && (
+      {(canApprove || canCancel || canStart || canResolve || canDispose) && (
         <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-hairline)] pt-3">
           {canApprove && (
             <>
@@ -228,6 +231,11 @@ export function PlanCard({
           {canCancel && (
             <button type="button" disabled={busy} onClick={() => onCancel?.(plan.id)} className="btn-hairline px-3 py-2 text-xs">
               撤回已批准计划
+            </button>
+          )}
+          {canStart && (
+            <button type="button" disabled={busy} onClick={() => onStart?.(plan.id)} className="btn-hairline px-3 py-2 text-xs">
+              启动已批准计划
             </button>
           )}
           {canDispose && (

@@ -71,6 +71,16 @@ describe('PlanCard', () => {
     }
   });
 
+  it('offers manual start for approved plans and keeps cancel available', () => {
+    const onStart = vi.fn();
+    const onCancel = vi.fn();
+    render(<PlanCard plan={{ ...samplePlan, status: 'approved' }} onStart={onStart} onCancel={onCancel} />);
+    fireEvent.click(screen.getByRole('button', { name: '启动已批准计划' }));
+    fireEvent.click(screen.getByRole('button', { name: '撤回已批准计划' }));
+    expect(onStart).toHaveBeenCalledWith('plan-101');
+    expect(onCancel).toHaveBeenCalledWith('plan-101');
+  });
+
   it('offers rollback and continue actions for a halted plan', () => {
     const onDispose = vi.fn();
     render(<PlanCard plan={{ ...samplePlan, status: 'halted' }} onDispose={onDispose} />);

@@ -162,6 +162,19 @@ export function App() {
     }
   };
 
+  const handleStart = async (id: string) => {
+    setBusy(true);
+    try {
+      await api.startPlan(id);
+      pushToast('success', '已启动批准计划', '执行器将按锁定快照开始发布');
+      await refresh();
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDispose = async (id: string, action: 'rollback' | 'continue') => {
     setBusy(true);
     try {
@@ -249,6 +262,7 @@ export function App() {
             onApprove={(id, h) => void handleApprove(id, h)}
             onReject={(id, r) => void handleReject(id, r)}
             onCancel={(id) => void handleCancel(id)}
+            onStart={(id) => void handleStart(id)}
             onResolve={(id, n) => void handleResolve(id, n)}
             onDispose={(id, action) => void handleDispose(id, action)}
           />
@@ -294,6 +308,7 @@ export function App() {
                     onApprove={(id, h) => void handleApprove(id, h)}
                     onReject={(id, r) => void handleReject(id, r)}
                     onCancel={(id) => void handleCancel(id)}
+                    onStart={(id) => void handleStart(id)}
                     onResolve={(id, n) => void handleResolve(id, n)}
                     onDispose={(id, action) => void handleDispose(id, action)}
                     onReviseRequest={(id, inst) => void handleSend(`修改计划 ${id}：${inst}`)}
@@ -307,6 +322,7 @@ export function App() {
                 plans={plans}
                 liveStepsByPlan={liveStepsByPlan}
                 onCancel={(id) => void handleCancel(id)}
+                onStart={(id) => void handleStart(id)}
                 onResolve={(id, n) => void handleResolve(id, n)}
                 onDispose={(id, action) => void handleDispose(id, action)}
               />

@@ -244,6 +244,15 @@ v1.0.0
 			"echo `whoami`",
 			"echo hi > /tmp/pwn",
 			"cat VERSION\nwhoami",
+			"cat VERSION)",
+			"cat VERSION( )",
+			"echo hi)",
+			"echo hi(",
+			"echo {id}",
+			"echo }",
+			"cat ${HOME}/.ssh/id_rsa",
+			"cat VERSION && echo }",
+			"rm -rf /",
 		}
 		for _, cmd := range badCmds {
 			cell := inventory.CellView{

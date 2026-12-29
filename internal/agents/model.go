@@ -15,6 +15,8 @@ import (
 	"github.com/qiq-mine/coordinator/internal/redact"
 )
 
+const defaultModelTimeout = 3 * time.Minute
+
 // ErrModelNotConfigured 表示未配置模型接口环境变量，系统将以离线安全模式降级。
 var ErrModelNotConfigured = errors.New("model endpoint not configured")
 
@@ -34,6 +36,8 @@ type OpenAICompatModel struct {
 	BaseURL  string
 	APIKey   string
 	Model    string
+	Thinking string // disabled | enabled；空值表示不向接口发送 thinking 字段
+	Timeout  time.Duration
 	Client   *http.Client
 	Scrubber *redact.Scrubber
 }
@@ -42,24 +46,10 @@ func (m *OpenAICompatModel) Complete(ctx context.Context, systemPrompt, userProm
 	if strings.TrimSpace(m.BaseURL) == "" || strings.TrimSpace(m.Model) == "" {
 		return "", ErrModelNotConfigured
 	}
-	client := m.Client
-	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
-	}
-	scrubber := m.Scrubber
-	if scrubber == nil {
-		scrubber = redact.NewScrubber()
-	}
+	client := m.httpClient()
+	scrubber := m.scrubber()
 
-	reqBody := map[string]any{
-		"model": m.Model,
-		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userPrompt},
-		},
-		"temperature": 0.1,
-	}
-	raw, err := json.Marshal(reqBody)
+	raw, err := json.Marshal(m.requestBody(systemPrompt, userPrompt, false))
 	if err != nil {
 		return "", err
 	}
@@ -95,29 +85,15 @@ func (m *OpenAICompatModel) Complete(ctx context.Context, systemPrompt, userProm
 }
 
 // Stream 以 OpenAI 兼容 SSE 调用 Chat Completions，按 delta 回调增量文本并返回完整拼接结果。
+// 部分国内模型（如智谱 GLM）会把思考过程放在 reasoning_content，content 可能为空；此时回退到非流式 Complete。
 func (m *OpenAICompatModel) Stream(ctx context.Context, systemPrompt, userPrompt string, onDelta func(string) error) (string, error) {
 	if strings.TrimSpace(m.BaseURL) == "" || strings.TrimSpace(m.Model) == "" {
 		return "", ErrModelNotConfigured
 	}
-	client := m.Client
-	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
-	}
-	scrubber := m.Scrubber
-	if scrubber == nil {
-		scrubber = redact.NewScrubber()
-	}
+	client := m.httpClient()
+	scrubber := m.scrubber()
 
-	reqBody := map[string]any{
-		"model": m.Model,
-		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userPrompt},
-		},
-		"temperature": 0.1,
-		"stream":      true,
-	}
-	raw, err := json.Marshal(reqBody)
+	raw, err := json.Marshal(m.requestBody(systemPrompt, userPrompt, true))
 	if err != nil {
 		return "", err
 	}
@@ -183,5 +159,45 @@ func (m *OpenAICompatModel) Stream(ctx context.Context, systemPrompt, userPrompt
 	if err := scanner.Err(); err != nil {
 		return full.String(), fmt.Errorf("read model stream: %s", scrubber.Scrub(err.Error()))
 	}
+	if strings.TrimSpace(full.String()) == "" {
+		return m.Complete(ctx, systemPrompt, userPrompt)
+	}
 	return full.String(), nil
+}
+
+func (m *OpenAICompatModel) requestBody(systemPrompt, userPrompt string, stream bool) map[string]any {
+	body := map[string]any{
+		"model": m.Model,
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+		"temperature": 0.1,
+	}
+	if stream {
+		body["stream"] = true
+	}
+	switch strings.ToLower(strings.TrimSpace(m.Thinking)) {
+	case "disabled", "enabled":
+		body["thinking"] = map[string]string{"type": strings.ToLower(strings.TrimSpace(m.Thinking))}
+	}
+	return body
+}
+
+func (m *OpenAICompatModel) httpClient() *http.Client {
+	if m.Client != nil {
+		return m.Client
+	}
+	timeout := m.Timeout
+	if timeout <= 0 {
+		timeout = defaultModelTimeout
+	}
+	return &http.Client{Timeout: timeout}
+}
+
+func (m *OpenAICompatModel) scrubber() *redact.Scrubber {
+	if m.Scrubber != nil {
+		return m.Scrubber
+	}
+	return redact.NewScrubber()
 }

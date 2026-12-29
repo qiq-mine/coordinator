@@ -52,6 +52,10 @@ func probeToolCall(ctx context.Context, cfg ModelConfig) error {
 		},
 		"tool_choice": "auto",
 	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Thinking)) {
+	case "disabled", "enabled":
+		reqBody["thinking"] = map[string]string{"type": strings.ToLower(strings.TrimSpace(cfg.Thinking))}
+	}
 	raw, err := json.Marshal(reqBody)
 	if err != nil {
 		return err

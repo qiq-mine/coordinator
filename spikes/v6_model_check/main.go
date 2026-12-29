@@ -26,9 +26,10 @@ func run(getenv func(string) string, stderr interface{ Write([]byte) (int, error
 		BaseURL:  cfg.BaseURL,
 		APIKey:   cfg.APIKey,
 		Model:    cfg.Name,
+		Thinking: cfg.Thinking,
 		Scrubber: scrubber,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	if err := CheckToolCallStability(ctx, cfg, toolCallRounds); err != nil {
 		fmt.Fprintln(stderr, scrubber.Scrub("V6 工具调用检查失败: "+err.Error()))

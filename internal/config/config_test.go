@@ -40,6 +40,9 @@ func TestLoadFromEnv_DefaultsAndRequired(t *testing.T) {
 		if cfg.PatrolInterval.String() != "30m0s" {
 			t.Errorf("PatrolInterval = %v, want 30m0s", cfg.PatrolInterval)
 		}
+		if cfg.ModelTimeout.String() != "3m0s" {
+			t.Errorf("ModelTimeout = %v, want 3m0s", cfg.ModelTimeout)
+		}
 		if cfg.MinWatchdogThreshold.String() != "5m0s" {
 			t.Errorf("MinWatchdogThreshold = %v, want 5m0s", cfg.MinWatchdogThreshold)
 		}
@@ -130,6 +133,36 @@ func TestSecrets_IncludesResolvedArtifactStoreCredential(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("Secrets() = %v, want artifact store credential", cfg.Secrets())
+	}
+}
+
+func TestLoadFromEnv_ZhipuDefaultsThinkingDisabled(t *testing.T) {
+	env := map[string]string{
+		"COORDINATOR_INVENTORY_REPO_URL": "https://gitlab.internal/ops/inv.git",
+		"COORDINATOR_OPERATOR_TOKEN":     "super-secret-operator-token",
+		"COORDINATOR_MODEL_BASE_URL":     "https://open.bigmodel.cn/api/paas/v4",
+		"COORDINATOR_MODEL_NAME":         "glm-5.3-flash",
+	}
+	cfg, err := LoadFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelThinking != "disabled" {
+		t.Fatalf("ModelThinking = %q, want disabled for bigmodel.cn", cfg.ModelThinking)
+	}
+
+	env["COORDINATOR_MODEL_THINKING"] = "enabled"
+	cfg, err = LoadFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelThinking != "enabled" {
+		t.Fatalf("explicit thinking = %q, want enabled", cfg.ModelThinking)
+	}
+
+	env["COORDINATOR_MODEL_THINKING"] = "maybe"
+	if _, err := LoadFromEnv(func(k string) string { return env[k] }); err == nil {
+		t.Fatal("expected error for invalid thinking mode")
 	}
 }
 

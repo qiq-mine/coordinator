@@ -1,0 +1,90 @@
+#!/bin/sh
+# Start/stop/restart the simulated portal process for one deploy directory.
+set -eu
+
+DIR="${1:-}"
+PORT="${2:-}"
+ACTION="${3:-}"
+if [ -z "$DIR" ] || [ -z "$PORT" ] || [ -z "$ACTION" ]; then
+  echo "usage: portalctl <dir> <port> <start|stop|restart|status>" >&2
+  exit 2
+fi
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+PIDFILE="$DIR/portal.pid"
+LOGFILE="$DIR/portal.log"
+SERVER="$ROOT/bin/portal_server.py"
+
+is_running() {
+  if [ -f "$PIDFILE" ]; then
+    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+stop_portal() {
+  if is_running; then
+    pid="$(cat "$PIDFILE")"
+    kill "$pid" 2>/dev/null || true
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+      i=$((i + 1))
+      sleep 0.1
+    done
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PIDFILE"
+}
+
+start_portal() {
+  mkdir -p "$DIR"
+  if is_running; then
+    return 0
+  fi
+  python3 - "$SERVER" "$DIR" "$PORT" "$LOGFILE" "$PIDFILE" <<'PY'
+import subprocess, sys
+server, directory, port, logfile, pidfile = sys.argv[1:]
+log = open(logfile, "a")
+proc = subprocess.Popen(
+    ["python3", server, directory, port],
+    stdout=log,
+    stderr=log,
+    start_new_session=True,
+)
+open(pidfile, "w").write(str(proc.pid))
+PY
+  i=0
+  while [ "$i" -lt 30 ]; do
+    if curl -fsS -o /dev/null --max-time 1 "http://127.0.0.1:${PORT}/healthz"; then
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  echo "portal on port $PORT did not become healthy" >&2
+  return 1
+}
+
+case "$ACTION" in
+  start) start_portal ;;
+  stop) stop_portal ;;
+  restart)
+    stop_portal
+    start_portal
+    ;;
+  status)
+    if is_running; then
+      echo active
+    else
+      echo inactive
+      exit 1
+    fi
+    ;;
+  *)
+    echo "unknown action $ACTION" >&2
+    exit 2
+    ;;
+esac

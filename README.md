@@ -21,6 +21,8 @@ go build -o bin/coordinator ./cmd/coordinator
 
 也可用 `make web-build && make test && make vet && make build`。
 
+没有内网机器时，可用 [scripts/local-sim](scripts/local-sim/README.md) 在本机 SSH 上模拟灰度/正式两波发布。
+
 本地试跑需要可克隆的清单仓库、操作口令和数据目录。示例：
 
 ```bash

@@ -24,7 +24,7 @@ export COORDINATOR_MODEL_NAME="..."
 go run ./spikes/v6_model_check
 ```
 
-当前开发环境仍未配置真实模型，**V6 真实模型实测尚未执行**，结论不得回填为通过。
+**2026-12-29 实测（macOS 本机）**：`COORDINATOR_MODEL_BASE_URL=https://open.bigmodel.cn/api/paas/v4`，`COORDINATOR_MODEL_NAME=glm-5.3-flash`，thinking disabled。`go run ./spikes/v6_model_check` 通过：连续 10 次 `read_inventory` 工具调用、连续 10 次结构化意图可解析、手册可通过 Parse 与 LintSafety。该 Key 请求 `glm-4.5` 时响应模型名也是 `glm-5.3-flash`。
 
 ## V3（内部机 opencode 执行接口）
 

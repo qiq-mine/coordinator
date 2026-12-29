@@ -40,6 +40,31 @@ export function App() {
       setCells(mx.cells ?? []);
       setPlans(pl.plans ?? []);
       setSuggestions(sg.suggestions ?? []);
+      const history = (pl.plans ?? []).filter((p) =>
+        ['approved', 'running', 'succeeded', 'halted', 'failed', 'resolved', 'cancelled', 'rejected'].includes(p.status),
+      );
+      const loaded = await Promise.all(
+        history.map(async (p) => {
+          try {
+            const runs = await api.planRuns(p.id);
+            const last = (runs.runs ?? []).at(-1);
+            if (!last) return [p.id, [] as StepRecord[]] as const;
+            const steps = await api.runSteps(last.id);
+            return [p.id, steps.steps ?? []] as const;
+          } catch {
+            return [p.id, [] as StepRecord[]] as const;
+          }
+        }),
+      );
+      setLiveStepsByPlan((prev) => {
+        const next = { ...prev };
+        for (const [id, steps] of loaded) {
+          if (steps.length >= (prev[id]?.length ?? 0)) {
+            next[id] = steps;
+          }
+        }
+        return next;
+      });
     } catch {
       // 保持当前视图
     }

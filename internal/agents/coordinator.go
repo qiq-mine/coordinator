@@ -247,7 +247,7 @@ func (r *Runtime) planWithCachedProbes(
 		intent.Project = project
 		if version != "" {
 			intent.Version = version
-			if intent.Ref == "" {
+			if intent.Ref == "" || strings.HasPrefix(intent.Ref, "plan-") {
 				intent.Ref = version
 			}
 		}

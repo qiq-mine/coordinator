@@ -21,6 +21,8 @@ go build -o bin/coordinator ./cmd/coordinator
 
 也可用 `make web-build && make test && make vet && make build`。
 
+没有内网机器时，可用 [scripts/local-sim](scripts/local-sim/README.md) 在本机 SSH 上模拟灰度/正式两波发布。
+
 本地试跑需要可克隆的清单仓库、操作口令和数据目录。示例：
 
 ```bash
@@ -44,9 +46,11 @@ set -a && source .env && set +a
 | `COORDINATOR_GITLAB_TOKEN` | 否 | 空 | 克隆/推送清单仓库的令牌，经 `GIT_ASKPASS` 注入 |
 | `COORDINATOR_OPERATOR_TOKEN` | 是 | — | 写接口与批准口令，只放请求头 |
 | `COORDINATOR_SECRET_ROOT` | 否 | 空 | 清单 `file:` 凭据密钥根目录；仅允许根目录内 `0600/0400` 普通文件，留空时拒绝全部 `file:` 凭据 |
-| `COORDINATOR_MODEL_BASE_URL` | 否 | 空 | OpenAI 兼容接口根路径 |
+| `COORDINATOR_MODEL_BASE_URL` | 否 | 空 | OpenAI 兼容接口根路径。智谱填 `https://open.bigmodel.cn/api/paas/v4` |
 | `COORDINATOR_MODEL_API_KEY` | 否 | 空 | 模型 API key |
-| `COORDINATOR_MODEL_NAME` | 否 | 空 | 模型名；与 Base URL 同时配置才启用对话规划 |
+| `COORDINATOR_MODEL_NAME` | 否 | 空 | 模型名；与 Base URL 同时配置才启用对话规划。智谱可用 `glm-5.3-flash` |
+| `COORDINATOR_MODEL_THINKING` | 否 | 空 | `disabled` \| `enabled`。留空时若 Base URL 含 `bigmodel.cn` 则默认 `disabled` |
+| `COORDINATOR_MODEL_TIMEOUT` | 否 | `3m` | 单次模型请求超时 |
 | `COORDINATOR_ARTIFACT_STORE_URL` | 否 | 空 | 产物存储根 URL；协调端只用来读元数据 |
 | `COORDINATOR_ARTIFACT_STORE_CREDENTIAL` | 否 | 空 | 产物存储凭据，或 `env:VAR` / `file:/path` 引用 |
 | `COORDINATOR_INVESTIGATE_MODE` | 否 | `allowlist` | `allowlist` \| `opencode` \| `disabled`。`opencode` 仅在目标机声明 `access.readOnlyAccount: true` 时可用，否则拒绝启用 |

@@ -67,6 +67,12 @@ func (r *Runtime) similarRunbooks(project string) string {
 // EnsureOnboardingDraft 在项目缺少任一目标 OS 手册时：参考已有探测和同类手册、起草并通过 Parse/LintSafety。
 func (r *Runtime) EnsureOnboardingDraft(ctx context.Context, intent plan.Intent, probeText string) (plan.Intent, error) {
 	if intent.Project == "" || len(r.missingRunbookOS(intent.Project)) == 0 {
+		// 已有手册时，模型常会顺手塞一份无法解析的草稿；丢掉它，继续复用仓库里的手册。
+		if strings.TrimSpace(intent.RunbookDraft) != "" {
+			if err := validateOnboardingDraft(intent.RunbookDraft, r.osNamesForProject(intent.Project)); err != nil {
+				intent.RunbookDraft = ""
+			}
+		}
 		return intent, nil
 	}
 	if strings.TrimSpace(intent.RunbookDraft) != "" {
@@ -86,7 +92,8 @@ func (r *Runtime) EnsureOnboardingDraft(ctx context.Context, intent plan.Intent,
 	}
 	similar := r.similarRunbooks(intent.Project)
 	sys := "你是首次接入助手。根据只读探测和同类项目手册起草部署手册 Markdown。" +
-		"必须包含唯一的 coordinator-runbook YAML 代码块，含 deploy/verify/rollback。" +
+		"必须包含唯一代码块，开头必须是 ```yaml coordinator-runbook 。" +
+		"代码块内 os 必须是映射，例如 os.linux.deploy/verify/rollback，不能写成 os: linux。" +
 		"使用 {{dir}}/releases/<version>/ 与 {{dir}}/current。部署第一步记录 previous.{{planID}}。下载必须校验 sha256。回滚只切回 previous。"
 	user := "项目：" + intent.Project + "\n版本：" + intent.Version + "\n\n只读探测结果：\n" + probeText
 	if similar != "" {

@@ -22,6 +22,8 @@ type Config struct {
 	ModelBaseURL            string
 	ModelAPIKey             string
 	ModelName               string
+	ModelThinking           string
+	ModelTimeout            time.Duration
 	OperatorToken           string
 	SecretRoot              string
 	ArtifactStoreURL        string
@@ -56,6 +58,7 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 		ModelBaseURL:            strings.TrimSpace(getenv("COORDINATOR_MODEL_BASE_URL")),
 		ModelAPIKey:             strings.TrimSpace(getenv("COORDINATOR_MODEL_API_KEY")),
 		ModelName:               strings.TrimSpace(getenv("COORDINATOR_MODEL_NAME")),
+		ModelThinking:           strings.ToLower(strings.TrimSpace(getenv("COORDINATOR_MODEL_THINKING"))),
 		OperatorToken:           strings.TrimSpace(getenv("COORDINATOR_OPERATOR_TOKEN")),
 		SecretRoot:              strings.TrimSpace(getenv("COORDINATOR_SECRET_ROOT")),
 		ArtifactStoreURL:        strings.TrimSpace(getenv("COORDINATOR_ARTIFACT_STORE_URL")),
@@ -92,6 +95,17 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	}
 	if cfg.RollbackTimeout, err = parseDuration(getenv, "COORDINATOR_ROLLBACK_TIMEOUT", 5*time.Minute); err != nil {
 		return Config{}, err
+	}
+	if cfg.ModelTimeout, err = parseDuration(getenv, "COORDINATOR_MODEL_TIMEOUT", 3*time.Minute); err != nil {
+		return Config{}, err
+	}
+	switch cfg.ModelThinking {
+	case "", "disabled", "enabled":
+	default:
+		return Config{}, fmt.Errorf("invalid COORDINATOR_MODEL_THINKING %q (want disabled|enabled)", cfg.ModelThinking)
+	}
+	if cfg.ModelThinking == "" && strings.Contains(strings.ToLower(cfg.ModelBaseURL), "bigmodel.cn") {
+		cfg.ModelThinking = "disabled"
 	}
 
 	secret, err := resolveArtifactStoreSecret(cfg.ArtifactStoreCredential, getenv, os.ReadFile)

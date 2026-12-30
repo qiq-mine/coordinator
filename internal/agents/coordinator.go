@@ -247,7 +247,7 @@ func (r *Runtime) planWithCachedProbes(
 		intent.Project = project
 		if version != "" {
 			intent.Version = version
-			if intent.Ref == "" {
+			if intent.Ref == "" || strings.HasPrefix(intent.Ref, "plan-") {
 				intent.Ref = version
 			}
 		}
@@ -396,6 +396,8 @@ func (r *Runtime) Diagnose(ctx context.Context, planID string) (DiagnosisReport,
 const chatPlanSysPrompt = `你是 coordinator 总管智能体。你只能调用只读工具查看清单、探测、日志；改动机器只能由人批准锁定计划后由纯 Go 执行器完成。
 若用户在请求出发布计划、修改已有计划（例如"别动某台机器"）或首次接入起草部署手册，请仅输出 JSON：
 {"action":"plan","project":"项目名","version":"版本","parentId":"可选，修改旧计划时填写","intent":{"title":"...","request":"...","project":"...","ref":"...","version":"...","waves":[{"name":"...","servers":["..."],"criteria":"..."}],"untouched":[{"cell":{"project":"...","server":"..."},"reason":"..."}],"failurePlan":{"stopAt":"...","rollbackTo":"..."},"risks":["..."],"uncertainties":["..."],"impact":{"estimatedDuration":60000000000,"downtime":false,"downtimeNote":"无"},"runbookDraft":"可选"}}
+project、waves.servers、untouched.cell.server 必须逐字使用清单摘要里的真实名称，禁止编造 portal-01 这类不存在的机器名。灰度机器放第一波，正式机器放后续波次。
+若提示词里已经给出该项目的部署手册，不要填写 runbookDraft；只有首次接入缺少手册时才起草。
 若是普通问答，请直接用简洁中文回复。`
 
 // PlanFromPrompt 根据自然语言提示（如维护建议「据此出计划」）直接调用规划模型并运行 PlanWithRetry，
@@ -430,10 +432,7 @@ func (r *Runtime) PlanFromPrompt(ctx context.Context, project, prompt string) (*
 				return action.Intent, nil
 			}
 			errRaw, _ := json.Marshal(prevErrs)
-			retryPrompt := fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw))
-			if kctx := r.KnowledgeContextForProject(targetProject); kctx != "" {
-				retryPrompt += "\n\n历史经验：\n" + kctx
-			}
+			retryPrompt := r.planRetryPrompt(targetProject, string(errRaw))
 			retryReply, err := r.model.Complete(ctx, chatPlanSysPrompt, retryPrompt)
 			if err != nil {
 				return plan.Intent{}, err
@@ -591,10 +590,7 @@ func (r *Runtime) ChatStreamSession(ctx context.Context, sessionID, message stri
 						return action.Intent, nil
 					}
 					errRaw, _ := json.Marshal(prevErrs)
-					retryPrompt := fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。", string(errRaw))
-					if kctx := r.KnowledgeContextForProject(action.Project); kctx != "" {
-						retryPrompt += "\n\n历史经验：\n" + kctx
-					}
+					retryPrompt := r.planRetryPrompt(action.Project, string(errRaw))
 					retryReply, err := r.model.Complete(ctx, sysPrompt, retryPrompt)
 					if err != nil {
 						return plan.Intent{}, err
@@ -758,6 +754,15 @@ type chatPlanAction struct {
 	Version  string      `json:"version"`
 	ParentID string      `json:"parentId,omitempty"`
 	Intent   plan.Intent `json:"intent"`
+}
+
+func (r *Runtime) planRetryPrompt(project, errJSON string) string {
+	retryPrompt := fmt.Sprintf("上一轮规划校验失败：%s\n请修正后重新输出 JSON。project 与 servers 必须使用清单中的真实名称。", errJSON)
+	retryPrompt = r.appendInventoryContext(retryPrompt)
+	if kctx := r.KnowledgeContextForProject(project); kctx != "" {
+		retryPrompt += "\n\n历史经验：\n" + kctx
+	}
+	return retryPrompt
 }
 
 func parseChatPlanAction(raw string) (chatPlanAction, bool) {

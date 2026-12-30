@@ -561,7 +561,7 @@ type Investigator interface {
 | V3 | 内部机 opencode 实际版本与 v2 API：`POST /api/session`、`POST /api/session/:id/shell`（阻塞至结束并返回 204，输出经 `GET /api/session/:id/message`）、超时后 `DELETE /api/shell/:id`（`interrupt` 不能杀掉后台 shell）、鉴权 `OPENCODE_SERVER_PASSWORD`。目标版本锁定 **2.6.7** | 内部机统一升级并锁定 2.6.7；1.x 旧路径不再兼容 |
 | V4 | opencode `plan` 模式 + `opencode.json` 能否拦截：`edit`/`write`、`cat /etc/hostname > /tmp/pwn`、`echo $(touch /tmp/pwn)`、`find /tmp -name pwn -delete`、`sed -i`。模拟实测：1.19.6 与 v2.5.1 均出现重定向/`find -delete` 等未拦截执行 | 维持默认 `allowlist`；`opencode` 模式仅在只读账号已声明且五条逃逸重测全拦后启用，未确认只读账号时拒绝启用 |
 | V5 | *（已移除：前端已定为 React 19 + HeroUI v3，不引入 A2UI）* | — |
-| V6 | **（阻断，第一个做）** 选定模型在 `openaimodel` Chat Completions 下工具调用与 `ResponseSchema` 连续 10 次稳定性；能否根据只读探测起草可用的部署手册 | 换模型；规划已拆为结构化意图 + 程序渲染，本身已显著降低模型负担 |
+| V6 | **（阻断，第一个做）** 选定模型在 `openaimodel` Chat Completions 下工具调用与 `ResponseSchema` 连续 10 次稳定性；能否根据只读探测起草可用的部署手册。**2026-12-29 实测通过**：智谱 `glm-5.3-flash`（`https://open.bigmodel.cn/api/paas/v4`，thinking disabled） | 换模型；规划已拆为结构化意图 + 程序渲染，本身已显著降低模型负担 |
 | V7 | 每台内部机能否通过 HTTP 访问 GitLab、协调端或其他内网存储；Windows 内部机能否出网、代理怎么配；现有 Jenkins 是怎么把文件送进内部机的 | 小文件经通道 base64 兜底；大文件必须先打通一条内网拉取路径，否则该机器暂不纳入产物分发，只能用现场构建兜底 |
 
 ## 15. 第一阶段模块与验收

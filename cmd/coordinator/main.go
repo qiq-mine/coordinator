@@ -92,6 +92,8 @@ func main() {
 			BaseURL:  cfg.ModelBaseURL,
 			APIKey:   cfg.ModelAPIKey,
 			Model:    cfg.ModelName,
+			Thinking: cfg.ModelThinking,
+			Timeout:  cfg.ModelTimeout,
 			Scrubber: scrubber,
 		}
 	}

@@ -23,7 +23,7 @@ AI Native 的发布与维护工具，只服务自己和团队的现有项目，�
 | --- | --- |
 | 智能体框架 | 第一阶段不引入 Google ADK Go，使用现有 OpenAI 兼容客户端补齐能力。决定与理由见下方「智能体实现偏差」 |
 | 前端与视觉规范 | `Vite + React 19 + TypeScript + Tailwind CSS v4 + HeroUI v3`，构建静态产物经 Go `embed` 打入单二进制；视觉严格遵循根目录 [DESIGN.md](../DESIGN.md)（Claude 暖米色画布、深色代码/终端窗、珊瑚橙主按钮的 Claude Code 风格），不引入 A2UI |
-| 模型接入 | 待定（可用：国内模型、内网自部署模型）。**第一阶段开工前必须定**：模型不定，规划、诊断、首次接入都没法验证 |
+| 模型接入 | 第一阶段可用智谱 BigModel `glm-5.3-flash`（OpenAI 兼容 `https://open.bigmodel.cn/api/paas/v4`）。2026-12-29 V6 实测通过。内网自部署模型仍可替换，只要接口兼容 |
 | 产物存储 | Electron 安装包放 RustFS（兼容 S3），不进 Git；计划只记版本、地址、sha256、大小。其他产物的存放与内部机的分发方式待定 |
 | 协调端部署 | 内网一台机器，需同时能访问内部机的 opencode、外部机的 SSH、GitLab |
 

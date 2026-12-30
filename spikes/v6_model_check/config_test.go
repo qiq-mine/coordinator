@@ -32,8 +32,26 @@ func TestLoadModelConfig_ReadsTrimmedValues(t *testing.T) {
 	if cfg.BaseURL != "https://model.example/v1" || cfg.Name != "demo-model" || cfg.APIKey != "sk-test-secret-key" {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
+	if cfg.Thinking != "" {
+		t.Fatalf("Thinking = %q, want empty for generic endpoint", cfg.Thinking)
+	}
 	if strings.Contains(cfg.PublicSummary(), cfg.APIKey) {
 		t.Fatal("PublicSummary must not include API key")
+	}
+}
+
+func TestLoadModelConfig_ZhipuDefaultsThinkingDisabled(t *testing.T) {
+	env := map[string]string{
+		"COORDINATOR_MODEL_BASE_URL": "https://open.bigmodel.cn/api/paas/v4",
+		"COORDINATOR_MODEL_API_KEY":  "sk-test-secret-key",
+		"COORDINATOR_MODEL_NAME":     "glm-5.3-flash",
+	}
+	cfg, err := LoadModelConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Thinking != "disabled" {
+		t.Fatalf("Thinking = %q, want disabled", cfg.Thinking)
 	}
 }
 

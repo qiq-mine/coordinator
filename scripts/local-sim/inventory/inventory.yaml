@@ -1,0 +1,51 @@
+servers:
+  - name: mac-canary-1
+    address: 127.0.0.1
+    os: linux
+    access:
+      type: ssh
+      user: lume
+      port: 22
+      credential: file:/Users/lume/coordinator-sim/keys/localhost
+    tags: [灰度]
+
+  - name: mac-prod-1
+    address: 127.0.0.1
+    os: linux
+    access:
+      type: ssh
+      user: lume
+      port: 22
+      credential: file:/Users/lume/coordinator-sim/keys/localhost
+    tags: [正式]
+
+projects:
+  - name: portal
+    type: web
+    repo: frontend/portal
+    branch: main
+    build:
+      where: ci
+      artifact: http://127.0.0.1:18090/portal/{{version}}.tar.gz
+    verify: canary-then-prod
+    rollback: 切回上一版本目录
+    healthUrl: http://127.0.0.1:18080/healthz
+    notes: 本机 macOS 模拟环境，灰度与正式共用 SSH，目录和端口分开。
+
+deployments:
+  - project: portal
+    server: mac-canary-1
+    dir: /Users/lume/coordinator-sim/srv/portal-canary
+    port: 18080
+    service: portal-canary
+    tags: [灰度]
+    keepReleases: 3
+    healthUrl: http://127.0.0.1:18080/healthz
+  - project: portal
+    server: mac-prod-1
+    dir: /Users/lume/coordinator-sim/srv/portal-prod
+    port: 18081
+    service: portal-prod
+    tags: [正式]
+    keepReleases: 3
+    healthUrl: http://127.0.0.1:18081/healthz

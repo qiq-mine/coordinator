@@ -7,9 +7,10 @@ import (
 
 // ModelConfig 保存 V6 实测所需的模型接口配置。APIKey 不得写入日志。
 type ModelConfig struct {
-	BaseURL string
-	APIKey  string
-	Name    string
+	BaseURL  string
+	APIKey   string
+	Name     string
+	Thinking string
 }
 
 // LoadModelConfig 从 getenv 读取 COORDINATOR_MODEL_BASE_URL / COORDINATOR_MODEL_API_KEY / COORDINATOR_MODEL_NAME。
@@ -19,9 +20,13 @@ func LoadModelConfig(getenv func(string) string) (ModelConfig, error) {
 		return ModelConfig{}, fmt.Errorf("getenv is nil")
 	}
 	cfg := ModelConfig{
-		BaseURL: strings.TrimSpace(getenv("COORDINATOR_MODEL_BASE_URL")),
-		APIKey:  strings.TrimSpace(getenv("COORDINATOR_MODEL_API_KEY")),
-		Name:    strings.TrimSpace(getenv("COORDINATOR_MODEL_NAME")),
+		BaseURL:  strings.TrimSpace(getenv("COORDINATOR_MODEL_BASE_URL")),
+		APIKey:   strings.TrimSpace(getenv("COORDINATOR_MODEL_API_KEY")),
+		Name:     strings.TrimSpace(getenv("COORDINATOR_MODEL_NAME")),
+		Thinking: strings.ToLower(strings.TrimSpace(getenv("COORDINATOR_MODEL_THINKING"))),
+	}
+	if cfg.Thinking == "" && strings.Contains(strings.ToLower(cfg.BaseURL), "bigmodel.cn") {
+		cfg.Thinking = "disabled"
 	}
 	var missing []string
 	if cfg.BaseURL == "" {

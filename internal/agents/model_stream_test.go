@@ -1,9 +1,11 @@
 package agents
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -81,8 +83,17 @@ func TestOpenAICompatModel_SendsThinkingAndFallsBackWhenStreamHasNoContent(t *te
 	}))
 	defer srv.Close()
 
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
 	m := &OpenAICompatModel{BaseURL: srv.URL, APIKey: "sk-stream-test", Model: "glm-5.3-flash", Thinking: "disabled"}
-	full, err := m.Stream(context.Background(), "sys", "hi", nil)
+	var deltas []string
+	full, err := m.Stream(context.Background(), "sys", "hi", func(d string) error {
+		deltas = append(deltas, d)
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,5 +105,11 @@ func TestOpenAICompatModel_SendsThinkingAndFallsBackWhenStreamHasNoContent(t *te
 	}
 	if completeCalls != 1 {
 		t.Fatalf("completeCalls = %d, want 1", completeCalls)
+	}
+	if len(deltas) != 1 || deltas[0] != "fallback-ok" {
+		t.Fatalf("fallback deltas = %#v, want [fallback-ok]", deltas)
+	}
+	if !strings.Contains(logBuf.String(), "falling back to non-stream Complete") {
+		t.Fatalf("expected fallback log, got %q", logBuf.String())
 	}
 }

@@ -42,7 +42,7 @@ os:
           set -e
           cd {{dir}}
           ln -sfn releases/{{version}} current
-          /Users/lume/coordinator-sim/bin/portalctl {{dir}} {{port}} restart
+          __COORDINATOR_SIM_DIR__/bin/portalctl {{dir}} {{port}} restart
     verify:
       - name: 健康检查
         timeout: 1m
@@ -55,5 +55,5 @@ os:
           prev=$(cat previous.{{planID}} 2>/dev/null || echo missing)
           case "$prev" in none|missing) echo "no previous release: $prev"; exit 1;; esac
           ln -sfn "$prev" current
-          /Users/lume/coordinator-sim/bin/portalctl {{dir}} {{port}} restart
+          __COORDINATOR_SIM_DIR__/bin/portalctl {{dir}} {{port}} restart
 ```

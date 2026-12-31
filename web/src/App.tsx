@@ -3,6 +3,7 @@ import { Tabs } from '@heroui/react';
 import { api, AuthRequiredError, getOperatorToken, setOperatorToken } from './api/client';
 import { streamChat, subscribeEvents } from './api/sse';
 import type { MatrixCell, PlanCardView, StepRecord, Suggestion } from './api/types';
+import { historyPlansForRunPrefetch } from './refreshRuns';
 import { AppShell } from './components/AppShell';
 import { DeployMatrix } from './components/board/DeployMatrix';
 import { Placeholders } from './components/board/Placeholders';
@@ -33,6 +34,33 @@ export function App() {
     setToasts((prev) => [...prev.slice(-3), { id, kind, title, body }]);
   };
 
+  const mergePlanSteps = useCallback((planId: string, steps: StepRecord[]) => {
+    setLiveStepsByPlan((prev) => {
+      if (steps.length >= (prev[planId]?.length ?? 0)) {
+        return { ...prev, [planId]: steps };
+      }
+      return prev[planId] ? prev : { ...prev, [planId]: steps };
+    });
+  }, []);
+
+  const loadPlanSteps = useCallback(
+    async (planId: string) => {
+      try {
+        const runs = await api.planRuns(planId);
+        const last = (runs.runs ?? []).at(-1);
+        if (!last) {
+          mergePlanSteps(planId, []);
+          return;
+        }
+        const steps = await api.runSteps(last.id);
+        mergePlanSteps(planId, steps.steps ?? []);
+      } catch {
+        mergePlanSteps(planId, []);
+      }
+    },
+    [mergePlanSteps],
+  );
+
   const refresh = useCallback(async () => {
     try {
       const [hz, mx, pl, sg] = await Promise.all([api.healthz(), api.matrix(), api.plans(), api.suggestions()]);
@@ -40,35 +68,13 @@ export function App() {
       setCells(mx.cells ?? []);
       setPlans(pl.plans ?? []);
       setSuggestions(sg.suggestions ?? []);
-      const history = (pl.plans ?? []).filter((p) =>
-        ['approved', 'running', 'succeeded', 'halted', 'failed', 'resolved', 'cancelled', 'rejected'].includes(p.status),
-      );
-      const loaded = await Promise.all(
-        history.map(async (p) => {
-          try {
-            const runs = await api.planRuns(p.id);
-            const last = (runs.runs ?? []).at(-1);
-            if (!last) return [p.id, [] as StepRecord[]] as const;
-            const steps = await api.runSteps(last.id);
-            return [p.id, steps.steps ?? []] as const;
-          } catch {
-            return [p.id, [] as StepRecord[]] as const;
-          }
-        }),
-      );
-      setLiveStepsByPlan((prev) => {
-        const next = { ...prev };
-        for (const [id, steps] of loaded) {
-          if (steps.length >= (prev[id]?.length ?? 0)) {
-            next[id] = steps;
-          }
-        }
-        return next;
-      });
+      // 只预取最近若干条历史计划的 runs+steps，避免每次刷新对全部计划做 N+1。
+      const history = historyPlansForRunPrefetch(pl.plans ?? []);
+      await Promise.all(history.map((p) => loadPlanSteps(p.id)));
     } catch {
       // 保持当前视图
     }
-  }, []);
+  }, [loadPlanSteps]);
 
   useEffect(() => {
     void refresh();
@@ -346,6 +352,7 @@ export function App() {
               <RunsPane
                 plans={plans}
                 liveStepsByPlan={liveStepsByPlan}
+                onNeedSteps={(id) => void loadPlanSteps(id)}
                 onCancel={(id) => void handleCancel(id)}
                 onStart={(id) => void handleStart(id)}
                 onResolve={(id, n) => void handleResolve(id, n)}

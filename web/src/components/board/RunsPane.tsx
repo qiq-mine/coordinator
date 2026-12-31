@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { PlanCardView, StepRecord } from '../../api/types';
 import { ReleaseTrack } from '../../mose/ReleaseTrack';
 import { PlanCard } from '../plan/PlanCard';
@@ -7,13 +7,14 @@ import { RunTerminal } from './RunTerminal';
 interface RunsPaneProps {
   plans: PlanCardView[];
   liveStepsByPlan: Record<string, StepRecord[]>;
+  onNeedSteps?: (planId: string) => void;
   onCancel?: (id: string) => void;
   onStart?: (id: string) => void;
   onResolve?: (id: string, note: string) => void;
   onDispose?: (id: string, action: 'rollback' | 'continue') => void;
 }
 
-export function RunsPane({ plans, liveStepsByPlan, onCancel, onStart, onResolve, onDispose }: RunsPaneProps) {
+export function RunsPane({ plans, liveStepsByPlan, onNeedSteps, onCancel, onStart, onResolve, onDispose }: RunsPaneProps) {
   const [selectedPlanId, setSelectedPlanId] = useState<string>('');
   const historyPlans = plans.filter((p) =>
     ['approved', 'running', 'succeeded', 'halted', 'failed', 'resolved', 'cancelled', 'rejected'].includes(p.status),
@@ -21,6 +22,12 @@ export function RunsPane({ plans, liveStepsByPlan, onCancel, onStart, onResolve,
 
   const activeId = selectedPlanId || historyPlans[0]?.id || '';
   const activeSteps = liveStepsByPlan[activeId] ?? [];
+
+  useEffect(() => {
+    if (activeId && liveStepsByPlan[activeId] === undefined) {
+      onNeedSteps?.(activeId);
+    }
+  }, [activeId, liveStepsByPlan, onNeedSteps]);
 
   if (historyPlans.length === 0) {
     return (

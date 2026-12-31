@@ -3,3 +3,5 @@ data/
 web/node_modules/
 web/dist/
 bin/
+scripts/local-sim/inventory/inventory.yaml
+scripts/local-sim/inventory/runbooks/portal.md

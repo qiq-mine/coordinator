@@ -1,9 +1,13 @@
 package plan
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -390,5 +394,57 @@ func TestStore_ApprovePlanAtomicallyReservesProjectLock(t *testing.T) {
 	}
 	if err := ps.ApprovePlan(authCtx, loser.ID, loser.Hash); err != nil {
 		t.Fatalf("approve loser after cancel: %v", err)
+	}
+}
+
+func TestBuildFromIntent_LogsInvalidRunbookDraftFallback(t *testing.T) {
+	dir := t.TempDir()
+	rb := "# portal\n\n```yaml coordinator-runbook\nos:\n  linux:\n    deploy:\n      - name: 记录当前版本\n        run: |\n          set -e\n          cd {{dir}}\n          if [ -L current ]; then readlink current > previous.{{planID}}; else echo none > previous.{{planID}}; fi\n      - name: 切换\n        run: echo deploy {{version}}\n    verify:\n      - name: health\n        run: echo ok\n    rollback:\n      - name: revert\n        run: echo rollback\n```\n"
+	if err := os.MkdirAll(filepath.Join(dir, "runbooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "runbooks", "portal.md"), []byte(rb), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := runbook.NewStore(inventory.NewGitRepo(dir, "", "main", "", nil))
+
+	inv := &inventory.Inventory{
+		Servers: []inventory.Server{
+			{Name: "gz-1", Address: "127.0.0.1", OS: "linux", Access: inventory.AccessSpec{Type: "ssh", User: "deploy", Port: 22, Credential: "env:SSH_GZ_1"}},
+		},
+		Projects: []inventory.Project{
+			{Name: "portal", Type: "web", Repo: "fe/portal", Branch: "main", Build: inventory.BuildSpec{Where: "ci", Artifact: "https://art.internal/portal/{{version}}.tar.gz"}, Verify: "canary-then-prod", HealthURL: "http://127.0.0.1:8080/healthz"},
+		},
+		Deployments: []inventory.Deployment{
+			{Project: "portal", Server: "gz-1", Dir: "/srv/portal", Port: 8080, Service: "portal", KeepReleases: 3},
+		},
+	}
+	intent := Intent{
+		Title:        "发布 portal v2.0.0",
+		Project:      "portal",
+		Ref:          "v2.0.0",
+		Version:      "v2.0.0",
+		Waves:        []IntentWave{{Name: "正式", Servers: []string{"gz-1"}}},
+		RunbookDraft: "# not a real runbook",
+	}
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	p, err := BuildFromIntent(intent, inv, nil, store, nil, "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p == nil || len(p.Waves) != 1 || len(p.Waves[0].Targets) != 1 {
+		t.Fatalf("expected fallback plan, got %+v", p)
+	}
+	got := logBuf.String()
+	if !strings.Contains(got, "parse runbookDraft for portal (linux) failed:") {
+		t.Fatalf("expected parse error in log, got %q", got)
+	}
+	if !strings.Contains(got, "falling back to stored runbook runbooks/portal.md") {
+		t.Fatalf("expected stored runbook fallback in log, got %q", got)
 	}
 }

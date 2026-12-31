@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -160,7 +161,17 @@ func (m *OpenAICompatModel) Stream(ctx context.Context, systemPrompt, userPrompt
 		return full.String(), fmt.Errorf("read model stream: %s", scrubber.Scrub(err.Error()))
 	}
 	if strings.TrimSpace(full.String()) == "" {
-		return m.Complete(ctx, systemPrompt, userPrompt)
+		log.Printf("model stream returned empty content; falling back to non-stream Complete")
+		content, err := m.Complete(ctx, systemPrompt, userPrompt)
+		if err != nil {
+			return "", err
+		}
+		if onDelta != nil && content != "" {
+			if err := onDelta(content); err != nil {
+				return content, err
+			}
+		}
+		return content, nil
 	}
 	return full.String(), nil
 }

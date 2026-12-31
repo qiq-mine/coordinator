@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -125,6 +126,7 @@ func BuildFromIntent(
 				doc, err = runbook.Parse(intent.RunbookDraft, cell.Server.OS)
 				if err != nil && rbStore != nil {
 					if loaded, loadErr := rbStore.Load(intent.Project, cell.Server.OS); loadErr == nil {
+						log.Printf("parse runbookDraft for %s (%s) failed: %v; falling back to stored runbook runbooks/%s.md", intent.Project, cell.Server.OS, err, intent.Project)
 						doc, err = loaded, nil
 					}
 				}

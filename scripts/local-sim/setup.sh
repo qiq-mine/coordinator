@@ -3,10 +3,29 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)"
-SIM="${COORDINATOR_SIM_DIR:-/Users/lume/coordinator-sim}"
-INV_SRC="$ROOT/scripts/local-sim/inventory"
+SIM="${COORDINATOR_SIM_DIR:-$HOME/coordinator-sim}"
+SIM_USER="${COORDINATOR_SIM_USER:-${USER:-}}"
+if [ -z "$SIM_USER" ]; then
+  SIM_USER="$(id -un)"
+fi
+INV_TMPL="$ROOT/scripts/local-sim/inventory"
 
 mkdir -p "$SIM/keys" "$SIM/bin" "$SIM/artifacts/portal" "$SIM/srv/portal-canary/releases" "$SIM/srv/portal-prod/releases" "$SIM/data"
+SIM="$(CDPATH= cd -- "$SIM" && pwd)"
+
+render_template() {
+  src="$1"
+  dst="$2"
+  python3 - "$src" "$dst" "$SIM" "$SIM_USER" <<'PY'
+import pathlib, sys
+src, dst, sim, user = sys.argv[1:5]
+text = pathlib.Path(src).read_text(encoding="utf-8")
+text = text.replace("__COORDINATOR_SIM_DIR__", sim).replace("__COORDINATOR_SIM_USER__", user)
+if "__COORDINATOR_SIM_" in text:
+    raise SystemExit(f"unreplaced placeholder in {src}")
+pathlib.Path(dst).write_text(text, encoding="utf-8")
+PY
+}
 
 if [ ! -f "$SIM/keys/localhost" ]; then
   ssh-keygen -t ed25519 -N "" -f "$SIM/keys/localhost" >/dev/null
@@ -31,8 +50,8 @@ if [ ! -d "$SIM/inventory.git" ]; then
 fi
 rm -rf "$SIM/inventory-src"
 mkdir -p "$SIM/inventory-src/runbooks" "$SIM/inventory-src/knowledge/projects" "$SIM/inventory-src/knowledge/servers"
-cp "$INV_SRC/inventory.yaml" "$SIM/inventory-src/inventory.yaml"
-cp "$INV_SRC/runbooks/portal.md" "$SIM/inventory-src/runbooks/portal.md"
+render_template "$INV_TMPL/inventory.yaml.tmpl" "$SIM/inventory-src/inventory.yaml"
+render_template "$INV_TMPL/runbooks/portal.md.tmpl" "$SIM/inventory-src/runbooks/portal.md"
 (
   cd "$SIM/inventory-src"
   git init -b main >/dev/null
@@ -72,4 +91,4 @@ if ! curl -fsS -o /dev/null --max-time 1 http://127.0.0.1:18090/portal/v1.2.3.ta
   echo "artifact server is not running on 18090; start it with scripts/local-sim/start-artifacts.sh" >&2
 fi
 
-echo "local sim ready at $SIM"
+echo "local sim ready at $SIM (ssh user $SIM_USER)"

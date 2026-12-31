@@ -4,9 +4,9 @@ servers:
     os: linux
     access:
       type: ssh
-      user: lume
+      user: __COORDINATOR_SIM_USER__
       port: 22
-      credential: file:/Users/lume/coordinator-sim/keys/localhost
+      credential: file:__COORDINATOR_SIM_DIR__/keys/localhost
     tags: [灰度]
 
   - name: mac-prod-1
@@ -14,9 +14,9 @@ servers:
     os: linux
     access:
       type: ssh
-      user: lume
+      user: __COORDINATOR_SIM_USER__
       port: 22
-      credential: file:/Users/lume/coordinator-sim/keys/localhost
+      credential: file:__COORDINATOR_SIM_DIR__/keys/localhost
     tags: [正式]
 
 projects:
@@ -35,7 +35,7 @@ projects:
 deployments:
   - project: portal
     server: mac-canary-1
-    dir: /Users/lume/coordinator-sim/srv/portal-canary
+    dir: __COORDINATOR_SIM_DIR__/srv/portal-canary
     port: 18080
     service: portal-canary
     tags: [灰度]
@@ -43,7 +43,7 @@ deployments:
     healthUrl: http://127.0.0.1:18080/healthz
   - project: portal
     server: mac-prod-1
-    dir: /Users/lume/coordinator-sim/srv/portal-prod
+    dir: __COORDINATOR_SIM_DIR__/srv/portal-prod
     port: 18081
     service: portal-prod
     tags: [正式]

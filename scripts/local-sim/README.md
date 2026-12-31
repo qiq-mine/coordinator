@@ -36,3 +36,13 @@ export COORDINATOR_MODEL_NAME=glm-5.3-flash
 - 当前版本预置为 `v1.0.0`，可发布 `v1.2.3`
 
 本机是 Darwin，清单仍声明 `os: linux`，部署手册使用 `shasum`、`portalctl` 和 `ln -sfn`，避免依赖 `systemd` 与 GNU `mv -T`。
+
+## SSH 授权（会改 `~/.ssh/authorized_keys`）
+
+`setup.sh` 会改当前账号的 `~/.ssh/authorized_keys`，脚本执行到这一步前会打印一行提示。
+
+- 改的文件：`$HOME/.ssh/authorized_keys`
+- 加的钥匙：`$COORDINATOR_SIM_DIR/keys/localhost.pub`（默认 `$HOME/coordinator-sim/keys/localhost.pub`）里的那一行 ed25519 公钥。若该行已存在则不再追加。
+- 用途：让协调端用这把本机模拟钥匙 SSH 登录当前账号。
+
+撤销：打开 `~/.ssh/authorized_keys`，删除与 `$COORDINATOR_SIM_DIR/keys/localhost.pub` 内容完全相同的那一行。不要删其他钥匙。

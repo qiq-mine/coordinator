@@ -36,6 +36,7 @@ chmod 700 "$HOME/.ssh"
 touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
 pubkey="$(cat "$SIM/keys/localhost.pub")"
+echo "setup.sh will modify $HOME/.ssh/authorized_keys: append $SIM/keys/localhost.pub if that public key is not already present. Revoke by deleting that exact line from authorized_keys."
 if ! grep -qxF "$pubkey" "$HOME/.ssh/authorized_keys"; then
   printf '%s\n' "$pubkey" >>"$HOME/.ssh/authorized_keys"
 fi
